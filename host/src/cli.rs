@@ -1,5 +1,5 @@
 use std::process::ExitCode;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
@@ -8,7 +8,9 @@ use crate::config::Config;
 use crate::input::{FakeBackend, InputBackend};
 use crate::net::Server;
 use crate::session::SessionConfig;
-use crate::single_instance::{self, IpcServer, REQUEST_SHOW, REQUEST_STATUS, SOCKET_NAME, Wake};
+use crate::single_instance::{
+    self, Control, InstanceLock, IpcServer, REQUEST_SHOW, REQUEST_STATUS,
+};
 use crate::status::StatusHandle;
 use crate::ui;
 
@@ -43,61 +45,42 @@ pub fn run() -> ExitCode {
 }
 
 fn status() -> ExitCode {
-    match single_instance::request(SOCKET_NAME, REQUEST_STATUS) {
+    match single_instance::request(&single_instance::socket_name(), REQUEST_STATUS) {
         Ok(line) => println!("{line}"),
         Err(_) => println!("not running"),
     }
     ExitCode::SUCCESS
 }
 
+/// Start the Host, or ask the one that already owns this user's lock to show.
 fn host(port_override: Option<u16>) -> ExitCode {
-    // `wandpad` on an already running Host opens or focuses that window. The
-    // request happens before binding a listener, so a second launch can never
-    // start a second WebSocket endpoint.
-    if single_instance::request(SOCKET_NAME, REQUEST_SHOW).is_ok() {
-        println!("wandpad: already running; showing the window");
-        return ExitCode::SUCCESS;
-    }
-
-    let (mut config, warning) = match Config::load() {
-        Ok(config) => (config, None),
-        Err(error) => (Config::default(), Some(error.to_string())),
+    let control = Control::new();
+    let _lock = match claim_instance() {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            // `claim_instance` already sent the show request.
+            println!("wandpad: already running; showing the window");
+            return ExitCode::SUCCESS;
+        }
+        Err(error) => {
+            eprintln!("wandpad: could not lock the single-instance file: {error}");
+            return ExitCode::FAILURE;
+        }
     };
-    if let Some(port) = port_override {
-        config.port = port;
-    }
-    let port = config.port;
 
+    let (config, warning) = load_config();
+    let port = effective_port(&config, port_override);
     let status = StatusHandle::new(port, false);
-    let (control, control_requests) = std::sync::mpsc::channel();
-    let wake_slot: Arc<Mutex<Option<eframe::egui::Context>>> = Arc::new(Mutex::new(None));
-    let wake: Wake = {
-        let slot = Arc::clone(&wake_slot);
-        Arc::new(move || {
-            if let Some(ctx) = slot.lock().expect("wake slot").as_ref() {
-                ctx.request_repaint();
-            }
-        })
-    };
 
-    let ipc = match IpcServer::start(SOCKET_NAME, status.clone(), control, wake) {
+    let ipc = match start_ipc(&status, Arc::clone(&control)) {
         Ok(ipc) => ipc,
         Err(error) => {
-            // Another launch may have won the race between the first request
-            // and this bind; ask it to show the window instead.
-            if single_instance::request(SOCKET_NAME, REQUEST_SHOW).is_ok() {
-                println!("wandpad: already running; showing the window");
-                return ExitCode::SUCCESS;
-            }
             eprintln!("wandpad: could not start the single-instance channel: {error}");
             return ExitCode::FAILURE;
         }
     };
 
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
+    let runtime = match build_runtime() {
         Ok(runtime) => runtime,
         Err(error) => {
             eprintln!("wandpad: could not start the async runtime: {error}");
@@ -105,28 +88,15 @@ fn host(port_override: Option<u16>) -> ExitCode {
         }
     };
 
-    let backend: Arc<dyn InputBackend> = Arc::new(FakeBackend::null());
-    let session_config = SessionConfig::default();
-    let server = match runtime.block_on(Server::bind_with_status(
-        ("0.0.0.0", port),
-        backend,
-        session_config,
-        status.clone(),
-    )) {
-        Ok(server) => server,
+    let (server, address) = match bind_listener(&runtime, port, &status) {
+        Ok(bound) => bound,
         Err(error) => {
-            eprintln!("wandpad: could not listen on port {port}: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let address = match server.local_addr() {
-        Ok(address) => address,
-        Err(error) => {
-            eprintln!("wandpad: could not read the listener address: {error}");
+            eprintln!("wandpad: {error}");
             return ExitCode::FAILURE;
         }
     };
     let disconnects = server.disconnect_handle();
+    let shutdown = serve_listener(&runtime, server);
 
     println!(
         "wandpad {} listening on ws://{address}",
@@ -136,25 +106,14 @@ fn host(port_override: Option<u16>) -> ExitCode {
         eprintln!("wandpad: {warning}. Using defaults where needed.");
     }
 
-    let (shutdown, stopped) = tokio::sync::oneshot::channel();
-    let _listener = runtime.spawn(async move {
-        if let Err(error) = server
-            .serve(async move {
-                let _ = stopped.await;
-            })
-            .await
-        {
-            eprintln!("wandpad: listener stopped: {error}");
-        }
-    });
-
     let window = ui::run(ui::Startup {
         config,
         config_path: Config::path(),
         config_warning: warning,
         status,
         disconnects,
-        control: control_requests,
+        control,
+        port_override,
     });
 
     let _ = shutdown.send(());
@@ -168,6 +127,79 @@ fn host(port_override: Option<u16>) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Take the one Host lock for this user, or ask the current owner to show.
+fn claim_instance() -> std::io::Result<Option<InstanceLock>> {
+    let Some(lock) = single_instance::acquire_instance_lock()? else {
+        // The channel is best effort: another process may still be starting
+        // its IPC server, but the lock already proves it owns the Host role.
+        let _ = single_instance::request(&single_instance::socket_name(), REQUEST_SHOW);
+        return Ok(None);
+    };
+    Ok(Some(lock))
+}
+
+fn load_config() -> (Config, Option<String>) {
+    match Config::load() {
+        Ok(config) => (config, None),
+        Err(error) => (Config::default(), Some(error.to_string())),
+    }
+}
+
+/// The port this run binds, without mutating the persisted config.
+fn effective_port(config: &Config, port_override: Option<u16>) -> u16 {
+    port_override.unwrap_or(config.port)
+}
+
+fn start_ipc(status: &StatusHandle, control: Arc<Control>) -> std::io::Result<IpcServer> {
+    IpcServer::start(&single_instance::socket_name(), status.clone(), control)
+}
+
+fn build_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+}
+
+fn bind_listener(
+    runtime: &tokio::runtime::Runtime,
+    port: u16,
+    status: &StatusHandle,
+) -> Result<(Server, std::net::SocketAddr), String> {
+    let backend: Arc<dyn InputBackend> = Arc::new(FakeBackend::null());
+    let session_config = SessionConfig::default();
+    let server = runtime
+        .block_on(Server::bind_with_status(
+            ("0.0.0.0", port),
+            backend,
+            session_config,
+            status.clone(),
+        ))
+        .map_err(|error| format!("could not listen on port {port}: {error}"))?;
+    let address = server
+        .local_addr()
+        .map_err(|error| format!("could not read the listener address: {error}"))?;
+    Ok((server, address))
+}
+
+/// Keep serving until the returned sender is used or dropped.
+fn serve_listener(
+    runtime: &tokio::runtime::Runtime,
+    server: Server,
+) -> tokio::sync::oneshot::Sender<()> {
+    let (shutdown, stopped) = tokio::sync::oneshot::channel();
+    let _listener = runtime.spawn(async move {
+        if let Err(error) = server
+            .serve(async move {
+                let _ = stopped.await;
+            })
+            .await
+        {
+            eprintln!("wandpad: listener stopped: {error}");
+        }
+    });
+    shutdown
 }
 
 #[cfg(test)]
@@ -214,5 +246,17 @@ mod tests {
         let cli = Cli::try_parse_from(["wandpad", "status"]).expect("status parses");
         assert!(matches!(cli.command, Some(Command::Status)));
         assert_eq!(cli.port, None);
+    }
+
+    #[test]
+    fn a_port_override_is_used_for_the_run_but_not_saved() {
+        let config = Config::default();
+
+        assert_eq!(effective_port(&config, Some(18000)), 18000);
+        assert_eq!(
+            config.port, DEFAULT_PORT,
+            "the saved config keeps its own port"
+        );
+        assert_eq!(effective_port(&config, None), DEFAULT_PORT);
     }
 }

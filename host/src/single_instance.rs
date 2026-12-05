@@ -1,45 +1,164 @@
 //! Single instance and the tiny command channel shared with `wandpad status`.
 //!
-//! The Host owns one local socket name. A second `wandpad` launches, connects
-//! to that name and asks the running Host to show its window; it never binds a
-//! second WebSocket listener. `wandpad status` uses the same channel, so it
-//! works without any HTTP or web surface.
+//! Exclusivity is owned by an OS-level lock file held for the process
+//! lifetime. A second `wandpad` cannot take the lock, so it connects to the
+//! running Host's local socket and asks it to show the window instead. That
+//! works on Linux and Windows; a named pipe alone is not exclusive because it
+//! can be created with an unlimited number of instances.
 //!
-//! Interprocess is used because it wraps the native primitive — an abstract
-//! Unix socket on Linux and a named pipe on Windows — behind one API and
-//! handles the name-reclamation details. Dependencies are permissive
-//! (`0BSD OR Apache-2.0`).
+//! The local socket name is scoped to the OS user, so two users on one machine
+//! have separate channels and cannot send each other `show`/`status`.
+//!
+//! `wandpad status` uses the same channel, so it works without any HTTP or web
+//! surface. Requests are served on short-lived worker threads with read/write
+//! timeouts, so a client that connects and sends nothing cannot block the
+//! accept loop or shutdown.
 
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use fs4::{FileExt, TryLockError};
 use interprocess::local_socket::{
     GenericNamespaced, ListenerNonblockingMode, ListenerOptions, Stream, prelude::*,
 };
 
+use crate::config::config_dir;
 use crate::status::StatusHandle;
 
-/// The local socket name shared by every launch of the Host.
-pub const SOCKET_NAME: &str = "wandpad-host-v1";
+/// Prefix of the local socket name; the OS user identity is appended.
+const SOCKET_PREFIX: &str = "wandpad-host-v1";
+/// How long a peer may take to send a request or read the reply.
+const IPC_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Requests understood by the running Host.
 pub const REQUEST_SHOW: &str = "show";
 /// Asks for the one-line Host state.
 pub const REQUEST_STATUS: &str = "status";
 
-/// What the IPC thread tells the window to do.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Control {
-    /// Unhide and focus the window.
-    Show,
+/// The per-user local socket name shared by every launch of the Host.
+pub fn socket_name() -> String {
+    format!("{SOCKET_PREFIX}-{}", user_identity())
 }
 
-/// Wakes the egui window after a control message has been queued.
-pub type Wake = Arc<dyn Fn() + Send + Sync>;
+#[cfg(unix)]
+fn user_identity() -> String {
+    // SAFETY: `geteuid` has no preconditions and cannot fail.
+    unsafe { libc::geteuid() }.to_string()
+}
+
+#[cfg(windows)]
+fn user_identity() -> String {
+    let name = std::env::var("USERNAME").unwrap_or_else(|_| "unknown".to_owned());
+    let user: String = name
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() {
+                character.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if user.is_empty() {
+        "unknown".to_owned()
+    } else {
+        user
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn user_identity() -> String {
+    "unknown".to_owned()
+}
+
+/// State shared by the IPC thread and the window.
+///
+/// The IPC thread sets a show request; the window drains it on the next pass
+/// (including a logic pass while hidden) and asks the viewport to become
+/// visible and focused.
+#[derive(Default)]
+pub struct Control {
+    show_requested: AtomicBool,
+    waker: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+}
+
+impl Control {
+    /// A fresh control channel.
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Ask the window to show itself and wake it if it is hidden.
+    pub fn request_show(&self) {
+        self.show_requested.store(true, Ordering::SeqCst);
+        self.wake();
+    }
+
+    /// Take one pending show request, if any.
+    pub fn take_show_request(&self) -> bool {
+        self.show_requested.swap(false, Ordering::SeqCst)
+    }
+
+    /// Let the window register how to schedule a repaint.
+    pub fn attach_waker(&self, waker: impl Fn() + Send + Sync + 'static) {
+        *self.waker.lock().expect("control waker lock") = Some(Box::new(waker));
+        self.wake();
+    }
+
+    fn wake(&self) {
+        if let Some(waker) = self.waker.lock().expect("control waker lock").as_ref() {
+            waker();
+        }
+    }
+}
+
+/// The process-lifetime exclusive lock that guarantees one Host per user.
+pub struct InstanceLock {
+    _file: File,
+}
+
+/// The lock file used by this user.
+pub fn lock_path() -> PathBuf {
+    config_dir().join("wandpad.lock")
+}
+
+/// Try to become the one Host for this user.
+///
+/// `Ok(None)` means another Host already holds the lock. The lock is released
+/// when the returned value is dropped (or the process exits).
+pub fn acquire_instance_lock() -> io::Result<Option<InstanceLock>> {
+    acquire_lock_at(&lock_path())
+}
+
+fn acquire_lock_at(path: &Path) -> io::Result<Option<InstanceLock>> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+    }
+
+    match FileExt::try_lock(&file) {
+        Ok(()) => Ok(Some(InstanceLock { _file: file })),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(error)) => Err(error),
+    }
+}
 
 /// The listening side of the single-instance channel.
 pub struct IpcServer {
@@ -50,14 +169,10 @@ pub struct IpcServer {
 impl IpcServer {
     /// Bind the single-instance name and serve requests until dropped.
     ///
-    /// Binding happens on the calling thread, so a second Host fails here
-    /// before it can start a listener.
-    pub fn start(
-        name: &str,
-        status: StatusHandle,
-        control: Sender<Control>,
-        wake: Wake,
-    ) -> io::Result<Self> {
+    /// Binding happens on the calling thread. Windows named pipes are not
+    /// exclusive by themselves, so [`acquire_instance_lock`] is the authority
+    /// on both platforms; this server is only the request channel.
+    pub fn start(name: &str, status: StatusHandle, control: Arc<Control>) -> io::Result<Self> {
         let socket_name = name.to_ns_name::<GenericNamespaced>()?;
         let listener = ListenerOptions::new()
             .name(socket_name)
@@ -71,7 +186,15 @@ impl IpcServer {
             .spawn(move || {
                 while !thread_stop.load(Ordering::SeqCst) {
                     match listener.accept() {
-                        Ok(mut stream) => handle_request(&mut stream, &status, &control, &wake),
+                        Ok(stream) => {
+                            // A client is served on its own short-lived thread,
+                            // so a silent one cannot stall other requests.
+                            let status = status.clone();
+                            let control = Arc::clone(&control);
+                            let _ = thread::Builder::new()
+                                .name("wandpad-ipc-client".to_owned())
+                                .spawn(move || serve_connection(stream, &status, &control));
+                        }
                         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(20));
                         }
@@ -91,29 +214,29 @@ impl Drop for IpcServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(thread) = self.thread.take() {
+            // The accept loop is nonblocking and only ever sleeps for 20 ms,
+            // so this join is bounded. Clients run on detached workers.
             let _ = thread.join();
         }
     }
 }
 
-fn handle_request(
-    stream: &mut Stream,
-    status: &StatusHandle,
-    control: &Sender<Control>,
-    wake: &Wake,
-) {
+fn serve_connection(mut stream: Stream, status: &StatusHandle, control: &Control) {
+    let _ = stream.set_recv_timeout(Some(IPC_TIMEOUT));
+    let _ = stream.set_send_timeout(Some(IPC_TIMEOUT));
+
     let mut line = String::new();
     {
-        let mut reader = BufReader::new(&mut *stream);
-        if reader.read_line(&mut line).is_err() {
-            return;
+        let mut reader = BufReader::new(&mut stream);
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
         }
     }
 
     let response = match line.trim() {
         REQUEST_SHOW => {
-            let _ = control.send(Control::Show);
-            wake();
+            control.request_show();
             "ok".to_owned()
         }
         REQUEST_STATUS => status.summary(),
@@ -131,6 +254,8 @@ fn handle_request(
 pub fn request(name: &str, message: &str) -> io::Result<String> {
     let socket_name = name.to_ns_name::<GenericNamespaced>()?;
     let mut stream = Stream::connect(socket_name)?;
+    stream.set_send_timeout(Some(IPC_TIMEOUT))?;
+    stream.set_recv_timeout(Some(IPC_TIMEOUT))?;
     stream.write_all(message.as_bytes())?;
     stream.write_all(b"\n")?;
     stream.flush()?;
@@ -143,9 +268,10 @@ pub fn request(name: &str, message: &str) -> io::Result<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use super::*;
 
@@ -159,31 +285,32 @@ mod tests {
         )
     }
 
-    fn start(
-        name: &str,
-    ) -> (
-        IpcServer,
-        StatusHandle,
-        std::sync::mpsc::Receiver<Control>,
-        Arc<AtomicUsize>,
-    ) {
+    fn unique_lock_path() -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "wandpad-lock-test-{}-{}",
+            std::process::id(),
+            NEXT_NAME.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
+
+    fn start(name: &str) -> (IpcServer, StatusHandle, Arc<Control>, Arc<AtomicUsize>) {
         let status = StatusHandle::new(17321, false);
         status.set_listening(17321);
-        let (control, requests) = std::sync::mpsc::channel();
+        let control = Control::new();
         let wakes = Arc::new(AtomicUsize::new(0));
         let wake_counter = Arc::clone(&wakes);
-        let wake: Wake = Arc::new(move || {
+        control.attach_waker(move || {
             wake_counter.fetch_add(1, Ordering::SeqCst);
         });
-        let server = IpcServer::start(name, status.clone(), control, wake)
+        let server = IpcServer::start(name, status.clone(), Arc::clone(&control))
             .expect("start the single-instance server");
-        (server, status, requests, wakes)
+        (server, status, control, wakes)
     }
 
     #[test]
     fn status_returns_the_shared_state_without_a_web_server() {
         let name = unique_name();
-        let (server, status, _requests, _wakes) = start(&name);
+        let (server, status, _control, _wakes) = start(&name);
         status.session_started();
 
         let response = request(&name, REQUEST_STATUS).expect("ask the running Host");
@@ -196,37 +323,95 @@ mod tests {
     }
 
     #[test]
-    fn show_wakes_the_window_and_is_acknowledged() {
+    fn a_show_request_is_consumed_once_and_wakes_the_window() {
         let name = unique_name();
-        let (server, _status, requests, wakes) = start(&name);
+        let (server, _status, control, wakes) = start(&name);
+        let before = wakes.load(Ordering::SeqCst);
 
         let response = request(&name, REQUEST_SHOW).expect("ask the running Host");
         assert_eq!(response, "ok");
         assert_eq!(
-            requests
-                .recv_timeout(Duration::from_secs(2))
-                .expect("a show request arrives"),
-            Control::Show
+            wakes.load(Ordering::SeqCst),
+            before + 1,
+            "the window is woken"
         );
-        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        assert!(
+            control.take_show_request(),
+            "the window consumes the show request"
+        );
+        assert!(
+            !control.take_show_request(),
+            "a show request is consumed exactly once"
+        );
 
         drop(server);
     }
 
     #[test]
+    fn a_show_request_before_a_waker_is_attached_is_not_lost() {
+        let control = Control::new();
+        control.request_show();
+
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&wakes);
+        control.attach_waker(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        assert!(control.take_show_request());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_second_listener_for_the_same_name_is_rejected() {
         let name = unique_name();
-        let (server, _status, _requests, _wakes) = start(&name);
+        let (server, _status, _control, _wakes) = start(&name);
 
-        let second = IpcServer::start(
-            &name,
-            StatusHandle::new(17321, false),
-            std::sync::mpsc::channel().0,
-            Arc::new(|| {}),
+        // Unix abstract sockets are exclusive. On Windows the named pipe is
+        // not, which is why the lock file is the real single-instance claim.
+        let second = IpcServer::start(&name, StatusHandle::new(17321, false), Control::new());
+
+        assert!(second.is_err(), "only one IPC listener may own the name");
+        drop(server);
+    }
+
+    #[test]
+    fn only_one_instance_lock_per_user_path() {
+        let path = unique_lock_path();
+        let first = acquire_lock_at(&path)
+            .expect("acquire the lock")
+            .expect("the first claim succeeds");
+        assert!(
+            acquire_lock_at(&path).expect("try the lock").is_none(),
+            "a second Host must not take the lock"
         );
 
-        assert!(second.is_err(), "only one Host may own the name");
-        drop(server);
+        drop(first);
+
+        assert!(
+            acquire_lock_at(&path)
+                .expect("try the lock again")
+                .is_some(),
+            "the lock is released with its holder"
+        );
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn the_socket_name_is_scoped_to_the_os_user() {
+        let name = socket_name();
+
+        assert!(name.starts_with(SOCKET_PREFIX));
+        assert!(
+            name.len() > SOCKET_PREFIX.len() + 1,
+            "the user identity is part of the name: {name}"
+        );
+        #[cfg(unix)]
+        assert!(
+            name.ends_with(&user_identity()),
+            "Unix names end with the uid: {name}"
+        );
     }
 
     #[test]
@@ -239,20 +424,50 @@ mod tests {
     #[test]
     fn an_unknown_request_gets_a_readable_answer() {
         let name = unique_name();
-        let (server, _status, requests, wakes) = start(&name);
+        let (server, _status, control, wakes) = start(&name);
+        let before = wakes.load(Ordering::SeqCst);
 
         let response = request(&name, "nonsense").expect("ask the running Host");
 
         assert_eq!(response, "unknown request: nonsense");
-        assert_eq!(wakes.load(Ordering::SeqCst), 0);
-        assert!(requests.try_recv().is_err());
+        assert_eq!(wakes.load(Ordering::SeqCst), before);
+        assert!(!control.take_show_request());
         drop(server);
+    }
+
+    #[test]
+    fn a_silent_client_does_not_block_status_or_shutdown() {
+        let name = unique_name();
+        let (server, _status, _control, _wakes) = start(&name);
+
+        let socket_name = name
+            .as_str()
+            .to_ns_name::<GenericNamespaced>()
+            .expect("the test name is valid");
+        let _silent = Stream::connect(socket_name).expect("connect but send nothing");
+
+        let asked = Instant::now();
+        let response = request(&name, REQUEST_STATUS).expect("status still works");
+        assert!(
+            asked.elapsed() < Duration::from_secs(1),
+            "a silent client delayed status for {:?}",
+            asked.elapsed()
+        );
+        assert!(response.starts_with("running on port 17321"));
+
+        let dropped = Instant::now();
+        drop(server);
+        assert!(
+            dropped.elapsed() < Duration::from_secs(1),
+            "a silent client delayed shutdown for {:?}",
+            dropped.elapsed()
+        );
     }
 
     #[test]
     fn requests_are_serialized_across_threads() {
         let name = unique_name();
-        let (server, status, _requests, _wakes) = start(&name);
+        let (server, status, _control, _wakes) = start(&name);
         status.session_started();
         let expected = status.summary();
         let seen = Arc::new(Mutex::new(Vec::new()));

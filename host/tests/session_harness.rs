@@ -16,6 +16,7 @@ use wandpad::input::FakeBackend;
 use wandpad::net::{DisconnectHandle, Server};
 use wandpad::proto::{self, MediaAction, Message, MouseButton};
 use wandpad::session::SessionConfig;
+use wandpad::status::StatusHandle;
 
 const HELLO: &str = include_str!("../../protocol/fixtures/hello.json");
 const STEP: Duration = Duration::from_millis(5);
@@ -28,6 +29,7 @@ struct TestHost {
     url: String,
     backend: Arc<FakeBackend>,
     disconnects: DisconnectHandle,
+    status: StatusHandle,
     shutdown: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<()>>,
 }
@@ -35,10 +37,21 @@ struct TestHost {
 impl TestHost {
     async fn start(config: SessionConfig) -> Self {
         let backend = Arc::new(FakeBackend::new());
-        let server = Server::bind(("127.0.0.1", 0), backend.clone(), config)
-            .await
-            .expect("bind the test Host");
+        let status = StatusHandle::new(0, config.text_full);
+        let server =
+            Server::bind_with_status(("127.0.0.1", 0), backend.clone(), config, status.clone())
+                .await
+                .expect("bind the test Host");
         let address = server.local_addr().expect("read the bound address");
+        assert!(
+            status.snapshot().listening,
+            "binding the listener makes it listening"
+        );
+        assert_eq!(
+            status.snapshot().port,
+            address.port(),
+            "status reports the actually bound port"
+        );
         let disconnects = server.disconnect_handle();
         let (shutdown, stopped) = oneshot::channel();
         let task = tokio::spawn(async move {
@@ -54,6 +67,7 @@ impl TestHost {
             url: format!("ws://{address}/"),
             backend,
             disconnects,
+            status,
             shutdown: Some(shutdown),
             task: Some(task),
         }
@@ -76,6 +90,10 @@ impl TestHost {
                 .expect("the server stops cleanly")
                 .expect("the server task does not panic");
         }
+        assert!(
+            !self.status.snapshot().listening,
+            "a stopped server no longer reports a running listener"
+        );
     }
 
     async fn wait_for_commands(&self, expected: usize) -> Vec<Command> {
@@ -221,6 +239,36 @@ async fn hello_is_answered_with_hello_ok() {
     assert!(hello_ok.text_full);
 
     drop(socket);
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn a_socket_is_only_counted_as_a_session_after_hello() {
+    let host = TestHost::start(config()).await;
+    let mut socket = host.connect().await;
+
+    // The WebSocket is open, but no handshake has happened yet.
+    assert_eq!(host.status.snapshot().active_sessions, 0);
+
+    hello(&mut socket).await;
+    assert_eq!(
+        host.status.snapshot().active_sessions,
+        1,
+        "a valid hello starts the Session"
+    );
+
+    drop(socket);
+    timeout(DEADLINE, async {
+        loop {
+            if host.status.snapshot().active_sessions == 0 {
+                return;
+            }
+            sleep(STEP).await;
+        }
+    })
+    .await
+    .expect("the Session count drops when the socket closes");
+
     host.stop().await;
 }
 

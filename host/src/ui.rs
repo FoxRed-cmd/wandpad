@@ -5,19 +5,21 @@
 //! and the close-hides / Quit-stops behaviour from `docs/spec.md` §3 and §8.
 //!
 //! Rendering is not unit-tested (egui is immediate mode); the pure window
-//! model and the bundled font's Cyrillic coverage are.
+//! model, the shared show/quit state machine and the bundled font's Cyrillic
+//! coverage are. Actually making the native window visible needs a desktop, so
+//! the state-machine tests assert the request/consume contract instead.
 
 use std::path::PathBuf;
-use std::sync::mpsc::Receiver;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use eframe::egui;
 
 use crate::config::Config;
 use crate::net::DisconnectHandle;
+use crate::proto::Capability;
 use crate::single_instance::Control;
-use crate::status::StatusHandle;
+use crate::status::{StatusHandle, session_summary};
 
 /// Larger than the window needs, but Cyrillic-capable and OFL licensed.
 const FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/LiberationSans-Regular.ttf");
@@ -32,24 +34,6 @@ pub struct PairedClient {
     pub name: String,
     /// The granted capabilities.
     pub capabilities: Vec<Capability>,
-}
-
-/// A Capability shown for one paired Client.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Capability {
-    Mouse,
-    Keyboard,
-    Media,
-}
-
-impl Capability {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Mouse => "mouse",
-            Self::Keyboard => "keyboard",
-            Self::Media => "media",
-        }
-    }
 }
 
 /// The pure part of the window: visible vs. quit.
@@ -112,15 +96,16 @@ pub struct Startup {
     pub config_warning: Option<String>,
     pub status: StatusHandle,
     pub disconnects: DisconnectHandle,
-    pub control: Receiver<Control>,
+    pub control: Arc<Control>,
+    /// The `--port` value for this run, if it differs from the saved config.
+    pub port_override: Option<u16>,
 }
 
 /// Open the Host window and run until it is explicitly quit.
 pub fn run(startup: Startup) -> eframe::Result<()> {
     let start_minimized = startup.config.start_minimized;
     let visible = !start_minimized;
-    let wake: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(None));
-    let window_wake = Arc::clone(&wake);
+    let control = Arc::clone(&startup.control);
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -137,10 +122,18 @@ pub fn run(startup: Startup) -> eframe::Result<()> {
         options,
         Box::new(move |cc| {
             install_fonts(&cc.egui_ctx);
-            *window_wake.lock().expect("wake slot") = Some(cc.egui_ctx.clone());
+            // The IPC thread wakes this context so a hidden window still gets
+            // a `logic` pass and can make itself visible again.
+            let ctx = cc.egui_ctx.clone();
+            control.attach_waker(move || ctx.request_repaint());
             Ok(Box::new(UiShell::new(startup, visible)))
         }),
     )
+}
+
+/// Persist only once an edit has settled, never on every frame of a drag.
+fn should_persist(changed: bool, settled: bool) -> bool {
+    changed && settled
 }
 
 /// Give egui a font with full Cyrillic coverage.
@@ -165,22 +158,26 @@ fn install_fonts(ctx: &egui::Context) {
 
 struct UiShell {
     config: Config,
+    /// The last settings successfully written, used to detect real changes.
+    persisted_config: Config,
     config_path: PathBuf,
     config_warning: Option<String>,
     status: StatusHandle,
     disconnects: DisconnectHandle,
-    control: Receiver<Control>,
+    control: Arc<Control>,
     model: ShellModel,
     page: Page,
     about_open: bool,
     focus_pending: bool,
     settings_error: Option<String>,
     clients: Vec<PairedClient>,
+    port_override: Option<u16>,
 }
 
 impl UiShell {
     fn new(startup: Startup, visible: bool) -> Self {
         Self {
+            persisted_config: startup.config.clone(),
             config: startup.config,
             config_path: startup.config_path,
             config_warning: startup.config_warning,
@@ -193,13 +190,28 @@ impl UiShell {
             focus_pending: false,
             settings_error: None,
             clients: Vec::new(),
+            port_override: startup.port_override,
         }
+    }
+
+    fn settings_dirty(&self) -> bool {
+        self.config != self.persisted_config
     }
 
     fn persist_settings(&mut self) {
         match self.config.save_to(&self.config_path) {
-            Ok(()) => self.settings_error = None,
+            Ok(()) => {
+                self.persisted_config = self.config.clone();
+                self.settings_error = None;
+            }
             Err(error) => self.settings_error = Some(error.to_string()),
+        }
+    }
+
+    /// Persist pending edits before the window hides or the process quits.
+    fn flush_settings(&mut self) {
+        if self.settings_dirty() {
+            self.persist_settings();
         }
     }
 
@@ -209,12 +221,13 @@ impl UiShell {
     }
 
     fn handle_control(&mut self) -> bool {
-        let mut showed = false;
-        while let Ok(Control::Show) = self.control.try_recv() {
+        if self.control.take_show_request() {
             self.model.show();
-            showed = true;
+            eprintln!("wandpad: showing the window after a second launch");
+            true
+        } else {
+            false
         }
-        showed
     }
 
     fn header(&mut self, ui: &mut egui::Ui) {
@@ -263,17 +276,9 @@ impl UiShell {
 
                 ui.label("Session");
                 if status.active_sessions == 0 {
-                    ui.label("idle (no Client connected)");
+                    ui.label(format!("idle ({})", session_summary(0)));
                 } else {
-                    ui.label(format!(
-                        "{} active {}",
-                        status.active_sessions,
-                        if status.active_sessions == 1 {
-                            "Session"
-                        } else {
-                            "Sessions"
-                        }
-                    ));
+                    ui.label(session_summary(status.active_sessions));
                 }
                 ui.end_row();
 
@@ -318,16 +323,28 @@ impl UiShell {
         ui.heading("Settings");
         ui.add_space(4.0);
         let before = self.config.clone();
+        let live = self.status.snapshot();
+        let mut settled = false;
 
         ui.horizontal(|ui| {
             ui.label("Port");
-            ui.add(egui::DragValue::new(&mut self.config.port).range(1..=65535));
+            let response = ui.add(egui::DragValue::new(&mut self.config.port).range(1..=65535));
+            settled |= response.drag_stopped() || response.lost_focus();
         });
-        ui.label("A changed port takes effect after restarting the Host.");
+        if let Some(port) = self.port_override {
+            ui.label(format!(
+                "This run uses --port {port}; the change is not written to config."
+            ));
+        }
+        ui.label(format!(
+            "Live listener: port {}. A changed port takes effect after restarting the Host.",
+            live.port
+        ));
 
-        ui.add(
+        let sensitivity = ui.add(
             egui::Slider::new(&mut self.config.sensitivity, 0.1..=3.0).text("Pointer sensitivity"),
         );
+        settled |= sensitivity.drag_stopped() || sensitivity.lost_focus();
 
         ui.horizontal(|ui| {
             ui.label("Host layout");
@@ -343,16 +360,22 @@ impl UiShell {
                     }
                 });
         });
+        // A layout click is a discrete commit, unlike a drag in progress.
+        settled |= self.config.host_layout != before.host_layout;
 
-        ui.checkbox(
-            &mut self.config.autostart,
-            "Start Wandpad with the login session",
-        );
+        settled |= ui
+            .checkbox(
+                &mut self.config.autostart,
+                "Start Wandpad with the login session",
+            )
+            .changed();
         ui.label("Autostart wiring arrives in #17; the setting is remembered now.");
-        ui.checkbox(&mut self.config.start_minimized, "Start minimized");
+        settled |= ui
+            .checkbox(&mut self.config.start_minimized, "Start minimized")
+            .changed();
         ui.label("Start-minimized takes effect on the next launch.");
 
-        if self.config != before {
+        if should_persist(self.settings_dirty(), settled) {
             self.persist_settings();
         }
     }
@@ -412,10 +435,12 @@ impl eframe::App for UiShell {
         let ctx = ui.ctx().clone();
 
         if self.model.quit_requested() {
+            self.flush_settings();
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
         if ctx.input(|input| input.viewport().close_requested()) {
+            self.flush_settings();
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             self.model.hide();
@@ -440,6 +465,7 @@ impl eframe::App for UiShell {
 
         if self.footer(ui) {
             self.model.quit();
+            self.flush_settings();
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         self.about_window(&ctx);
@@ -489,6 +515,32 @@ mod tests {
         let model = ShellModel::new(false);
         assert!(!model.visible());
         assert!(!model.quit_requested());
+    }
+
+    #[test]
+    fn a_show_request_reopens_a_minimized_window() {
+        // Mirrors what `UiShell::logic` does when eframe wakes it while hidden.
+        let control = Control::new();
+        let mut model = ShellModel::new(false);
+        control.request_show();
+
+        if control.take_show_request() {
+            model.show();
+        }
+
+        assert!(model.visible(), "a second launch reopens the window");
+        assert!(!control.take_show_request(), "the request is consumed once");
+    }
+
+    #[test]
+    fn settings_persist_only_after_an_edit_settles() {
+        assert!(!should_persist(false, false));
+        assert!(
+            !should_persist(true, false),
+            "an in-progress drag must not write the config"
+        );
+        assert!(should_persist(true, true));
+        assert!(!should_persist(false, true));
     }
 
     #[test]

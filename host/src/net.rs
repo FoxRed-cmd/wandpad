@@ -21,13 +21,11 @@ use tokio::sync::broadcast;
 use tokio::time::MissedTickBehavior;
 use tungstenite::error::Error as TungsteniteError;
 
+use crate::config::DEFAULT_PORT;
 use crate::input::{self, FakeBackend, InputBackend};
 use crate::proto::{self, error_code};
 use crate::session::{CommandQueueHandle, Session, SessionConfig, Step};
 use crate::status::StatusHandle;
-
-/// The default TCP port from `docs/spec.md` section 5.
-pub const DEFAULT_PORT: u16 = 17321;
 
 /// RFC 6455 normal closure.
 const CLOSE_NORMAL: u16 = 1000;
@@ -113,6 +111,7 @@ impl Server {
     where
         F: Future<Output = ()> + Send + 'static,
     {
+        let status = self.status.clone();
         let state = AppState {
             backend: self.backend,
             config: self.config,
@@ -121,9 +120,11 @@ impl Server {
         };
         let app = Router::new().route("/", any(ws_handler)).with_state(state);
 
-        axum::serve(self.listener, app)
+        let result = axum::serve(self.listener, app)
             .with_graceful_shutdown(shutdown)
-            .await
+            .await;
+        status.set_stopped();
+        result
     }
 }
 
@@ -174,7 +175,9 @@ impl Drop for ActiveSession {
 }
 
 async fn handle_socket(mut socket: WebSocket, state: AppState) {
-    let _active = ActiveSession::new(state.status.clone());
+    // A TCP/WebSocket connection is not yet a Session: only a valid `hello`
+    // starts one, so unauthenticated sockets never show up in status.
+    let mut active: Option<ActiveSession> = None;
     let mut session = Session::new(state.config.clone(), Instant::now());
     let commands = session.commands();
     let worker = tokio::spawn(inject_commands(commands.clone(), state.backend.clone()));
@@ -189,6 +192,9 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
                 match incoming {
                     Some(Ok(WsMessage::Text(text))) => {
                         let step = session.on_text(text.as_str(), Instant::now());
+                        if active.is_none() && session.is_active() {
+                            active = Some(ActiveSession::new(state.status.clone()));
+                        }
                         if let Some(terminal) = handle_step(&mut socket, step).await {
                             break 'session Some(terminal);
                         }

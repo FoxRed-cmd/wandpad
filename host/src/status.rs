@@ -23,20 +23,25 @@ pub struct HostStatus {
 impl HostStatus {
     /// The one-line state printed by `wandpad status`.
     pub fn summary(&self) -> String {
-        let sessions = match self.active_sessions {
-            0 => "no active Session".to_owned(),
-            1 => "1 active Session".to_owned(),
-            count => format!("{count} active Sessions"),
-        };
         format!(
-            "running on port {}; {sessions}; full text {}",
+            "running on port {}; {}; full text {}",
             self.port,
+            session_summary(self.active_sessions),
             if self.text_full {
                 "available"
             } else {
                 "unavailable"
             }
         )
+    }
+}
+
+/// The single wording for a Session count, shared by the CLI and the window.
+pub fn session_summary(active_sessions: usize) -> String {
+    match active_sessions {
+        0 => "no active Session".to_owned(),
+        1 => "1 active Session".to_owned(),
+        count => format!("{count} active Sessions"),
     }
 }
 
@@ -64,6 +69,11 @@ impl StatusHandle {
         let mut status = self.lock();
         status.port = port;
         status.listening = true;
+    }
+
+    /// Record that the listener stopped (or never started).
+    pub fn set_stopped(&self) {
+        self.lock().listening = false;
     }
 
     /// Record that a Session connected.
@@ -164,5 +174,23 @@ mod tests {
         clone.session_started();
 
         assert_eq!(status.snapshot().active_sessions, 1);
+    }
+
+    #[test]
+    fn the_session_wording_is_owned_by_one_helper() {
+        assert_eq!(session_summary(0), "no active Session");
+        assert_eq!(session_summary(1), "1 active Session");
+        assert_eq!(session_summary(2), "2 active Sessions");
+    }
+
+    #[test]
+    fn a_stopped_listener_is_not_reported_as_running() {
+        let status = StatusHandle::new(17321, false);
+        status.set_listening(18000);
+
+        status.set_stopped();
+
+        assert!(!status.snapshot().listening);
+        assert_eq!(status.snapshot().port, 18000);
     }
 }

@@ -8,7 +8,7 @@
 
 use std::env;
 use std::fmt;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -86,6 +86,9 @@ impl Config {
     ///
     /// The write goes to a sibling temporary file first and is then renamed
     /// over the destination, so a crash cannot leave a half-written config.
+    /// On Unix the file is created with mode `0600` (the config will hold the
+    /// pairing secret); Windows inherits the private ACL of the user's
+    /// `%APPDATA%` directory.
     pub fn save_to(&self, path: &Path) -> Result<(), ConfigError> {
         let parent = path.parent().ok_or_else(|| {
             ConfigError::new(format!("{} has no parent directory", path.display()))
@@ -102,9 +105,10 @@ impl Config {
         let temporary = temporary_path(path);
 
         let write = || -> io::Result<()> {
-            let mut file = fs::File::create(&temporary)?;
+            let mut file = create_private_file(&temporary)?;
             file.write_all(text.as_bytes())?;
             file.sync_all()?;
+            tighten_permissions(&file)?;
             Ok(())
         };
         if let Err(error) = write() {
@@ -131,22 +135,76 @@ impl Config {
     }
 }
 
+/// Create the temporary config file, requesting owner-only access on Unix.
+fn create_private_file(path: &Path) -> io::Result<fs::File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // The mode is applied at creation time; the process umask cannot
+        // widen it.
+        options.mode(0o600);
+    }
+    match options.open(path) {
+        // A previous crash can leave a temporary file behind.
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            fs::remove_file(path)?;
+            options.open(path)
+        }
+        result => result,
+    }
+}
+
+/// Make sure an existing file is owner-only too (belt and braces).
+#[cfg(unix)]
+fn tighten_permissions(file: &fs::File) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+}
+
+#[cfg(not(unix))]
+fn tighten_permissions(_file: &fs::File) -> io::Result<()> {
+    Ok(())
+}
+
 /// Rename `temporary` over `destination`.
 #[cfg(not(windows))]
 fn replace_file(temporary: &Path, destination: &Path) -> io::Result<()> {
     fs::rename(temporary, destination)
 }
 
-/// Windows refuses to rename onto an existing file, so remove it first.
+/// Replace the destination atomically.
+///
+/// `MoveFileExW` with `MOVEFILE_REPLACE_EXISTING` is the Windows primitive for
+/// an atomic replace; a plain rename cannot overwrite an existing file.
 #[cfg(windows)]
 fn replace_file(temporary: &Path, destination: &Path) -> io::Result<()> {
-    match fs::rename(temporary, destination) {
-        Ok(()) => Ok(()),
-        Err(_) if destination.exists() => {
-            fs::remove_file(destination)?;
-            fs::rename(temporary, destination)
-        }
-        Err(error) => Err(error),
+    use std::os::windows::ffi::OsStrExt;
+
+    use windows_sys::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+
+    fn wide(path: &Path) -> Vec<u16> {
+        path.as_os_str().encode_wide().chain(Some(0)).collect()
+    }
+
+    let source = wide(temporary);
+    let target = wide(destination);
+    // SAFETY: both pointers are NUL-terminated UTF-16 strings that live for
+    // the duration of the call.
+    let replaced = unsafe {
+        MoveFileExW(
+            source.as_ptr(),
+            target.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if replaced == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
     }
 }
 
@@ -160,17 +218,18 @@ fn temporary_path(path: &Path) -> PathBuf {
 
 /// `$XDG_CONFIG_HOME/wandpad` or `%APPDATA%\Wandpad`.
 pub fn config_dir() -> PathBuf {
-    if cfg!(windows)
-        && let Some(appdata) = env::var_os("APPDATA")
-        && !appdata.is_empty()
-    {
-        return PathBuf::from(appdata).join("Wandpad");
+    if cfg!(windows) {
+        if let Some(appdata) = env::var_os("APPDATA") {
+            if !appdata.is_empty() {
+                return PathBuf::from(appdata).join("Wandpad");
+            }
+        }
     }
 
-    if let Some(xdg) = env::var_os("XDG_CONFIG_HOME")
-        && !xdg.is_empty()
-    {
-        return PathBuf::from(xdg).join("wandpad");
+    if let Some(xdg) = env::var_os("XDG_CONFIG_HOME") {
+        if !xdg.is_empty() {
+            return PathBuf::from(xdg).join("wandpad");
+        }
     }
 
     home_dir()
@@ -334,6 +393,41 @@ mod tests {
         config.save_to(&path).expect("overwrite the settings");
 
         assert_eq!(Config::load_from(&path).expect("reload"), config);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_config_file_is_owner_only_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new();
+        let path = dir.file();
+        Config::default().save_to(&path).expect("save the settings");
+
+        let mode = fs::metadata(&path)
+            .expect("stat the config")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "config mode was {mode:o}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_tightens_a_previously_permissive_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new();
+        let path = dir.file();
+        fs::write(&path, "port = 17321\n").expect("write a permissive config");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("chmod 0644");
+
+        Config::default().save_to(&path).expect("save the settings");
+
+        let mode = fs::metadata(&path)
+            .expect("stat the config")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "config mode was {mode:o}");
     }
 
     #[test]
