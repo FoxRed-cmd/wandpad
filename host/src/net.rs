@@ -19,7 +19,7 @@ use axum::response::Response;
 use axum::routing::any;
 use axum::serve::Listener;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::broadcast;
+use tokio::sync::{Semaphore, broadcast};
 use tokio::task::JoinSet;
 use tokio::time::{MissedTickBehavior, timeout};
 use tokio_rustls::TlsAcceptor;
@@ -96,7 +96,7 @@ impl Server {
                 .server_config()
                 .map_err(|error| io::Error::other(error.to_string()))?,
         );
-        status.set_identity_fingerprint(identity.fingerprint().colon_hex());
+        status.set_identity_fingerprint(identity.fingerprint());
         let listener = TcpListener::bind(address).await?;
         let address = listener.local_addr()?;
         status.set_listening(address.port());
@@ -139,6 +139,7 @@ impl Server {
         let listener = TlsListener {
             inner: self.listener,
             acceptor: self.acceptor,
+            permits: Arc::new(Semaphore::new(MAX_IN_FLIGHT_HANDSHAKES)),
             pending: JoinSet::new(),
         };
 
@@ -154,30 +155,70 @@ impl Server {
 ///
 /// Handshakes run in their own tasks: a client that opens TCP and then sends
 /// nothing cannot block every later Client behind it. A handshake that does
-/// not finish within [`TLS_HANDSHAKE_TIMEOUT`] is dropped.
+/// not finish within [`TLS_HANDSHAKE_TIMEOUT`] is dropped, and
+/// [`MAX_IN_FLIGHT_HANDSHAKES`] bounds how many run at once. Repeated accept
+/// errors back off instead of spinning.
 struct TlsListener {
     inner: TcpListener,
     acceptor: TlsAcceptor,
+    permits: Arc<Semaphore>,
     pending: JoinSet<Option<(TlsStream<TcpStream>, SocketAddr)>>,
 }
 
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_IN_FLIGHT_HANDSHAKES: usize = 64;
+const ACCEPT_BACKOFF_START: Duration = Duration::from_millis(20);
+const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(1);
 
 impl Listener for TlsListener {
     type Io = TlsStream<TcpStream>;
     type Addr = SocketAddr;
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        let mut backoff = ACCEPT_BACKOFF_START;
         loop {
             tokio::select! {
                 accepted = self.inner.accept() => {
-                    let Ok((stream, address)) = accepted else {
-                        // A transient accept error must not stop the Host; the
-                        // next iteration tries again.
-                        continue;
+                    let (stream, address) = match accepted {
+                        Ok(accepted) => {
+                            backoff = ACCEPT_BACKOFF_START;
+                            accepted
+                        }
+                        Err(error) => {
+                            // Do not stop the Host on a transient error, but do
+                            // not spin on a persistent one (for example EMFILE).
+                            eprintln!(
+                                "wandpad: TLS accept failed: {error}; retrying in {backoff:?}"
+                            );
+                            tokio::select! {
+                                _ = tokio::time::sleep(backoff) => {}
+                                result = self.pending.join_next(), if !self.pending.is_empty() => {
+                                    if let Some(Ok(Some(connection))) = result {
+                                        return connection;
+                                    }
+                                }
+                            }
+                            backoff = (backoff * 2).min(ACCEPT_BACKOFF_MAX);
+                            continue;
+                        }
+                    };
+                    let permit = match self.permits.clone().try_acquire_owned() {
+                        Ok(permit) => permit,
+                        Err(_) => {
+                            // At capacity: drop this connection rather than
+                            // spawn an unbounded task. Finished handshakes are
+                            // still reaped so a permit becomes available.
+                            if let Some(result) = self.pending.join_next().await
+                                && let Ok(Some(connection)) = result
+                            {
+                                return connection;
+                            }
+                            continue;
+                        }
                     };
                     let acceptor = self.acceptor.clone();
                     self.pending.spawn(async move {
+                        let _permit = permit;
                         match timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
                             Ok(Ok(tls)) => Some((tls, address)),
                             // A plaintext client, an old TLS version or a

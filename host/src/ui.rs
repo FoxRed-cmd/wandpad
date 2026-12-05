@@ -278,8 +278,10 @@ impl UiShell {
                 match &status.identity_fingerprint {
                     Some(fingerprint) => {
                         let response = ui.add(
-                            egui::Label::new(egui::RichText::new(fingerprint).monospace())
-                                .selectable(true),
+                            egui::Label::new(
+                                egui::RichText::new(fingerprint.to_string()).monospace(),
+                            )
+                            .selectable(true),
                         );
                         response.on_hover_text(
                             "SHA-256 fingerprint of the Host certificate's public key. \

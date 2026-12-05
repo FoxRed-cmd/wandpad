@@ -34,12 +34,11 @@ class HostConnection(
     private val scope: CoroutineScope,
     private val clientName: String,
     private val clientVersion: String,
-    private val address: HostAddress,
-    private val fingerprint: Fingerprint,
+    private val pinned: PinnedHost,
     private val onState: (SessionState) -> Unit,
 ) {
-    val url: String = address.url
-    private val http = pinnedClient(fingerprint, address.host)
+    val url: String = pinned.address.url
+    private val http = pinnedClient(pinned.fingerprint)
     private var socket: WebSocket? = null
     private var heartbeat: Job? = null
     private var pingId = 0L

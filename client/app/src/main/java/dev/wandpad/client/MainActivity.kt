@@ -84,6 +84,7 @@ class MainActivity : ComponentActivity() {
                         binder = sessionBinder,
                         initialAddress = initialAddress,
                         initialFingerprint = initialFingerprint,
+                        fingerprintFor = ::storedFingerprint,
                         onConnect = ::connect,
                     )
                 }
@@ -119,15 +120,24 @@ class MainActivity : ComponentActivity() {
         startForegroundService(Intent(this, SessionService::class.java))
     }
 
-    /** Save a valid address and pinned identity, then ask the service to connect. */
+    /** Save a valid address and use the pinned identity, then ask the service to connect. */
     private fun connect(address: String, fingerprint: String): Boolean {
         val parsedAddress = HostAddress.parse(address) ?: return false
         val parsedFingerprint = Fingerprint.parse(fingerprint) ?: return false
         HostSettings.save(this, parsedAddress)
-        HostSettings.saveFingerprint(this, parsedAddress, parsedFingerprint)
+        // A first pin or an explicitly changed field is a user action; the
+        // prefilled value for an unchanged address only verifies the stored pin.
+        HostSettings.saveFingerprintIfChanged(this, parsedAddress, parsedFingerprint)
         startSession()
         return true
     }
+
+    /** The stored pin for [address], shown when the address field changes. */
+    private fun storedFingerprint(address: String): String =
+        HostAddress.parse(address)
+            ?.let { HostSettings.loadFingerprint(this, it) }
+            ?.display
+            ?: ""
 
     private fun requestNotificationPermission() {
         if (
@@ -145,6 +155,7 @@ fun SessionScreen(
     binder: SessionService.LocalBinder?,
     initialAddress: String,
     initialFingerprint: String,
+    fingerprintFor: (String) -> String,
     onConnect: (String, String) -> Boolean,
     modifier: Modifier = Modifier,
 ) {
@@ -188,7 +199,9 @@ fun SessionScreen(
                     invalidFingerprint = invalidFingerprint,
                     onAddressChange = {
                         address = it
+                        fingerprint = fingerprintFor(it)
                         invalidAddress = false
+                        invalidFingerprint = false
                     },
                     onFingerprintChange = {
                         fingerprint = it
@@ -216,7 +229,9 @@ fun SessionScreen(
                     invalidFingerprint = invalidFingerprint,
                     onAddressChange = {
                         address = it
+                        fingerprint = fingerprintFor(it)
                         invalidAddress = false
+                        invalidFingerprint = false
                     },
                     onFingerprintChange = {
                         fingerprint = it
@@ -357,6 +372,7 @@ private fun SessionScreenPreview() {
             binder = null,
             initialAddress = HostAddress.DEFAULT.text,
             initialFingerprint = "",
+            fingerprintFor = { "" },
             onConnect = { _, _ -> true },
         )
     }
