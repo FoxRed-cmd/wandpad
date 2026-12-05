@@ -586,9 +586,10 @@ class PadGesturePolishTest {
                 point(1, 200f, 100f, touchMajor = 63f),
             ),
         )
-        val commands = pad.twoFingerMove(200, 100f, 100f, 200f, 100f)
+        pad.twoFingerMove(15, 100f, 100f, 200f, 100f)
+        val commands = pad.twoFingerMove(25, 100f, 140f, 200f, 140f)
 
-        assertTrue("two normal fingers must stay a scroll", commands.scrolls().isEmpty())
+        assertTrue("normal fingers must still scroll", commands.scrolls().any { it.dy > 0f })
     }
 
     @Test
