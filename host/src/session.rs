@@ -1,0 +1,617 @@
+//! Session state: handshake, routing, heartbeat, backpressure and release-all.
+//!
+//! This module is transport-free on purpose: [`Session::on_text`] takes one
+//! wire frame and returns what the connection must do next. The WebSocket
+//! server in [`crate::net`] owns the socket, timers and real time.
+
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+use crate::input::Command;
+use crate::proto::{self, CloseDecision, Error, HelloOk, Message, MouseButton, Pong, Rejection};
+
+/// Tunables for one Session.
+#[derive(Debug, Clone)]
+pub struct SessionConfig {
+    /// Name advertised in `hello_ok`.
+    pub host_name: String,
+    /// Host version advertised in `hello_ok`.
+    pub version: String,
+    /// Whether the Host can type arbitrary Unicode.
+    pub text_full: bool,
+    /// How often the connection checks for silence.
+    pub heartbeat_interval: Duration,
+    /// Silence after which the Session is considered dead.
+    pub silence_timeout: Duration,
+    /// How many `Move` Commands may wait for the Input backend.
+    pub motion_capacity: usize,
+    /// Largest text frame accepted from the Client.
+    pub max_message_bytes: usize,
+}
+
+impl Default for SessionConfig {
+    fn default() -> Self {
+        Self {
+            host_name: "wandpad".to_owned(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            text_full: false,
+            heartbeat_interval: Duration::from_secs(1),
+            silence_timeout: Duration::from_secs(4),
+            motion_capacity: 256,
+            max_message_bytes: 64 * 1024,
+        }
+    }
+}
+
+/// What the connection must do after one frame or tick.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Step {
+    /// Send this message and keep reading.
+    Reply(Message),
+    /// Nothing to send.
+    Continue,
+    /// Send the error, then close the connection.
+    Reject(Rejection),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    AwaitingHello,
+    Active,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Held {
+    Key(u32),
+    Button(MouseButton),
+}
+
+/// A Session's protocol state, independent of the transport.
+#[derive(Debug)]
+pub struct Session {
+    config: SessionConfig,
+    phase: Phase,
+    queue: CommandQueue,
+    held: Vec<Held>,
+    last_seen: Instant,
+}
+
+impl Session {
+    pub fn new(config: SessionConfig, now: Instant) -> Self {
+        let queue = CommandQueue::new(config.motion_capacity);
+        Self {
+            config,
+            phase: Phase::AwaitingHello,
+            queue,
+            held: Vec::new(),
+            last_seen: now,
+        }
+    }
+
+    /// Feed one text frame received at `now`.
+    pub fn on_text(&mut self, frame: &str, now: Instant) -> Step {
+        self.last_seen = now;
+
+        if frame.len() > self.config.max_message_bytes {
+            return Step::Reject(rejection(
+                "frame_too_large",
+                format!(
+                    "frame is {} bytes; the limit is {}",
+                    frame.len(),
+                    self.config.max_message_bytes
+                ),
+            ));
+        }
+
+        let message = match proto::decode(frame) {
+            Ok(message) => message,
+            Err(error) => return Step::Reject(Rejection::from(error)),
+        };
+
+        if self.phase == Phase::AwaitingHello {
+            let Message::Hello(hello) = message else {
+                return Step::Reject(rejection(
+                    "expected_hello",
+                    "the first frame must be a hello",
+                ));
+            };
+            if let Err(mismatch) = proto::negotiate_version(hello.proto) {
+                return Step::Reject(Rejection::from(mismatch));
+            }
+            self.phase = Phase::Active;
+            return Step::Reply(Message::HelloOk(HelloOk {
+                host_name: self.config.host_name.clone(),
+                version: self.config.version.clone(),
+                text_full: self.config.text_full,
+            }));
+        }
+
+        match message {
+            Message::Move(movement) => self.queue.push(Command::Move {
+                dx: movement.dx,
+                dy: movement.dy,
+            }),
+            Message::Button(button) => {
+                self.set_held(Held::Button(button.b), button.down);
+                self.queue.push(Command::Button {
+                    button: button.b,
+                    down: button.down,
+                });
+            }
+            Message::Scroll(scroll) => self.queue.push(Command::Scroll {
+                dx: scroll.dx,
+                dy: scroll.dy,
+                finish: scroll.finish,
+            }),
+            Message::Key(key) => {
+                self.set_held(Held::Key(key.code), key.down);
+                self.queue.push(Command::Key {
+                    code: key.code,
+                    down: key.down,
+                });
+            }
+            Message::Text(text) => self.queue.push(Command::Text { text: text.text }),
+            Message::Media(media) => self.queue.push(Command::Media {
+                action: media.action,
+            }),
+            Message::Ping(ping) => {
+                return Step::Reply(Message::Pong(Pong {
+                    id: ping.id,
+                    ts: ping.ts,
+                }));
+            }
+            Message::Pong(_) => {}
+            unexpected => {
+                return Step::Reject(rejection(
+                    "unexpected_message",
+                    format!(
+                        "unexpected message type from the Client: {}",
+                        unexpected.type_name()
+                    ),
+                ));
+            }
+        }
+
+        Step::Continue
+    }
+
+    /// Binary frames are outside the JSON text protocol.
+    pub fn on_binary(&mut self, now: Instant) -> Step {
+        self.last_seen = now;
+        Step::Reject(rejection(
+            "bad_message",
+            "binary frames are not part of protocol 1",
+        ))
+    }
+
+    /// Record liveness for WebSocket control frames (ping/pong/close).
+    pub fn touch(&mut self, now: Instant) {
+        self.last_seen = now;
+    }
+
+    /// True when the Session has been silent for at least the timeout.
+    pub fn timed_out(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.last_seen) >= self.config.silence_timeout
+    }
+
+    /// Drain Commands produced by frames so far.
+    pub fn take_commands(&mut self) -> Vec<Command> {
+        std::iter::from_fn(|| self.queue.pop_front()).collect()
+    }
+
+    /// Release every held key and button, newest first.
+    pub fn release_all(&mut self) -> Vec<Command> {
+        let releases = self
+            .held
+            .iter()
+            .rev()
+            .map(|held| match held {
+                Held::Key(code) => Command::Key {
+                    code: *code,
+                    down: false,
+                },
+                Held::Button(button) => Command::Button {
+                    button: *button,
+                    down: false,
+                },
+            })
+            .collect();
+        self.held.clear();
+        releases
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.phase == Phase::Active
+    }
+
+    fn set_held(&mut self, held: Held, down: bool) {
+        if down {
+            if !self.held.contains(&held) {
+                self.held.push(held);
+            }
+        } else {
+            self.held.retain(|current| *current != held);
+        }
+    }
+}
+
+fn rejection(code: &str, message: impl Into<String>) -> Rejection {
+    Rejection {
+        error: Error {
+            code: code.to_owned(),
+            message: message.into(),
+        },
+        close: CloseDecision::AfterError,
+    }
+}
+
+/// Buffers Commands between the socket and the Input backend.
+///
+/// Motion is best effort: adjacent `Move` Commands coalesce, and once the
+/// motion budget is exhausted the oldest queued motion is dropped. Keys,
+/// buttons, text, scroll and media are never dropped.
+#[derive(Debug)]
+pub struct CommandQueue {
+    commands: VecDeque<Command>,
+    motion_capacity: usize,
+}
+
+impl CommandQueue {
+    pub fn new(motion_capacity: usize) -> Self {
+        Self {
+            commands: VecDeque::new(),
+            motion_capacity,
+        }
+    }
+
+    pub fn push(&mut self, command: Command) {
+        let Command::Move { dx, dy } = command else {
+            // Keys, buttons, text, scroll and media are never dropped.
+            self.commands.push_back(command);
+            return;
+        };
+
+        if let Some(Command::Move {
+            dx: queued_dx,
+            dy: queued_dy,
+        }) = self.commands.back_mut()
+        {
+            *queued_dx += dx;
+            *queued_dy += dy;
+            return;
+        }
+
+        let queued_motion = self
+            .commands
+            .iter()
+            .filter(|queued| matches!(queued, Command::Move { .. }))
+            .count();
+        if queued_motion >= self.motion_capacity {
+            self.drop_oldest_motion();
+        }
+        self.commands.push_back(Command::Move { dx, dy });
+    }
+
+    pub fn pop_front(&mut self) -> Option<Command> {
+        self.commands.pop_front()
+    }
+
+    pub fn len(&self) -> usize {
+        self.commands.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.commands.is_empty()
+    }
+
+    fn drop_oldest_motion(&mut self) {
+        if let Some(index) = self
+            .commands
+            .iter()
+            .position(|queued| matches!(queued, Command::Move { .. }))
+        {
+            self.commands.remove(index);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::MediaAction;
+
+    const HELLO: &str = include_str!("../../protocol/fixtures/hello.json");
+
+    fn config() -> SessionConfig {
+        SessionConfig {
+            host_name: "desk".to_owned(),
+            version: "0.1.0".to_owned(),
+            text_full: true,
+            ..SessionConfig::default()
+        }
+    }
+
+    fn started() -> (Session, Instant) {
+        let now = Instant::now();
+        let mut session = Session::new(config(), now);
+        assert_eq!(
+            session.on_text(HELLO, now),
+            Step::Reply(Message::HelloOk(HelloOk {
+                host_name: "desk".to_owned(),
+                version: "0.1.0".to_owned(),
+                text_full: true,
+            }))
+        );
+        (session, now)
+    }
+
+    fn movement(dx: f64) -> Command {
+        Command::Move { dx, dy: 0.0 }
+    }
+
+    fn key(code: u32) -> Command {
+        Command::Key { code, down: true }
+    }
+
+    #[test]
+    fn defaults_are_one_second_and_four_seconds() {
+        let config = SessionConfig::default();
+        assert_eq!(config.heartbeat_interval, Duration::from_secs(1));
+        assert_eq!(config.silence_timeout, Duration::from_secs(4));
+    }
+
+    #[test]
+    fn the_first_frame_must_be_hello() {
+        let now = Instant::now();
+        let mut session = Session::new(config(), now);
+
+        let Step::Reject(rejection) = session.on_text(r#"{"t":"move","dx":1.0,"dy":2.0}"#, now)
+        else {
+            panic!("a session that does not start with hello is rejected");
+        };
+        assert_eq!(rejection.error.code, "expected_hello");
+        assert!(!rejection.error.message.is_empty());
+    }
+
+    #[test]
+    fn malformed_first_frame_is_rejected_with_bad_message() {
+        let now = Instant::now();
+        let mut session = Session::new(config(), now);
+
+        let Step::Reject(rejection) = session.on_text("not json", now) else {
+            panic!("malformed first frame is rejected");
+        };
+        assert_eq!(rejection.error.code, "bad_message");
+    }
+
+    #[test]
+    fn a_version_mismatch_asks_the_user_to_update_wandpad() {
+        let now = Instant::now();
+        let mut session = Session::new(config(), now);
+        let hello = HELLO.replace("\"proto\": 1", "\"proto\": 2");
+
+        let Step::Reject(rejection) = session.on_text(&hello, now) else {
+            panic!("a different major version is rejected");
+        };
+        assert_eq!(rejection.error.code, "version_mismatch");
+        assert!(
+            rejection.error.message.contains("update Wandpad"),
+            "error was: {}",
+            rejection.error.message
+        );
+    }
+
+    #[test]
+    fn commands_are_queued_in_wire_order() {
+        let (mut session, now) = started();
+
+        for frame in [
+            r#"{"t":"move","dx":3.5,"dy":-1.25}"#,
+            r#"{"t":"button","b":"left","down":true}"#,
+            r#"{"t":"scroll","dx":0.0,"dy":12.5,"finish":false}"#,
+            r#"{"t":"key","code":30,"down":true}"#,
+            r#"{"t":"text","text":"hi"}"#,
+            r#"{"t":"media","action":"play_pause"}"#,
+        ] {
+            assert_eq!(session.on_text(frame, now), Step::Continue, "{frame}");
+        }
+
+        assert_eq!(
+            session.take_commands(),
+            vec![
+                Command::Move { dx: 3.5, dy: -1.25 },
+                Command::Button {
+                    button: MouseButton::Left,
+                    down: true
+                },
+                Command::Scroll {
+                    dx: 0.0,
+                    dy: 12.5,
+                    finish: false
+                },
+                Command::Key {
+                    code: 30,
+                    down: true
+                },
+                Command::Text {
+                    text: "hi".to_owned()
+                },
+                Command::Media {
+                    action: MediaAction::PlayPause
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn ping_is_answered_with_the_same_id_and_timestamp() {
+        let (mut session, now) = started();
+
+        assert_eq!(
+            session.on_text(r#"{"t":"ping","id":42,"ts":1767225600000}"#, now),
+            Step::Reply(Message::Pong(Pong {
+                id: 42,
+                ts: 1767225600000
+            }))
+        );
+    }
+
+    #[test]
+    fn server_only_and_unknown_messages_are_rejected_after_handshake() {
+        let (mut session, now) = started();
+
+        let Step::Reject(rejection) =
+            session.on_text(r#"{"t":"pair","token":"x","client_name":"y"}"#, now)
+        else {
+            panic!("unexpected Client message is rejected");
+        };
+        assert_eq!(rejection.error.code, "unexpected_message");
+        assert!(rejection.error.message.contains("pair"));
+    }
+
+    #[test]
+    fn an_oversized_frame_is_rejected_before_decoding() {
+        let now = Instant::now();
+        let mut session = Session::new(
+            SessionConfig {
+                max_message_bytes: 32,
+                ..config()
+            },
+            now,
+        );
+        let oversized = format!(r#"{{"t":"hello","pad":"{}"}}"#, "x".repeat(100));
+
+        let Step::Reject(rejection) = session.on_text(&oversized, now) else {
+            panic!("oversized frame is rejected");
+        };
+        assert_eq!(rejection.error.code, "frame_too_large");
+    }
+
+    #[test]
+    fn binary_frames_are_rejected() {
+        let (mut session, now) = started();
+
+        let Step::Reject(rejection) = session.on_binary(now) else {
+            panic!("binary frame is rejected");
+        };
+        assert_eq!(rejection.error.code, "bad_message");
+    }
+
+    #[test]
+    fn release_all_releases_keys_and_buttons_in_reverse_press_order() {
+        let (mut session, now) = started();
+
+        for frame in [
+            r#"{"t":"key","code":30,"down":true}"#,
+            r#"{"t":"button","b":"left","down":true}"#,
+            r#"{"t":"key","code":31,"down":true}"#,
+        ] {
+            assert_eq!(session.on_text(frame, now), Step::Continue);
+        }
+        session.take_commands();
+
+        assert_eq!(
+            session.release_all(),
+            vec![
+                Command::Key {
+                    code: 31,
+                    down: false
+                },
+                Command::Button {
+                    button: MouseButton::Left,
+                    down: false
+                },
+                Command::Key {
+                    code: 30,
+                    down: false
+                },
+            ]
+        );
+        assert!(session.release_all().is_empty(), "release happens once");
+    }
+
+    #[test]
+    fn a_released_input_is_not_released_twice() {
+        let (mut session, now) = started();
+
+        session.on_text(r#"{"t":"key","code":30,"down":true}"#, now);
+        session.on_text(r#"{"t":"key","code":30,"down":false}"#, now);
+        session.take_commands();
+
+        assert!(session.release_all().is_empty());
+    }
+
+    #[test]
+    fn four_seconds_of_silence_times_out_a_started_session() {
+        let (session, now) = started();
+
+        assert!(!session.timed_out(now + Duration::from_millis(3_999)));
+        assert!(session.timed_out(now + Duration::from_secs(4)));
+    }
+
+    #[test]
+    fn activity_postpones_the_timeout() {
+        let (mut session, now) = started();
+
+        session.touch(now + Duration::from_secs(3));
+        assert!(!session.timed_out(now + Duration::from_secs(6)));
+        assert!(session.timed_out(now + Duration::from_secs(7)));
+    }
+
+    // CommandQueue tests.
+
+    #[test]
+    fn adjacent_motion_coalesces() {
+        let mut queue = CommandQueue::new(8);
+
+        queue.push(movement(1.0));
+        queue.push(movement(2.5));
+
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue.pop_front(), Some(Command::Move { dx: 3.5, dy: 0.0 }));
+    }
+
+    #[test]
+    fn motion_beyond_capacity_drops_the_oldest_motion() {
+        let mut queue = CommandQueue::new(2);
+
+        queue.push(movement(1.0));
+        queue.push(key(1));
+        queue.push(movement(2.0));
+        queue.push(key(2));
+        queue.push(movement(3.0));
+
+        let queued: Vec<_> = std::iter::from_fn(|| queue.pop_front()).collect();
+        assert_eq!(
+            queued,
+            vec![key(1), movement(2.0), key(2), movement(3.0)],
+            "the oldest motion leaves first and controls stay in order"
+        );
+    }
+
+    #[test]
+    fn keys_buttons_and_text_are_never_dropped() {
+        let mut queue = CommandQueue::new(1);
+
+        queue.push(movement(1.0));
+        queue.push(key(30));
+        queue.push(Command::Text {
+            text: "hi".to_owned(),
+        });
+        queue.push(movement(2.0));
+        queue.push(key(31));
+
+        let queued: Vec<_> = std::iter::from_fn(|| queue.pop_front()).collect();
+        assert_eq!(
+            queued,
+            vec![
+                key(30),
+                Command::Text {
+                    text: "hi".to_owned()
+                },
+                movement(2.0),
+                key(31),
+            ]
+        );
+    }
+}
