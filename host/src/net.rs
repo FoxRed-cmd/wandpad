@@ -28,10 +28,10 @@ use tungstenite::error::Error as TungsteniteError;
 
 use crate::config::DEFAULT_PORT;
 use crate::identity::HostIdentity;
-use crate::input::{self, InputBackend};
+use crate::input::{self, Command, InputBackend, TextInjector};
 use crate::latency::LatencyRecorder;
-use crate::proto::{self, error_code};
-use crate::session::{CommandQueueHandle, Session, SessionConfig, Step};
+use crate::proto::{self, Message, TextFullUpdate, error_code};
+use crate::session::{CommandQueueHandle, Session, SessionConfig, Step, TimedCommand};
 use crate::status::StatusHandle;
 
 /// RFC 6455 normal closure.
@@ -42,6 +42,9 @@ const CLOSE_PROTOCOL_ERROR: u16 = 1002;
 #[derive(Clone)]
 struct AppState {
     backend: Arc<dyn InputBackend>,
+    /// The full-text injector, when this Host has one. `None` means every
+    /// `text` Command uses the backend's own layout mapping.
+    text: Option<Arc<dyn TextInjector>>,
     config: SessionConfig,
     status: StatusHandle,
     disconnect: broadcast::Sender<()>,
@@ -66,6 +69,7 @@ pub struct Server {
     listener: TcpListener,
     acceptor: TlsAcceptor,
     backend: Arc<dyn InputBackend>,
+    text: Option<Arc<dyn TextInjector>>,
     config: SessionConfig,
     status: StatusHandle,
     disconnect: broadcast::Sender<()>,
@@ -79,14 +83,15 @@ impl Server {
         config: SessionConfig,
         identity: HostIdentity,
     ) -> io::Result<Self> {
-        let status = StatusHandle::new(DEFAULT_PORT, config.text_full);
-        Self::bind_with_status(address, backend, config, status, identity).await
+        let status = StatusHandle::new(DEFAULT_PORT);
+        Self::bind_with_status(address, backend, None, config, status, identity).await
     }
 
     /// Bind the TLS WebSocket endpoint and publish its state through `status`.
     pub async fn bind_with_status(
         address: impl tokio::net::ToSocketAddrs,
         backend: Arc<dyn InputBackend>,
+        text: Option<Arc<dyn TextInjector>>,
         mut config: SessionConfig,
         status: StatusHandle,
         identity: HostIdentity,
@@ -100,6 +105,9 @@ impl Server {
         // The Client needs to know what this backend can inject before it
         // chooses gestures (a mouse-only Host must not receive a pinch key).
         config.capabilities = backend.capabilities();
+        // Every Session reads the one live value, never a copy taken at bind
+        // or accept time.
+        config.text_full = status.text_full();
         let listener = TcpListener::bind(address).await?;
         let address = listener.local_addr()?;
         status.set_listening(address.port());
@@ -108,6 +116,7 @@ impl Server {
             listener,
             acceptor,
             backend,
+            text,
             config,
             status,
             disconnect,
@@ -134,6 +143,7 @@ impl Server {
         let status = self.status.clone();
         let state = AppState {
             backend: self.backend,
+            text: self.text,
             config: self.config,
             status: self.status,
             disconnect: self.disconnect,
@@ -296,20 +306,22 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
     // A TCP/WebSocket connection is not yet a Session: only a valid `hello`
     // starts one, so unauthenticated sockets never show up in status.
     let mut active: Option<ActiveSession> = None;
-    // `text_full` can change while the Host is running (a grant is made or
-    // lost), so each new Session advertises the live value rather than the
-    // one captured when the listener bound.
-    let mut session_config = state.config.clone();
-    session_config.text_full = state.status.snapshot().text_full;
-    let mut session = Session::new(session_config, Instant::now());
+    // `text_full` is a live handle: `hello_ok` reads it at send time and the
+    // watch below pushes flips to a Session that is already attached.
+    let mut session = Session::new(state.config.clone(), Instant::now());
     let commands = session.commands();
     let latency = Arc::new(LatencyRecorder::new());
     let worker = tokio::spawn(inject_commands(
         commands.clone(),
         state.backend.clone(),
+        state.text.clone(),
         latency.clone(),
     ));
     let mut disconnect = state.disconnect.subscribe();
+    let mut text_updates = state.status.text_full().subscribe();
+    let mut watch_text = true;
+    // The value this Session last sent to the Client.
+    let mut advertised_text_full = state.status.text_full().get();
 
     let mut heartbeat = tokio::time::interval(state.config.heartbeat_interval);
     heartbeat.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -322,6 +334,9 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
                         let step = session.on_text(text.as_str(), Instant::now());
                         if active.is_none() && session.is_active() {
                             active = Some(ActiveSession::new(state.status.clone()));
+                        }
+                        if let Step::Reply(Message::HelloOk(hello)) = &step {
+                            advertised_text_full = hello.text_full;
                         }
                         if let Some(terminal) = handle_step(&mut socket, step).await {
                             break 'session Some(terminal);
@@ -353,6 +368,23 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
                         break 'session None;
                     }
                     None => break 'session None,
+                }
+            }
+            changed = text_updates.changed(), if watch_text => {
+                match changed {
+                    Ok(()) => {
+                        let value = *text_updates.borrow_and_update();
+                        if session.is_active() && value != advertised_text_full {
+                            let update = Message::TextFull(TextFullUpdate { v: value });
+                            let _ = socket
+                                .send(WsMessage::Text(update.encode().into()))
+                                .await;
+                            advertised_text_full = value;
+                        }
+                    }
+                    // The Host is shutting down; stop watching instead of
+                    // spinning on a closed channel.
+                    Err(_) => watch_text = false,
                 }
             }
             _ = heartbeat.tick() => {
@@ -458,47 +490,99 @@ fn is_capacity_error(error: &axum::Error) -> bool {
 
 /// Consume Commands off the shared queue and realize them on the backend.
 ///
+/// This is the one ordered injection path: a `text` Command either goes to
+/// the portal (and is awaited) or to the backend's layout mapping before the
+/// Commands that follow it, so `text` followed by `key` cannot overtake.
 /// Injection runs on the blocking pool because real platform backends make
 /// blocking OS calls.
 async fn inject_commands(
     commands: CommandQueueHandle,
     backend: Arc<dyn InputBackend>,
+    text: Option<Arc<dyn TextInjector>>,
     latency: Arc<LatencyRecorder>,
 ) {
     loop {
         commands.wait_for_work().await;
         let batch = commands.drain_timed();
         let had_work = !batch.is_empty();
-        if had_work {
-            let backend = backend.clone();
-            let latency = latency.clone();
-            let injected = tokio::task::spawn_blocking(move || {
-                for timed in &batch {
-                    // Only a realized Command is a real command-to-inject
-                    // sample. A backend that refuses the Command (for example
-                    // a mouse-only M0 backend receiving `key`) never injected
-                    // anything, so it must not improve the percentiles.
-                    match input::apply(backend.as_ref(), &timed.command) {
-                        Ok(()) => latency.record(timed.received.elapsed()),
-                        Err(error) => {
-                            // The Session stays open, but this Command did not
-                            // reach the desktop. A runtime EACCES already
-                            // contains the setup/re-login remediation from the
-                            // backend, so surface it verbatim instead of
-                            // discarding it.
-                            eprintln!("wandpad: input injection failed: {error}");
-                        }
-                    }
+        let mut plain: Vec<TimedCommand> = Vec::new();
+
+        for timed in batch {
+            // The capability is checked once, at the boundary, at dequeue
+            // time. A grant that disappears after this check makes
+            // `type_text` fail and the text falls back below.
+            let portal_text = match (&text, &timed.command) {
+                (Some(injector), Command::Text { text }) if injector.is_full_text() => {
+                    Some((Arc::clone(injector), text.clone()))
                 }
-            })
-            .await;
-            if let Err(error) = injected {
-                eprintln!("wandpad: the input injection worker stopped unexpectedly: {error}");
+                _ => None,
+            };
+            let Some((injector, string)) = portal_text else {
+                plain.push(timed);
+                continue;
+            };
+
+            // Everything queued before the text must reach the desktop first.
+            inject_batch(std::mem::take(&mut plain), backend.clone(), latency.clone()).await;
+            match injector.type_text(&string).await {
+                Ok(()) => latency.record(timed.received.elapsed()),
+                Err(error) => {
+                    // Never drop text: the grant was lost while this Command
+                    // waited, so type it with the layout keycodes in the same
+                    // ordered position.
+                    eprintln!(
+                        "wandpad: full text is no longer available ({error}); using layout keycodes"
+                    );
+                    inject_batch(
+                        vec![TimedCommand {
+                            received: timed.received,
+                            command: Command::Text { text: string },
+                        }],
+                        backend.clone(),
+                        latency.clone(),
+                    )
+                    .await;
+                }
             }
         }
+
+        inject_batch(plain, backend.clone(), latency.clone()).await;
         if commands.is_closed() && !had_work {
             break;
         }
+    }
+}
+
+/// Realize one ordered run of Commands on the blocking pool.
+async fn inject_batch(
+    batch: Vec<TimedCommand>,
+    backend: Arc<dyn InputBackend>,
+    latency: Arc<LatencyRecorder>,
+) {
+    if batch.is_empty() {
+        return;
+    }
+    let injected = tokio::task::spawn_blocking(move || {
+        for timed in &batch {
+            // Only a realized Command is a real command-to-inject sample. A
+            // backend that refuses the Command (for example a mouse-only M0
+            // backend receiving `key`) never injected anything, so it must
+            // not improve the percentiles.
+            match input::apply(backend.as_ref(), &timed.command) {
+                Ok(()) => latency.record(timed.received.elapsed()),
+                Err(error) => {
+                    // The Session stays open, but this Command did not reach
+                    // the desktop. A runtime EACCES already contains the
+                    // setup/re-login remediation from the backend, so surface
+                    // it verbatim instead of discarding it.
+                    eprintln!("wandpad: input injection failed: {error}");
+                }
+            }
+        }
+    })
+    .await;
+    if let Err(error) = injected {
+        eprintln!("wandpad: the input injection worker stopped unexpectedly: {error}");
     }
 }
 
@@ -592,9 +676,15 @@ mod tests {
     }
 
     fn queue_with(command: Command) -> CommandQueueHandle {
+        queue_with_commands([command])
+    }
+
+    fn queue_with_commands(commands: impl IntoIterator<Item = Command>) -> CommandQueueHandle {
         let session = Session::new(SessionConfig::default(), Instant::now());
         let queue = session.commands();
-        queue.push(command);
+        for command in commands {
+            queue.push(command);
+        }
         queue.close();
         queue
     }
@@ -606,6 +696,7 @@ mod tests {
         inject_commands(
             queue_with(Command::Move { dx: 1.0, dy: 0.0 }),
             Arc::new(RefusingBackend),
+            None,
             latency.clone(),
         )
         .await;
@@ -623,10 +714,168 @@ mod tests {
         inject_commands(
             queue_with(Command::Move { dx: 1.0, dy: 0.0 }),
             Arc::new(FakeBackend::new()),
+            None,
             latency.clone(),
         )
         .await;
 
         assert_eq!(latency.snapshot().expect("one sample").samples, 1);
+    }
+
+    /// Records the order in which realizations happen, across the portal and
+    /// the layout path.
+    struct OrderBackend {
+        log: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl InputBackend for OrderBackend {
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::ALL
+        }
+
+        fn move_pointer(&self, _dx: f64, _dy: f64) -> InputResult {
+            Ok(())
+        }
+
+        fn button(&self, _button: MouseButton, _down: bool) -> InputResult {
+            Ok(())
+        }
+
+        fn scroll(&self, _dx: f64, _dy: f64, _finish: bool) -> InputResult {
+            Ok(())
+        }
+
+        fn key(&self, code: u32, _down: bool) -> InputResult {
+            self.log.lock().unwrap().push(format!("key:{code}"));
+            Ok(())
+        }
+
+        fn text(&self, text: &str) -> InputResult {
+            self.log.lock().unwrap().push(format!("layout:{text}"));
+            Ok(())
+        }
+
+        fn media(&self, _action: MediaAction) -> InputResult {
+            Ok(())
+        }
+    }
+
+    struct RecordingText {
+        log: Arc<std::sync::Mutex<Vec<String>>>,
+        full: bool,
+        fail: bool,
+        delay: Duration,
+    }
+
+    impl TextInjector for RecordingText {
+        fn is_full_text(&self) -> bool {
+            self.full
+        }
+
+        fn type_text<'a>(&'a self, text: &'a str) -> crate::input::BoxFuture<'a, InputResult> {
+            let text = text.to_owned();
+            Box::pin(async move {
+                tokio::time::sleep(self.delay).await;
+                if self.fail {
+                    return Err(InputError::new("the portal session was lost"));
+                }
+                self.log.lock().unwrap().push(format!("portal:{text}"));
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn text_is_typed_before_the_key_that_follows_it() {
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let injector = Arc::new(RecordingText {
+            log: log.clone(),
+            full: true,
+            fail: false,
+            delay: Duration::from_millis(50),
+        });
+        let backend = Arc::new(OrderBackend { log: log.clone() });
+        let queue = queue_with_commands([
+            Command::Text {
+                text: "hi".to_owned(),
+            },
+            Command::Key {
+                code: 30,
+                down: true,
+            },
+        ]);
+
+        inject_commands(
+            queue,
+            backend,
+            Some(injector),
+            Arc::new(LatencyRecorder::new()),
+        )
+        .await;
+
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec!["portal:hi".to_owned(), "key:30".to_owned()],
+            "a key must not overtake the portal text before it"
+        );
+    }
+
+    #[tokio::test]
+    async fn text_is_not_dropped_when_the_grant_disappears_at_dequeue_time() {
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let injector = Arc::new(RecordingText {
+            log: log.clone(),
+            full: true,
+            fail: true,
+            delay: Duration::from_millis(5),
+        });
+        let backend = Arc::new(OrderBackend { log: log.clone() });
+        let queue = queue_with_commands([
+            Command::Text {
+                text: "Привет".to_owned(),
+            },
+            Command::Key {
+                code: 30,
+                down: true,
+            },
+        ]);
+
+        inject_commands(
+            queue,
+            backend,
+            Some(injector),
+            Arc::new(LatencyRecorder::new()),
+        )
+        .await;
+
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec!["layout:Привет".to_owned(), "key:30".to_owned()],
+            "a lost grant falls back to layout keycodes in order"
+        );
+    }
+
+    #[tokio::test]
+    async fn without_a_live_grant_text_stays_on_the_layout_path() {
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let injector = Arc::new(RecordingText {
+            log: log.clone(),
+            full: false,
+            fail: false,
+            delay: Duration::ZERO,
+        });
+        let backend = Arc::new(OrderBackend { log: log.clone() });
+
+        inject_commands(
+            queue_with(Command::Text {
+                text: "hi".to_owned(),
+            }),
+            backend,
+            Some(injector),
+            Arc::new(LatencyRecorder::new()),
+        )
+        .await;
+
+        assert_eq!(*log.lock().unwrap(), vec!["layout:hi".to_owned()]);
     }
 }

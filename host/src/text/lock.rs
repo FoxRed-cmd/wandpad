@@ -8,7 +8,9 @@
 
 use ashpd::zbus;
 
-use super::controller::{BoxFuture, LockProbe};
+use crate::input::BoxFuture;
+
+use super::controller::LockProbe;
 
 /// Reads `org.freedesktop.login1.Session.LockedHint` for this process.
 pub(crate) struct LogindLock;

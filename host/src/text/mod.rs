@@ -31,18 +31,22 @@ mod lock;
 #[cfg(target_os = "linux")]
 mod portal;
 
+#[cfg(test)]
+pub(crate) mod test_support;
+
 pub use controller::{
-    BoxFuture, Grant, LockProbe, PortalError, PortalErrorKind, PortalFactory, PortalTransport,
-    TextController,
+    LockProbe, PortalError, PortalErrorKind, PortalEvent, PortalFactory, PortalGrant,
+    PortalTransport, TextController,
 };
-pub use keysym::{is_unicode_keysym, keysym, keysyms};
+pub use keysym::keysym;
 pub use policy::{Event, GrantPolicy, Snapshot, TextState};
 pub use token::{TOKEN_FILE_NAME, TokenError, TokenStore};
 
 /// Start the portal worker on a GNOME/KDE Wayland Host.
 ///
-/// Restores a stored token immediately, without a dialog. On non-Linux
-/// targets this is a documented fallback with no portal.
+/// The worker probes the portal and offers a stored restore or a fresh grant;
+/// it never opens the portal until the user clicks. On non-Linux targets this
+/// is a documented fallback with no portal.
 #[cfg(target_os = "linux")]
 pub fn start_wayland(
     runtime: &tokio::runtime::Handle,

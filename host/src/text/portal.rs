@@ -20,8 +20,13 @@ use ashpd::desktop::remote_desktop::{
     DeviceType, KeyState, NotifyKeyboardKeysymOptions, RemoteDesktop, SelectDevicesOptions,
 };
 use ashpd::desktop::{CreateSessionOptions, PersistMode, Session};
+use ashpd::zbus;
+use futures_util::StreamExt;
+use tokio::sync::mpsc;
 
-use super::controller::{BoxFuture, Grant, PortalError, PortalFactory, PortalTransport};
+use crate::input::BoxFuture;
+
+use super::controller::{PortalError, PortalEvent, PortalFactory, PortalGrant, PortalTransport};
 use super::keysym;
 
 /// Pause between characters. The spec asks for 1–5 ms; 2 ms is comfortably
@@ -43,6 +48,8 @@ impl PortalFactory for AshpdFactory {
             Ok(Box::new(AshpdTransport {
                 proxy,
                 session: None,
+                events: None,
+                watcher: None,
             }) as Box<dyn PortalTransport>)
         })
     }
@@ -51,10 +58,16 @@ impl PortalFactory for AshpdFactory {
 struct AshpdTransport {
     proxy: RemoteDesktop,
     session: Option<Session<RemoteDesktop>>,
+    events: Option<mpsc::UnboundedReceiver<PortalEvent>>,
+    /// Watches the session's `Closed` signal while the worker is idle.
+    watcher: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl AshpdTransport {
-    async fn open_inner(&mut self, restore_token: Option<String>) -> Result<Grant, PortalError> {
+    async fn open_inner(
+        &mut self,
+        restore_token: Option<String>,
+    ) -> Result<PortalGrant, PortalError> {
         self.close_inner().await;
 
         let session = self
@@ -97,7 +110,53 @@ impl AshpdTransport {
 
         let restore_token = devices.restore_token().map(str::to_owned);
         self.session = Some(session);
-        Ok(Grant { restore_token })
+        self.watch_closed();
+        Ok(PortalGrant { restore_token })
+    }
+
+    /// Report a revocation as soon as the desktop closes the session.
+    ///
+    /// `Session::receive_closed` borrows the session, so its stream cannot be
+    /// moved into the worker's task. The session is also a public object path
+    /// (it serialises as one), so a dedicated proxy can own the signal stream
+    /// and wake the worker while it is idle.
+    fn watch_closed(&mut self) {
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        let path = match serde_json::to_value(session) {
+            Ok(serde_json::Value::String(path)) => path,
+            _ => {
+                eprintln!(
+                    "wandpad: could not read the portal session path; \
+                     a revocation is only noticed when typing next"
+                );
+                return;
+            }
+        };
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let watcher = tokio::spawn(async move {
+            let Ok(connection) = zbus::Connection::session().await else {
+                return;
+            };
+            let Ok(proxy) = zbus::Proxy::new(
+                &connection,
+                "org.freedesktop.portal.Desktop",
+                path.as_str(),
+                "org.freedesktop.portal.Session",
+            )
+            .await
+            else {
+                return;
+            };
+            let Ok(mut closed) = proxy.receive_signal("Closed").await else {
+                return;
+            };
+            let _ = closed.next().await;
+            let _ = sender.send(PortalEvent::SessionClosed);
+        });
+        self.events = Some(receiver);
+        self.watcher = Some(watcher);
     }
 
     async fn type_inner(&mut self, text: &str) -> Result<(), PortalError> {
@@ -132,6 +191,11 @@ impl AshpdTransport {
     }
 
     async fn close_inner(&mut self) {
+        // Stop watching before closing: our own close is not a revocation.
+        if let Some(watcher) = self.watcher.take() {
+            watcher.abort();
+        }
+        self.events = None;
         if let Some(session) = self.session.take() {
             let _ = session.close().await;
         }
@@ -139,13 +203,20 @@ impl AshpdTransport {
 }
 
 impl PortalTransport for AshpdTransport {
-    fn open(&mut self, restore_token: Option<String>) -> BoxFuture<'_, Result<Grant, PortalError>> {
+    fn open(
+        &mut self,
+        restore_token: Option<String>,
+    ) -> BoxFuture<'_, Result<PortalGrant, PortalError>> {
         Box::pin(async move { self.open_inner(restore_token).await })
     }
 
     fn type_text(&mut self, text: &str) -> BoxFuture<'_, Result<(), PortalError>> {
         let text = text.to_owned();
         Box::pin(async move { self.type_inner(&text).await })
+    }
+
+    fn events(&mut self) -> Option<mpsc::UnboundedReceiver<PortalEvent>> {
+        self.events.take()
     }
 
     fn close(&mut self) -> BoxFuture<'_, ()> {

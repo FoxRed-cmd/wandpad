@@ -24,6 +24,7 @@ use wandpad::input::{Command, FakeBackend};
 use wandpad::net::{DisconnectHandle, Server};
 use wandpad::session::SessionConfig;
 use wandpad::status::StatusHandle;
+use wandpad::text::TextState;
 
 pub type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -143,10 +144,16 @@ impl RunningHost {
         let certificate = identity.certificate().clone();
         let client_config = client_config(certificate);
         let backend = Arc::new(FakeBackend::new());
-        let status = StatusHandle::new(0, config.text_full);
+        let status = StatusHandle::new(0);
+        // The status handle is the one live `text_full` source; seed the test
+        // Host from the config the test asked for.
+        if config.text_full.get() {
+            status.set_text(TextState::Granted, None, true);
+        }
         let server = Server::bind_with_status(
             ("127.0.0.1", 0),
             backend.clone(),
+            None,
             config,
             status.clone(),
             identity,

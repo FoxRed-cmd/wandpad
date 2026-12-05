@@ -7,9 +7,13 @@
 //! every backend implements.
 
 use std::fmt;
-use std::sync::Arc;
+use std::future::Future;
+use std::pin::Pin;
 
 use crate::proto::{MediaAction, MouseButton};
+
+/// A boxed, sendable future returned by asynchronous seams.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// One input action realized by an [`InputBackend`].
 #[derive(Debug, Clone, PartialEq)]
@@ -94,17 +98,21 @@ pub type InputResult = Result<(), InputError>;
 /// One Command may emit at most this many wheel notches per axis.
 pub(crate) const MAX_NOTCHES: i32 = 32;
 
-/// A full-Unicode text injector that a backend may route `text` to.
+/// A full-Unicode text injector used by the injection worker.
 ///
-/// On GNOME/KDE Wayland this is the portal grant; a backend without one keeps
-/// using its layout mapping. The trait lives here so the uinput backend can be
-/// wired and tested without the `text` module knowing about uinput.
+/// On GNOME/KDE Wayland this is the portal grant. The worker checks
+/// [`TextInjector::is_full_text`] once per text Command and awaits
+/// [`TextInjector::type_text`] before it injects anything that follows, so
+/// text and key/button Commands cannot overtake each other.
 pub trait TextInjector: Send + Sync {
     /// Whether arbitrary Unicode can be typed right now.
     fn is_full_text(&self) -> bool;
 
-    /// Submit one whole string for typing.
-    fn type_text(&self, text: &str) -> InputResult;
+    /// Type one whole string, resolving when it has been submitted.
+    ///
+    /// A failure means the caller must fall back to layout keycodes; it is
+    /// never a reason to drop the text.
+    fn type_text<'a>(&'a self, text: &'a str) -> BoxFuture<'a, InputResult>;
 }
 
 /// Realizes **Commands** as operating-system input for one platform.
@@ -129,12 +137,6 @@ pub trait InputBackend: Send + Sync + 'static {
 
     /// A media key action.
     fn media(&self, action: MediaAction) -> InputResult;
-
-    /// Route `text` through a full-text injector when the platform has one.
-    ///
-    /// The default is a no-op: X11, Windows and fake keep their own text
-    /// behaviour, and the M0 backends do not gain a new capability.
-    fn attach_text_injector(&self, _injector: Arc<dyn TextInjector>) {}
 }
 
 /// Hand one Command to a backend.

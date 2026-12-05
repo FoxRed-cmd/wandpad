@@ -50,7 +50,7 @@ Host modules: `net`, `pairing`, `proto`, `input` (trait + `windows`, `x11`, `uin
 - Capabilities per Pairing: mouse, keyboard, media. The Host enforces them and closes the Session on violation. Clipboard is a future Capability.
 - One Session per Host. A second paired Client gets `busy`; takeover requires confirmation in the Host window; the evicted Client is told why.
 - Kill switch: window button, tray item, `wandpad disconnect`. No global hotkey on Wayland; Windows/X11 only.
-- Full text on Wayland needs a RemoteDesktop portal grant. The Host asks for it explicitly from its window, stores the restore token and tries a silent restore at startup; if restore fails, a banner offers to re-grant. On KDE persistence may be lost across reboots (KDE bug 480235); GNOME < 46 asks every session.
+- Full text on Wayland needs a RemoteDesktop portal **Grant**. The Host asks for it explicitly from its window and stores the **Restore token**. It also probes the portal at startup and shows the truthful state (`Unavailable` without a portal, not `NeedsGrant`), but it never opens the portal automatically: no portal version guarantees a prompt-free start (GNOME < 46 ignores tokens, KDE may have lost them), so booting the Host can never show a dialog. The banner offers one click — **Restore full text…** when a token exists, **Grant full text…** otherwise — and only that click may open the portal. A valid token then restores silently. An invalid token is deleted so it is not replayed forever; a transient failure (portal down or locked) keeps it for next time. On KDE persistence may be lost across reboots (KDE bug 480235); GNOME < 46 asks every session.
 - Input works at the lock screen while the user session is alive, not at the greeter. The text portal is likely unavailable there, so lock-screen text falls back to layout keycodes.
 - No local web UI and no HTTP settings server. Host config is TOML in `$XDG_CONFIG_HOME/wandpad/` or `%APPDATA%\Wandpad\`; certificate and key live beside it with 0600 permissions.
 - No telemetry.
@@ -59,12 +59,13 @@ Threat model: attacker on the LAN, malicious app or stolen phone. Not: physical 
 
 ## 5. Protocol
 
-TLS 1.3 WebSocket, one connection, JSON text frames. Envelope: `{"t":"<type>", ...}`. `hello` carries `proto: 1`; a major mismatch closes with a human-readable "update Wandpad". Motion may be coalesced per frame; buttons, keys and text are never dropped; if the send queue grows, drop the oldest motion first.
+TLS 1.3 WebSocket, one connection, JSON text frames. Envelope: `{"t":"<type>", ...}`. `hello` carries `proto: 1`; a major mismatch closes with a human-readable "update Wandpad". Motion may be coalesced per frame; buttons, keys and text are never dropped; if the send queue grows, drop the oldest motion first. One `text` Command is at most 1024 characters (about two seconds of portal typing); a longer one is rejected with `text_too_long`, never silently truncated.
 
 | Direction | Type | Payload |
 | --- | --- | --- |
 | C→H | `hello` | `proto`, client name, version, platform |
 | H→C | `hello_ok` / `challenge` | host name, version, `nonce`, `text_full`, backend capabilities (`hello_ok`) |
+| H→C | `text_full` | `v`: the live full-text capability changed mid-Session |
 | C→H | `pair` | `token`, client name |
 | H→C | `pair_result` | `ok`, `pairing_id`, `secret`, capabilities, or `reason` |
 | C→H | `auth` | `pairing_id`, `mac` |
@@ -81,7 +82,7 @@ TLS 1.3 WebSocket, one connection, JSON text frames. Envelope: `{"t":"<type>", .
 | H→C | `evicted` / `busy` | `reason` |
 | Both | `error`, `bye` | `code`, `message` |
 
-`text_full` tells the Client whether the Host can type arbitrary Unicode (portal on GNOME/KDE, clipboard on wlroots) or only layout-mapped keycodes; the Client warns in the text field in the latter case.
+`text_full` tells the Client whether the Host can type arbitrary Unicode (portal on GNOME/KDE, clipboard on wlroots) or only layout-mapped keycodes; the Client warns in the text field in the latter case. `hello_ok` reads the value at send time, and while a Session is attached the Host sends `{"t":"text_full","v":bool}` whenever the live value flips (grant made, denied, lost, or suspended by the lock screen). The Client stores it and updates its state; no text UI is added by this slice (#11 consumes it). The message is a protocol 1 addition shipped on both sides in the same release, like every other fixture backing `protocol/messages.json`; unknown types remain a protocol error rather than being silently ignored.
 
 Heartbeat every 1 s; 4 s without a pong means the Session is dead. On any Session end the Host releases every pressed key and button. Reconnect with exponential backoff 0.5–5 s to the last Host. Client shows RTT from `ping`/`pong`.
 
@@ -110,7 +111,7 @@ Text is the only place where Wayland needs more than uinput (ADR-0002):
 | wlroots Wayland | clipboard via data-control (`wl-clipboard-rs`) + Ctrl+V; the previous clipboard is restored best effort |
 | Fallback | xkbcommon keycode + Shift level for the configured Host layout; mixed-script strings are not possible |
 
-Portal text is sent as a whole string (compose, then send), 1–5 ms between characters; live per-keystroke text through the portal is not a v1 goal. The portal session is created on demand from the Host window and kept for the Host's lifetime; if it dies, the Host re-creates it or falls back with a warning.
+Portal text is sent as a whole string (compose, then send), 1–5 ms between characters; live per-keystroke text through the portal is not a v1 goal. The portal session is created only when the user clicks Restore/Grant and kept while it lives; the Host watches the portal session's `Closed` signal, so a revocation flips `text_full` immediately, not only when the next text happens to fail. Text and keys/buttons share one ordered injection path, so text followed by Enter cannot overtake; if the grant disappears before the text is typed, the layout-keycode fallback types it instead of dropping it.
 
 Pointer feel: the Client owns the acceleration curve and sends relative deltas. Desktop pointer acceleration compounds with it; the PoC measures this. If it feels wrong, the Host can switch to absolute output through a virtual tablet without changing the protocol (the Client still sends deltas).
 
@@ -132,7 +133,7 @@ Session lifecycle: foreground service with `foregroundServiceType="connectedDevi
 
 ## 8. Host UX
 
-egui window: status (port, active Session, full-text permission state), Pair (QR, code, countdown, Allow/Deny), Paired Clients (name, capabilities, remove), Settings (port, sensitivity, Host layout, full-text permission and Grant button, autostart, start minimized), Disconnect, About. A banner explains when full text is unavailable or the portal grant was lost.
+egui window: status (port, active Session, full-text grant state), Pair (QR, code, countdown, Allow/Deny), Paired Clients (name, capabilities, remove), Settings (port, sensitivity, Host layout, full-text grant state and the Restore/Grant button, autostart, start minimized), Disconnect, About. A banner explains when full text is unavailable or the portal grant was lost.
 
 Tray (Windows, KDE, XFCE, Ubuntu GNOME with AppIndicator, wlroots bars): Open, Disconnect, Quit; icon reflects an active Session. On GNOME without a tray, the window is the only surface; closing it keeps the Host running and `wandpad` reopens it via a single-instance socket.
 

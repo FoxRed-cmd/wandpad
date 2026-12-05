@@ -18,6 +18,14 @@ fixtures and typed models are the precise shape. `capabilities` is optional for
 older Hosts; a Client that does not see `keyboard` keeps pinch disabled rather
 than sending keys a mouse-only backend will reject.
 
+`text_full` is the Host's live full-text capability. `hello_ok` reads it when
+the frame is sent; while a Session is attached the Host also pushes
+`{"t":"text_full","v":bool}` whenever it flips (a grant is made, denied, lost
+or suspended by the lock screen), so the Client never keeps a stale
+handshake copy. It is a protocol 1 addition: the Host and Client ship it in
+the same release, and both sides list it in `messages.json` because unknown
+message types are an error by design (unknown *fields* stay ignored).
+
 A rejected frame is handled at the protocol boundary, not by the parser. An
 unknown message type or malformed envelope yields a typed decode error; a
 different major yields a version mismatch. The protocol layer turns either into

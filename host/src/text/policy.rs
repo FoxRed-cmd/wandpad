@@ -48,8 +48,12 @@ pub struct Snapshot {
     pub state: TextState,
     /// A short user-facing reason, suitable for the window banner.
     pub notice: Option<String>,
-    /// The exact value advertised as `hello_ok.text_full`.
+    /// The exact value advertised as `hello_ok.text_full` and pushed to live
+    /// Sessions as `text_full`.
     pub text_full: bool,
+    /// A restore token is stored and a restore can be offered. The window
+    /// labels its single action "Restore full text…" instead of "Grant".
+    pub can_restore: bool,
 }
 
 /// Why text is currently limited to layout keycodes.
@@ -76,7 +80,9 @@ pub enum Event {
     NoPortal(String),
     /// A one-time grant is needed; no restore token is available.
     NeedsGrant,
-    /// A stored token exists and a silent restore is starting.
+    /// A stored token exists; the user can restore it from the window.
+    RestoreAvailable,
+    /// The user asked for the stored restore; the portal call is in flight.
     RestoreStarted,
     /// The restore or grant completed and the portal accepted the keyboard.
     Granted,
@@ -92,8 +98,12 @@ pub enum Event {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Phase {
+    /// Startup: the portal has not been probed yet.
+    Probing,
     NoPortal(String),
     NeedsGrant,
+    /// A stored token is ready; nothing is opened until the user clicks.
+    RestoreAvailable,
     Restoring,
     Granted,
     Fallback(FallbackReason),
@@ -113,10 +123,10 @@ impl Default for GrantPolicy {
 }
 
 impl GrantPolicy {
-    /// Before anything is known: a grant is the useful next step.
+    /// Before the portal has been probed: no grant is offered yet.
     pub fn new() -> Self {
         Self {
-            phase: Phase::NeedsGrant,
+            phase: Phase::Probing,
             locked: false,
         }
     }
@@ -126,6 +136,7 @@ impl GrantPolicy {
         match event {
             Event::NoPortal(reason) => self.phase = Phase::NoPortal(reason),
             Event::NeedsGrant => self.phase = Phase::NeedsGrant,
+            Event::RestoreAvailable => self.phase = Phase::RestoreAvailable,
             Event::RestoreStarted => self.phase = Phase::Restoring,
             Event::Granted => self.phase = Phase::Granted,
             Event::Denied => self.phase = Phase::Fallback(FallbackReason::Denied),
@@ -152,13 +163,21 @@ impl GrantPolicy {
         matches!(self.phase, Phase::Granted) && !self.locked
     }
 
+    /// Whether a portal grant exists, even while the lock screen suspends it.
+    ///
+    /// A new grant request must not replace a grant that resumes on unlock.
+    pub fn has_grant(&self) -> bool {
+        matches!(self.phase, Phase::Granted)
+    }
+
     /// The state shown by the window and `wandpad status`.
     pub fn state(&self) -> TextState {
         match &self.phase {
             Phase::Granted if !self.locked => TextState::Granted,
             Phase::Granted => TextState::Unavailable,
-            Phase::NoPortal(_) => TextState::Unavailable,
-            Phase::NeedsGrant | Phase::Restoring => TextState::NeedsGrant,
+            // Probing is not a grant and cannot offer one yet.
+            Phase::Probing | Phase::NoPortal(_) => TextState::Unavailable,
+            Phase::NeedsGrant | Phase::RestoreAvailable | Phase::Restoring => TextState::NeedsGrant,
             Phase::Fallback(FallbackReason::RestoreFailed(_) | FallbackReason::SessionLost(_)) => {
                 TextState::RestoreFailed
             }
@@ -176,12 +195,16 @@ impl GrantPolicy {
                 Some("the screen is locked; using layout keycodes until it is unlocked".to_owned())
             }
             Phase::Granted => None,
+            Phase::Probing => Some("checking for the desktop portal".to_owned()),
             Phase::NoPortal(reason) => Some(format!(
                 "full text is unavailable: {reason}; only layout keycodes can be typed"
             )),
             Phase::NeedsGrant => Some(
                 "full text needs a one-time grant; only layout keycodes can be typed".to_owned(),
             ),
+            Phase::RestoreAvailable => {
+                Some("full text is limited; restore the stored grant from this window".to_owned())
+            }
             Phase::Restoring => Some(
                 "restoring full text access; only layout keycodes until it succeeds".to_owned(),
             ),
@@ -212,6 +235,7 @@ impl GrantPolicy {
             state: self.state(),
             notice: self.notice(),
             text_full: self.text_full(),
+            can_restore: matches!(self.phase, Phase::RestoreAvailable),
         }
     }
 }
@@ -229,12 +253,44 @@ mod tests {
     }
 
     #[test]
-    fn a_fresh_policy_needs_a_grant_and_does_not_claim_full_text() {
+    fn a_fresh_policy_is_probing_and_does_not_offer_a_grant() {
         let policy = GrantPolicy::new();
+
+        assert_eq!(
+            policy.state(),
+            TextState::Unavailable,
+            "before the portal probe finishes there is nothing useful to grant"
+        );
+        assert!(!policy.text_full());
+        assert!(!policy.state().offers_regrant());
+        assert!(policy.notice().unwrap().contains("checking"));
+    }
+
+    #[test]
+    fn a_probed_portal_needs_a_one_time_grant() {
+        let policy = applied(&[Event::NeedsGrant]);
 
         assert_eq!(policy.state(), TextState::NeedsGrant);
         assert!(!policy.text_full());
+        assert!(policy.state().offers_regrant());
         assert!(policy.notice().unwrap().contains("grant"));
+    }
+
+    #[test]
+    fn a_stored_token_is_offered_but_not_opened_automatically() {
+        let policy = applied(&[Event::RestoreAvailable]);
+
+        assert_eq!(policy.state(), TextState::NeedsGrant);
+        assert!(!policy.text_full(), "offering a restore is not a grant");
+        assert!(policy.snapshot().can_restore);
+        assert!(policy.state().offers_regrant());
+        assert!(policy.notice().unwrap().contains("restore"));
+
+        // A grant that is already live has no restore offer left.
+        let mut granted = applied(&[Event::RestoreAvailable, Event::Granted]);
+        assert!(!granted.snapshot().can_restore);
+        granted.apply(Event::Locked);
+        assert!(!granted.snapshot().can_restore);
     }
 
     #[test]

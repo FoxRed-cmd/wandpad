@@ -10,6 +10,7 @@ import dev.wandpad.client.protocol.Ping
 import dev.wandpad.client.protocol.Pong
 import dev.wandpad.client.protocol.Protocol
 import dev.wandpad.client.protocol.ProtocolError
+import dev.wandpad.client.protocol.TextFull
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -57,6 +58,16 @@ class HostConnection(
 
     @Volatile
     private var host: HelloOk? = null
+
+    /**
+     * The Host's live full-text capability. `hello_ok` seeds it and a
+     * `text_full` message updates it while the Session is open.
+     */
+    @Volatile
+    private var textFull = false
+
+    @Volatile
+    private var lastRttMs: Long? = null
 
     @Volatile
     private var lastPongMs = 0L
@@ -122,12 +133,12 @@ class HostConnection(
         }
     }
 
-    private fun connectedState(rttMs: Long? = null): SessionState.Connected? {
+    private fun connectedState(rttMs: Long? = lastRttMs): SessionState.Connected? {
         val hello = host ?: return null
         return SessionState.Connected(
             hostName = hello.hostName,
             version = hello.version,
-            textFull = hello.textFull,
+            textFull = textFull,
             rttMs = rttMs,
             // An older Host sends no capabilities. Treat that as mouse-only:
             // never emit a key the Host may reject while still scrolling.
@@ -137,6 +148,7 @@ class HostConnection(
 
     private fun onHelloOk(hello: HelloOk) {
         host = hello
+        textFull = hello.textFull
         connected = true
         connecting = false
         lastPongMs = System.currentTimeMillis()
@@ -144,9 +156,16 @@ class HostConnection(
         startHeartbeat()
     }
 
+    /** The Host's grant was made, lost, denied or suspended by the lock screen. */
+    private fun onTextFull(update: TextFull) {
+        textFull = update.v
+        connectedState()?.let(onState)
+    }
+
     private fun onPong(pong: Pong) {
         lastPongMs = System.currentTimeMillis()
         val rtt = (lastPongMs - pong.ts).coerceAtLeast(0L)
+        lastRttMs = rtt
         connectedState(rtt)?.let(onState)
     }
 
@@ -182,6 +201,7 @@ class HostConnection(
 
             when (message) {
                 is HelloOk -> onHelloOk(message)
+                is TextFull -> onTextFull(message)
                 is Pong -> onPong(message)
 
                 is ErrorMessage -> {

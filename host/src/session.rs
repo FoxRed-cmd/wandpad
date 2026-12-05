@@ -13,6 +13,16 @@ use tokio::sync::Notify;
 
 use crate::input::{Capabilities, Command};
 use crate::proto::{self, CloseDecision, Error, HelloOk, Message, MouseButton, Pong, Rejection};
+use crate::status::TextFull;
+
+/// The longest single `text` Command the Host accepts.
+///
+/// The portal types one keysym per character with the documented 2 ms pause,
+/// so 1024 characters take about two seconds. Without a bound a pasted novel
+/// would hold the injection worker for minutes; the Client gets a clear
+/// `text_too_long` error instead. Pings, pongs and a disconnect stay
+/// responsive because they never wait for the text.
+pub const MAX_TEXT_CHARS: usize = 1024;
 
 /// Tunables for one Session.
 #[derive(Debug, Clone)]
@@ -21,8 +31,9 @@ pub struct SessionConfig {
     pub host_name: String,
     /// Host version advertised in `hello_ok`.
     pub version: String,
-    /// Whether the Host can type arbitrary Unicode.
-    pub text_full: bool,
+    /// The Host's live full-text capability, read every time a frame
+    /// advertises it.
+    pub text_full: TextFull,
     /// What the chosen input backend can inject, advertised in `hello_ok`.
     pub capabilities: Capabilities,
     /// How often the connection checks for silence.
@@ -40,7 +51,7 @@ impl Default for SessionConfig {
         Self {
             host_name: "wandpad".to_owned(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
-            text_full: false,
+            text_full: TextFull::new(false),
             capabilities: Capabilities::ALL,
             heartbeat_interval: Duration::from_secs(1),
             silence_timeout: Duration::from_secs(4),
@@ -136,7 +147,8 @@ impl Session {
             return Step::Reply(Message::HelloOk(HelloOk {
                 host_name: self.config.host_name.clone(),
                 version: self.config.version.clone(),
-                text_full: self.config.text_full,
+                // The live value at send time, not one sampled at accept.
+                text_full: self.config.text_full.get(),
                 capabilities: Some(proto_capabilities(self.config.capabilities)),
             }));
         }
@@ -165,7 +177,16 @@ impl Session {
                     down: key.down,
                 });
             }
-            Message::Text(text) => self.queue.push(Command::Text { text: text.text }),
+            Message::Text(text) => {
+                let characters = text.text.chars().count();
+                if characters > MAX_TEXT_CHARS {
+                    return Step::Reject(rejection(
+                        proto::error_code::TEXT_TOO_LONG,
+                        format!("text is {characters} characters; the limit is {MAX_TEXT_CHARS}"),
+                    ));
+                }
+                self.queue.push(Command::Text { text: text.text });
+            }
             Message::Media(media) => self.queue.push(Command::Media {
                 action: media.action,
             }),
@@ -450,9 +471,64 @@ mod tests {
         SessionConfig {
             host_name: "desk".to_owned(),
             version: "0.1.0".to_owned(),
-            text_full: true,
+            text_full: TextFull::from(true),
             ..SessionConfig::default()
         }
+    }
+
+    #[test]
+    fn hello_ok_reads_the_live_text_full_value_at_send_time() {
+        use crate::text::TextState;
+
+        let status = crate::status::StatusHandle::new(0);
+        status.set_text(TextState::Granted, None, true);
+        let now = Instant::now();
+        let mut session = Session::new(
+            SessionConfig {
+                text_full: status.text_full(),
+                ..config()
+            },
+            now,
+        );
+
+        let Step::Reply(Message::HelloOk(hello)) = session.on_text(HELLO, now) else {
+            panic!("hello is answered");
+        };
+        assert!(hello.text_full);
+
+        // The value flips after the Session was created but before a new
+        // handshake; the next hello_ok must not repeat the old copy.
+        status.set_text(TextState::NeedsGrant, None, false);
+        let mut next = Session::new(
+            SessionConfig {
+                text_full: status.text_full(),
+                ..config()
+            },
+            now,
+        );
+        let Step::Reply(Message::HelloOk(hello)) = next.on_text(HELLO, now) else {
+            panic!("hello is answered");
+        };
+        assert!(!hello.text_full);
+    }
+
+    #[test]
+    fn an_overlong_text_command_is_rejected_with_a_clear_code() {
+        let (mut session, now) = started();
+        let at_limit = "x".repeat(MAX_TEXT_CHARS);
+        assert_eq!(
+            session.on_text(&format!(r#"{{"t":"text","text":"{at_limit}"}}"#), now),
+            Step::Continue
+        );
+
+        let too_long = "x".repeat(MAX_TEXT_CHARS + 1);
+        let Step::Reject(rejection) =
+            session.on_text(&format!(r#"{{"t":"text","text":"{too_long}"}}"#), now)
+        else {
+            panic!("an overlong text is rejected");
+        };
+        assert_eq!(rejection.error.code, "text_too_long");
+        assert!(rejection.error.message.contains("1024"));
     }
 
     #[test]

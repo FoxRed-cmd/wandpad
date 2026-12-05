@@ -29,6 +29,8 @@ pub mod error_code {
     pub const UNEXPECTED_MESSAGE: &str = "unexpected_message";
     /// No `hello` arrived before the handshake deadline.
     pub const HANDSHAKE_TIMEOUT: &str = "handshake_timeout";
+    /// A `text` Command is longer than the Host accepts in one frame.
+    pub const TEXT_TOO_LONG: &str = "text_too_long";
 }
 
 /// Define the wire message enum, its type-name list and its type lookup from a
@@ -217,6 +219,16 @@ pub struct Text {
     pub text: String,
 }
 
+/// H→C: the Host's full-text capability changed while the Session is open.
+///
+/// `hello_ok` carries the value at handshake time; this message keeps the
+/// Client truthful when a grant is made, denied, lost or suspended by the
+/// lock screen. The field is `v` so the payload stays a single boolean.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextFullUpdate {
+    pub v: bool,
+}
+
 /// C→H: a media key press.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Media {
@@ -291,6 +303,7 @@ message_enum! {
     Scroll(Scroll) => "scroll",
     Takeover(Takeover) => "takeover",
     Text(Text) => "text",
+    TextFull(TextFullUpdate) => "text_full",
 }
 
 /// Decode one JSON text frame into a typed message.

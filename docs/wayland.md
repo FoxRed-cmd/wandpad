@@ -158,21 +158,37 @@ text injector (ADR-0001/0002). X11 and Windows do not use the portal at all.
 ### Grant and restore flow
 
 - **Explicit grant.** The Host window shows the state, a banner on every page
-  while full text is limited, and a **Grant full text…** button in the banner
-  and on the Settings page. Nothing opens the system dialog until the user
-  clicks it. The explanation says that the permission allows typing
+  while full text is limited, and a single action button in the banner and on
+  the Settings page: **Restore full text…** when a stored token exists,
+  **Grant full text…** otherwise. Nothing opens the system dialog until the
+  user clicks it. The explanation says that the grant allows typing
   Russian/English, accents and emoji into the focused application and that it
   is stored for next time.
+- **No automatic open.** Startup only probes the portal (a proxy connection;
+  it opens no dialog and creates no session). `SelectDevices`/`Start` are
+  never called at boot. This is deliberate: no portal version or property
+  guarantees a prompt-free `Start`. GNOME < 46 ignores restore tokens and
+  asks again, and KDE may have lost the token (KDE bug 480235), so an
+  automatic restore can raise a dialog on a desktop where the token no longer
+  works. The user's click is the consent; if the token is valid the restore is
+  silent, and if it is not, the dialog appears only because the user asked
+  for a restore.
 - **Silent restore.** After a successful grant the portal token is written to
   `$XDG_CONFIG_HOME/wandpad/text-restore-token` (mode `0600`, atomic
-  replace). At startup the Host restores it without a dialog. GNOME 46+
-  persists it; KDE may lose it across reboots (KDE bug 480235) and GNOME < 46
-  may ask every session. A failed restore is a banner, never a surprise
-  dialog, and the Session keeps working with layout keycodes.
-- **Failure handling.** No portal, denied/cancelled dialog, a lost session and
-  a locked screen all set `text_full: false`, fall back to US-layout keycodes
-  and explain the reason in the window and the log. The next grant replaces
-  the token.
+  replace). Clicking **Restore full text…** passes it to the portal without a
+  dialog when it is still valid. GNOME 46+ persists it; KDE may lose it across
+  reboots (KDE bug 480235) and GNOME < 46 may ask every session.
+- **Stale versus transient failure.** A token the desktop rejects (denied or
+  cancelled restore, or a session the desktop closes) is deleted, so
+  "restore failed" cannot repeat forever with a dead token. A transient
+  failure (portal down or the screen locked) keeps the token so the next
+  click can still restore it.
+- **Failure handling.** No portal, denied/cancelled dialog, a lost or closed
+  session and a locked screen all set `text_full: false`, fall back to
+  US-layout keycodes and explain the reason in the window and the log. The
+  next grant replaces the token. The portal session's `Closed` signal is
+  watched while the worker is idle, so a revocation is reported immediately
+  instead of waiting for the next `text` Command to fail.
 
 The state shown by the window and `wandpad status` is one of:
 
@@ -181,14 +197,17 @@ The state shown by the window and `wandpad status` is one of:
 | `granted` | a working portal keyboard grant is active | `true` |
 | `needs grant` | no token yet, or the user denied/cancelled | `false` |
 | `restore failed` | a token existed but restore or the live session failed | `false` |
-| `unavailable` | no portal, or the screen is locked | `false` |
+| `unavailable` | probing, no portal, or the screen is locked | `false` |
 
-`hello_ok.text_full` is taken from that live state for every new Session.
-A Session that is already open keeps the value it received in its handshake
-(the protocol has no mid-session capability update), so a grant made while a
-Client is connected applies to the next Session as well as to the Host
-window. The Client already receives the field; its text-entry warning lands
-with the keyboard/text screen (#11), which does not exist on this branch yet.
+The grant policy is the only place that decides `text_full`; `StatusHandle`
+stores the policy's value and the protocol reads that one live value at send
+time. `hello_ok.text_full` is therefore live for every new Session, and a
+Session that is already open receives `{"t":"text_full","v":bool}` whenever
+the value flips (grant made, denied, lost, locked, unlocked). Until the
+startup probe finishes, the state is `unavailable` (with a "checking" notice),
+not `needs grant`, so the window never offers a Grant that cannot work. The
+Client stores the live value; its text-entry warning lands with the
+keyboard/text screen (#11), which does not exist on this branch yet.
 
 ### Keysym mapping
 
@@ -200,6 +219,13 @@ the BMP is a single scalar and becomes a single keysym (no UTF-16 surrogate
 halves). Combining marks are sent as their own keysym; the portal has no
 compose engine, so a decomposed sequence arrives as base + mark instead of
 being silently dropped. Text is compose-then-send, not live typing.
+
+One `text` Command is capped at 1024 characters (`session::MAX_TEXT_CHARS`,
+about two seconds at 2 ms per keysym); a longer frame is rejected with
+`text_too_long` instead of stalling the ordered injection path for minutes.
+Text and keys/buttons share that one path: a `text` Command is awaited before
+anything queued after it is injected, and if the grant disappears while the
+text waits, the layout fallback types it rather than dropping it.
 
 The fallback remains US-layout keycodes from the keyboard device. Other Host
 layouts still return the visible "only the `us` layout" error until the
@@ -217,18 +243,24 @@ device: play/pause, next, previous, volume up/down and mute.
   machine; the only place that decides `text_full`.
 - `host/src/text/token.rs` — owner-only restore-token persistence.
 - `host/src/text/controller.rs` — portal worker behind `PortalTransport`,
-  with a fake portal used by the grant → type → revoke tests.
+  with a fake portal used by the probe, grant → type → revoke and
+  idle-closure tests. It publishes the policy's live value to `StatusHandle`.
 - `host/src/text/portal.rs` — the `ashpd` adapter (Linux only). It asks for
-  the keyboard device only, uses `PersistMode::ExplicitlyRevoked`, and passes
-  no parent-window identifier (the portal accepts the empty identifier; this
-  is deliberate, so no `wayland-client` dependency enters the Host).
+  the keyboard device only, uses `PersistMode::ExplicitlyRevoked`, passes no
+  parent-window identifier (the portal accepts the empty identifier; this is
+  deliberate, so no `wayland-client` dependency enters the Host), and watches
+  the session's `Closed` signal.
 - `host/src/text/lock.rs` — logind `LockedHint` polling for the lock-screen
   fallback.
+- `host/src/net.rs` — the one ordered injection path. It checks the live
+  grant once per `text` Command, awaits portal typing before anything that
+  follows, and falls back to layout keycodes on failure. It also pushes
+  `text_full` updates to attached Sessions.
 
-Layout-keycode routing lives in `host/src/input/wayland/backend.rs`: when the
-attached `TextInjector` reports a live grant, `text` goes to the portal;
-otherwise the existing uinput mapping runs. The backend selection and
-`--input` behaviour are unchanged.
+Layout-keycode routing lives in `host/src/input/wayland/backend.rs`; the
+portal is chosen by the injection worker, so the backend's `text` is always
+the configured layout (the fallback). The backend selection and `--input`
+behaviour are unchanged.
 
 ## Manual checks still needed
 
@@ -253,9 +285,16 @@ grant and typing still need a human on the named desktop:
 - [ ] GNOME 50 portal: click **Grant full text…**, approve the dialog, type
       mixed `Привет, мир! 🎉` and an emoji into a text editor; check
       `wandpad status` says `granted`.
-- [ ] GNOME 50 restore: restart the Host and confirm it restores silently
-      (`granted` without a dialog), then type again. Deny a fresh grant after
-      deleting the token and confirm the banner + layout fallback.
+- [ ] GNOME 50 restore: restart the Host, confirm no dialog appears at boot
+      and `wandpad status` says `needs grant` with a **Restore full text…**
+      action; click it and confirm it restores silently (`granted` without a
+      dialog), then type again. Deny a fresh grant after deleting the token
+      and confirm the banner + layout fallback. Also click restore with a
+      revoked token, confirm the token file is gone and the state is
+      `restore failed` rather than repeating the same failure forever.
+- [ ] GNOME 50 revocation: after a grant, revoke the session (for example by
+      ending it from the desktop or logging out of the portal session) while
+      a Client is idle; confirm `text_full` flips without waiting for text.
 - [ ] KDE Plasma 6 portal: the same grant/restore/deny checks, plus a reboot
       to observe the documented KDE re-prompt (KDE bug 480235).
 - [ ] Lock screen with a grant: lock the session and confirm the window and

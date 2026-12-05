@@ -10,7 +10,7 @@ use wandpad::status::StatusHandle;
 fn status_reports_the_running_host_and_then_not_running() {
     // Isolate the test from a real Host that may be running for this user.
     let name = format!("{}-test-{}", socket_name(), std::process::id());
-    let status = StatusHandle::new(17321, false);
+    let status = StatusHandle::new(17321);
     status.set_listening(17321);
     status.session_started();
     status.set_identity_fingerprint(Fingerprint::from_bytes([0xAA; 32]));

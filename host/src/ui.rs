@@ -28,28 +28,22 @@ const FONT_NAME: &str = "liberation-sans";
 
 const HOST_LAYOUTS: [&str; 7] = ["us", "uk", "de", "fr", "es", "ru", "se"];
 
-/// The shared "Full text" state label.
-///
-/// `text_full` is the capability the Host reports over the protocol; the
-/// backend-specific reason belongs in the backend's own docs, not in this
-/// window.
-fn full_text_label(state: TextState) -> &'static str {
-    match state {
-        TextState::Granted => "granted — any Unicode text can be typed",
-        TextState::NeedsGrant => {
-            "needs grant — only layout-mapped keycodes can be typed until you grant it"
-        }
-        TextState::RestoreFailed => "restore failed — using layout keycodes; grant again to retry",
-        TextState::Unavailable => "unavailable — only layout-mapped keycodes can be typed",
+/// The label of the Host window's one full-text action.
+fn action_label(can_restore: bool) -> &'static str {
+    if can_restore {
+        "Restore full text…"
+    } else {
+        "Grant full text…"
     }
 }
 
-/// The explanation shown next to the explicit Grant action.
+/// The explanation shown next to the explicit Grant/Restore action.
 const GRANT_EXPLANATION: &str = "Wandpad can type any Unicode text — mixed Russian and \
 English, accents, emoji — into the application that has focus. GNOME and KDE on \
-Wayland require a one-time desktop permission for this. Nothing is requested until \
-you click the button; the system dialog appears only then. The permission is stored \
-and restored silently the next time Wandpad starts.";
+Wayland require a one-time desktop grant for this. Nothing is requested until you \
+click the button; the system dialog appears only then. The grant is stored and \
+offered for a one-click restore the next time Wandpad starts, so booting the Host \
+never opens a dialog.";
 
 /// A Pairing's display model. Empty until Pairing (#8) populates it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -160,6 +154,15 @@ pub fn run(startup: Startup) -> eframe::Result<()> {
 /// Persist only once an edit has settled, never on every frame of a drag.
 fn should_persist(changed: bool, settled: bool) -> bool {
     changed && settled
+}
+
+/// The one full-text action button, shared by the banner and Settings.
+///
+/// It never opens the portal by itself: the click is the user's consent, and
+/// the worker restores a stored token before it would ask for a new grant.
+fn full_text_action(ui: &mut egui::Ui, enabled: bool, can_restore: bool) -> egui::Response {
+    ui.add_enabled(enabled, egui::Button::new(action_label(can_restore)))
+        .on_hover_text(GRANT_EXPLANATION)
 }
 
 /// Give egui a font with full Cyrillic coverage.
@@ -284,7 +287,7 @@ impl UiShell {
     }
 
     /// A banner, not a surprise dialog: full text is limited and the user can
-    /// re-grant from here when that would help.
+    /// restore or grant from here when that would help.
     fn text_banner(&mut self, ui: &mut egui::Ui) {
         let status = self.status.snapshot();
         if status.text_state == TextState::Granted {
@@ -293,36 +296,16 @@ impl UiShell {
         let notice = status.text_notice.clone().unwrap_or_else(|| {
             "full text is limited; only layout-mapped keycodes can be typed".to_owned()
         });
+        let can_restore = self.text.snapshot().can_restore;
         let text = self.text.clone();
         ui.horizontal_wrapped(|ui| {
             ui.colored_label(egui::Color32::YELLOW, format!("Full text: {notice}."));
             if status.text_state.offers_regrant()
-                && ui
-                    .button("Grant full text…")
-                    .on_hover_text(GRANT_EXPLANATION)
-                    .clicked()
+                && full_text_action(ui, true, can_restore).clicked()
             {
-                text.request_grant();
+                text.request_open();
             }
         });
-    }
-
-    /// The explicit action. Only this window calls it; there is no HTTP
-    /// surface and no automatic prompt.
-    fn grant_button(&mut self, ui: &mut egui::Ui, state: TextState) {
-        let text = self.text.clone();
-        let button = ui
-            .add_enabled(
-                state.offers_regrant(),
-                egui::Button::new("Grant full text…"),
-            )
-            .on_hover_text(GRANT_EXPLANATION);
-        if button.clicked() {
-            text.request_grant();
-        }
-        if state == TextState::Granted {
-            ui.label("A grant is active.");
-        }
     }
 
     fn status_page(&mut self, ui: &mut egui::Ui) {
@@ -374,7 +357,7 @@ impl UiShell {
                 ui.end_row();
 
                 ui.label("Full text");
-                ui.label(full_text_label(status.text_state));
+                ui.label(status.text_state.label());
                 ui.end_row();
             });
     }
@@ -465,15 +448,19 @@ impl UiShell {
         ui.separator();
         ui.heading("Full text");
         ui.label(GRANT_EXPLANATION);
-        let text_state = self.status.snapshot().text_state;
+        let status = self.status.snapshot();
+        let text_state = status.text_state;
+        let can_restore = self.text.snapshot().can_restore;
         ui.horizontal(|ui| {
             ui.label("State:");
-            ui.strong(full_text_label(text_state));
+            ui.strong(text_state.label());
         });
-        self.grant_button(ui, text_state);
-        if let Some(notice) = self.status.snapshot().text_notice
-            && text_state != TextState::Granted
-        {
+        if full_text_action(ui, text_state.offers_regrant(), can_restore).clicked() {
+            self.text.request_open();
+        }
+        if text_state == TextState::Granted {
+            ui.label("A grant is active.");
+        } else if let Some(notice) = status.text_notice {
             ui.label(notice);
         }
 
@@ -580,29 +567,19 @@ mod tests {
     use ttf_parser::Face;
 
     #[test]
-    fn the_full_text_label_stays_backend_neutral() {
-        assert!(full_text_label(TextState::Granted).contains("any Unicode"));
-        for state in [
-            TextState::NeedsGrant,
-            TextState::RestoreFailed,
-            TextState::Unavailable,
-        ] {
-            let label = full_text_label(state);
-            assert!(label.contains("layout"), "{state:?}: {label}");
-            for backend_specific in ["uinput", "#11", "#14", "#15", "Wayland"] {
-                assert!(
-                    !label.contains(backend_specific),
-                    "shared UI text must not name {backend_specific}: {label}"
-                );
-            }
-        }
+    fn the_action_label_follows_the_restore_offer() {
+        assert_eq!(action_label(true), "Restore full text…");
+        assert_eq!(action_label(false), "Grant full text…");
     }
 
     #[test]
-    fn the_grant_explanation_is_explicit_and_one_time() {
-        assert!(GRANT_EXPLANATION.contains("one-time"));
-        assert!(GRANT_EXPLANATION.contains("Nothing is requested until"));
-        assert!(GRANT_EXPLANATION.contains("restored silently"));
+    fn the_state_vocabulary_is_owned_by_the_policy() {
+        // The window must not invent its own wording; it shows the policy's
+        // label plus the policy's notice.
+        assert_eq!(TextState::Granted.label(), "granted");
+        assert_eq!(TextState::NeedsGrant.label(), "needs grant");
+        assert_eq!(TextState::RestoreFailed.label(), "restore failed");
+        assert_eq!(TextState::Unavailable.label(), "unavailable");
     }
 
     #[test]

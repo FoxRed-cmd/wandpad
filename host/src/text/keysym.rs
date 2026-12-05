@@ -47,14 +47,17 @@ pub fn keysym(ch: char) -> u32 {
 
 /// Every keysym for a string, in order.
 ///
-/// The portal transport sends one press/release pair per entry.
-pub fn keysyms(text: &str) -> Vec<u32> {
+/// Only the mapping tests need the whole string at once (the portal types
+/// character by character), so it is compiled for tests only.
+#[cfg(test)]
+fn keysyms(text: &str) -> Vec<u32> {
     text.chars().map(keysym).collect()
 }
 
 /// Whether a keysym is the Unicode range (as opposed to Latin-1 or a
-/// dedicated control keysym).
-pub fn is_unicode_keysym(keysym: u32) -> bool {
+/// dedicated control keysym). Only the mapping tests classify keysyms.
+#[cfg(test)]
+fn is_unicode_keysym(keysym: u32) -> bool {
     keysym & 0xff00_0000 == UNICODE_KEYSYM_BASE
 }
 

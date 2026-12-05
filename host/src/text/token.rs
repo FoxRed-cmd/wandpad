@@ -170,35 +170,8 @@ impl std::error::Error for TokenError {}
 
 #[cfg(test)]
 mod tests {
-    use std::env;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
     use super::*;
-
-    static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new() -> Self {
-            let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
-            let path =
-                env::temp_dir().join(format!("wandpad-token-test-{}-{id}", std::process::id()));
-            let _ = fs::remove_dir_all(&path);
-            fs::create_dir_all(&path).expect("create the temporary directory");
-            Self(path)
-        }
-
-        fn store(&self) -> TokenStore {
-            TokenStore::at(self.0.join(TOKEN_FILE_NAME))
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::text::test_support::TempDir;
 
     #[test]
     fn a_missing_token_is_none_not_an_error() {

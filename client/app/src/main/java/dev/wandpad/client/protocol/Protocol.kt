@@ -96,6 +96,7 @@ object Protocol {
         "scroll",
         "takeover",
         "text",
+        "text_full",
     )
 
     private val json = Json {

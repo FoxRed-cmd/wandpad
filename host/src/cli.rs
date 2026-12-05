@@ -103,7 +103,7 @@ fn host(port_override: Option<u16>, input: BackendChoice) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let status = StatusHandle::new(port, false);
+    let status = StatusHandle::new(port);
 
     let ipc = match start_ipc(&status, Arc::clone(&control)) {
         Ok(ipc) => ipc,
@@ -124,18 +124,21 @@ fn host(port_override: Option<u16>, input: BackendChoice) -> ExitCode {
     // The portal worker owns the grant and the restore token. Backends
     // without a portal get a controller that truthfully reports unavailable.
     let text = text_controller(&runtime, status.clone(), selection.kind);
-    selection
-        .backend
-        .attach_text_injector(Arc::new(text.clone()));
 
-    let (server, address) =
-        match bind_listener(&runtime, port, &status, selection.backend, identity) {
-            Ok(bound) => bound,
-            Err(error) => {
-                eprintln!("wandpad: {error}");
-                return ExitCode::FAILURE;
-            }
-        };
+    let (server, address) = match bind_listener(
+        &runtime,
+        port,
+        &status,
+        selection.backend,
+        Some(Arc::new(text.clone())),
+        identity,
+    ) {
+        Ok(bound) => bound,
+        Err(error) => {
+            eprintln!("wandpad: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
     let disconnects = server.disconnect_handle();
     let shutdown = serve_listener(&runtime, server);
 
@@ -242,6 +245,7 @@ fn bind_listener(
     port: u16,
     status: &StatusHandle,
     backend: Arc<dyn InputBackend>,
+    text: Option<Arc<dyn crate::input::TextInjector>>,
     identity: HostIdentity,
 ) -> Result<(Server, std::net::SocketAddr), String> {
     let session_config = SessionConfig::default();
@@ -249,6 +253,7 @@ fn bind_listener(
         .block_on(Server::bind_with_status(
             ("0.0.0.0", port),
             backend,
+            text,
             session_config,
             status.clone(),
             identity,
