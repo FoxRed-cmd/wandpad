@@ -3,11 +3,22 @@
 JSON examples of every wire message in the v1 protocol (`docs/spec.md`, section 5).
 
 The fixtures are the shared contract between the Host and the Client. Both test
-suites load them, check that each file is named after its `t` value, and check
-that their types match `protocol/messages.json` exactly — so a fixture cannot
-be silently dropped or renamed without one side going red. Field-level
-serialisation tests arrive with the protocol types themselves.
+suites load them, check that each file is named after its `t` value, check that
+their types match `protocol/messages.json` exactly, and decode then re-encode
+every fixture through the typed models — so a fixture cannot be silently
+dropped, renamed or given a field one side cannot parse.
 
-One fixture per `t` value. These are examples, not test vectors for every field;
-the Rust types and the Kotlin serializers will grow to match them as the slices
-land. `hello.json` is the source of truth for the protocol version.
+Both sides ignore unknown fields, so adding a field is backward compatible.
+`hello.json` is the source of truth for the protocol major: `proto: 1`.
+
+`nonce` belongs to `challenge` only. `hello_ok` carries the host name, version
+and `text_full`; `challenge` adds the `nonce` the Client signs. The spec table
+groups those payloads, but the fixtures and typed models are the precise shape.
+
+A rejected frame is handled at the protocol boundary, not by the parser. An
+unknown message type or malformed envelope yields a typed decode error; a
+different major yields a version mismatch. The protocol layer turns either into
+the wire `error` message plus an explicit "close the connection" decision. The
+transport (ticket #4) sends the error and performs the close. Nothing panics.
+
+One fixture per `t` value. These are examples, not test vectors for every field.

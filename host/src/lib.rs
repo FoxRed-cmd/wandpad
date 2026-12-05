@@ -4,3 +4,4 @@
 //! input and the GUI arrive in later slices.
 
 pub mod cli;
+pub mod proto;

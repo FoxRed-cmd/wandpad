@@ -5,8 +5,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use serde_json::Value;
-
-const PROTO_VERSION: u64 = 1;
+use wandpad::proto::PROTO_VERSION;
 
 fn protocol_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../protocol")
@@ -93,6 +92,6 @@ fn hello_fixture_carries_the_current_protocol_version() {
     assert_eq!(hello.get("t").and_then(Value::as_str), Some("hello"));
     assert_eq!(
         hello.get("proto").and_then(Value::as_u64),
-        Some(PROTO_VERSION)
+        Some(u64::from(PROTO_VERSION))
     );
 }
