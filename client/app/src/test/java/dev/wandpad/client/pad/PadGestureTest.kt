@@ -134,7 +134,9 @@ class PadGestureTest {
 
     @Test
     fun aScrollGestureEndsWithFinish() {
-        val pad = PadGesture()
+        // Inertia is a separate continuation; with it off the M0 contract is
+        // unchanged: pointer-up finishes the scroll.
+        val pad = PadGesture(inertiaEnabled = false)
 
         pad.downOne(0)
         pad.secondFinger(5)
@@ -300,7 +302,7 @@ class PadGestureTest {
 
     @Test
     fun scrollIsMeasuredInWheelNotches() {
-        val pad = PadGesture(pixelsPerNotch = 40f)
+        val pad = PadGesture(notchDp = 40f)
 
         pad.downOne(0)
         pad.secondFinger(5)
