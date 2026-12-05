@@ -14,19 +14,13 @@ use x11rb::rust_connection::RustConnection;
 
 use crate::proto::{MediaAction, MouseButton};
 
-use super::{Capabilities, InputBackend, InputError, InputResult, take_whole};
-
-/// X11 wheel buttons, one notch per press/release pair.
-const WHEEL_UP: u8 = 4;
-const WHEEL_DOWN: u8 = 5;
-const WHEEL_LEFT: u8 = 6;
-const WHEEL_RIGHT: u8 = 7;
+use super::wheel::x11_scroll;
+use super::{
+    Capabilities, InputBackend, InputError, InputResult, MAX_NOTCHES, take_whole, unsupported,
+};
 
 /// XTest motion `detail` value for relative coordinates.
 const RELATIVE: u8 = 1;
-
-/// One Command may emit at most this many wheel notches.
-const MAX_NOTCHES: i32 = 32;
 
 /// The XTest backend for one X11 display.
 #[derive(Debug)]
@@ -83,11 +77,7 @@ impl X11Backend {
 
 impl InputBackend for X11Backend {
     fn capabilities(&self) -> Capabilities {
-        Capabilities {
-            mouse: true,
-            keyboard: false,
-            media: false,
-        }
+        Capabilities::MOUSE_ONLY
     }
 
     fn move_pointer(&self, dx: f64, dy: f64) -> InputResult {
@@ -127,39 +117,22 @@ impl InputBackend for X11Backend {
             )
         };
 
-        // Protocol direction: positive dy follows the finger down and positive
-        // dx follows it right, i.e. content scrolls down/right. X11 wheel
-        // buttons are named by the direction the wheel turns, so positive dy
-        // is button 5 (down) and positive dx is button 7 (right).
-        if vertical > 0 {
-            self.wheel(WHEEL_DOWN, vertical)?;
-        } else if vertical < 0 {
-            self.wheel(WHEEL_UP, -vertical)?;
-        }
-        if horizontal > 0 {
-            self.wheel(WHEEL_RIGHT, horizontal)?;
-        } else if horizontal < 0 {
-            self.wheel(WHEEL_LEFT, -horizontal)?;
+        for event in x11_scroll(vertical, horizontal) {
+            self.wheel(event.button, event.notches)?;
         }
         Ok(())
     }
 
     fn key(&self, _code: u32, _down: bool) -> InputResult {
-        Err(InputError::new(
-            "keyboard injection is not part of the X11 M0 backend",
-        ))
+        Err(unsupported("X11", "keyboard"))
     }
 
     fn text(&self, _text: &str) -> InputResult {
-        Err(InputError::new(
-            "text injection is not part of the X11 M0 backend",
-        ))
+        Err(unsupported("X11", "text"))
     }
 
     fn media(&self, _action: MediaAction) -> InputResult {
-        Err(InputError::new(
-            "media injection is not part of the X11 M0 backend",
-        ))
+        Err(unsupported("X11", "media"))
     }
 }
 

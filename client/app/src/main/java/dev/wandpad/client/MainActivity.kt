@@ -27,12 +27,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -45,6 +47,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import dev.wandpad.client.pad.PadCommand
 import dev.wandpad.client.pad.PadView
+import dev.wandpad.client.session.HostAddress
+import dev.wandpad.client.session.HostSettings
 import dev.wandpad.client.session.SessionService
 import dev.wandpad.client.session.SessionState
 
@@ -69,13 +73,14 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         requestNotificationPermission()
-        startSession()
+        val initialAddress = HostSettings.load(this).text
         setContent {
             MaterialTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
                     SessionScreen(
                         binder = sessionBinder,
-                        onReconnect = ::startSession,
+                        initialAddress = initialAddress,
+                        onConnect = ::connect,
                     )
                 }
             }
@@ -84,6 +89,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        // Also the resume path: if Android destroyed the service while the
+        // app was backgrounded, this start request reaches onStartCommand and
+        // reconnects instead of leaving a bind-only service on a spinner.
+        startSession()
         if (!binding) {
             binding = bindService(
                 Intent(this, SessionService::class.java),
@@ -106,6 +115,14 @@ class MainActivity : ComponentActivity() {
         startForegroundService(Intent(this, SessionService::class.java))
     }
 
+    /** Save a valid address and ask the service to (re)connect to it. */
+    private fun connect(address: String): Boolean {
+        val parsed = HostAddress.parse(address) ?: return false
+        HostSettings.save(this, parsed)
+        startSession()
+        return true
+    }
+
     private fun requestNotificationPermission() {
         if (
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -120,7 +137,8 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun SessionScreen(
     binder: SessionService.LocalBinder?,
-    onReconnect: () -> Unit,
+    initialAddress: String,
+    onConnect: (String) -> Boolean,
     modifier: Modifier = Modifier,
 ) {
     val state = if (binder == null) {
@@ -128,6 +146,8 @@ fun SessionScreen(
     } else {
         binder.sessionState.collectAsState().value
     }
+    var address by rememberSaveable { mutableStateOf(initialAddress) }
+    var invalidAddress by rememberSaveable { mutableStateOf(false) }
 
     Column(
         modifier = modifier
@@ -144,11 +164,22 @@ fun SessionScreen(
             )
 
             is SessionState.Connecting -> Centered {
+                HostAddressField(
+                    value = address,
+                    isError = invalidAddress,
+                    onValueChange = {
+                        address = it
+                        invalidAddress = false
+                    },
+                )
                 CircularProgressIndicator()
                 Text(
                     text = stringResource(R.string.session_connecting),
                     style = MaterialTheme.typography.bodyLarge,
                 )
+                Button(onClick = { invalidAddress = !onConnect(address) }) {
+                    Text(stringResource(R.string.session_connect))
+                }
             }
 
             is SessionState.Disconnected -> Centered {
@@ -157,17 +188,46 @@ fun SessionScreen(
                     style = MaterialTheme.typography.bodyLarge,
                     textAlign = TextAlign.Center,
                 )
+                HostAddressField(
+                    value = address,
+                    isError = invalidAddress,
+                    onValueChange = {
+                        address = it
+                        invalidAddress = false
+                    },
+                )
                 Text(
                     text = stringResource(R.string.session_hint),
                     style = MaterialTheme.typography.bodySmall,
                     textAlign = TextAlign.Center,
                 )
-                Button(onClick = onReconnect) {
-                    Text(stringResource(R.string.session_reconnect))
+                Button(onClick = { invalidAddress = !onConnect(address) }) {
+                    Text(stringResource(R.string.session_connect))
                 }
             }
         }
     }
+}
+
+@Composable
+private fun HostAddressField(
+    value: String,
+    isError: Boolean,
+    onValueChange: (String) -> Unit,
+) {
+    OutlinedTextField(
+        value = value,
+        onValueChange = onValueChange,
+        modifier = Modifier.fillMaxWidth(),
+        label = { Text(stringResource(R.string.session_host_address)) },
+        singleLine = true,
+        isError = isError,
+        supportingText = if (isError) {
+            { Text(stringResource(R.string.session_host_address_invalid)) }
+        } else {
+            null
+        },
+    )
 }
 
 @Composable
@@ -242,6 +302,10 @@ private fun Centered(content: @Composable () -> Unit) {
 @Composable
 private fun SessionScreenPreview() {
     MaterialTheme {
-        SessionScreen(binder = null, onReconnect = {})
+        SessionScreen(
+            binder = null,
+            initialAddress = HostAddress.DEFAULT.text,
+            onConnect = { true },
+        )
     }
 }

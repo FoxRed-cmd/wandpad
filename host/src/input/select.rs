@@ -147,7 +147,7 @@ pub fn choose(choice: BackendChoice) -> Result<Selection, InputError> {
             }
             Err(error) => return Err(error),
         },
-        BackendKind::Windows => start_windows(),
+        BackendKind::Windows => start_windows()?,
     };
 
     Ok(Selection {
@@ -168,14 +168,15 @@ fn start_x11() -> Result<Arc<dyn InputBackend>, InputError> {
 }
 
 #[cfg(windows)]
-fn start_windows() -> Arc<dyn InputBackend> {
-    Arc::new(crate::input::windows::WindowsBackend::new())
+fn start_windows() -> Result<Arc<dyn InputBackend>, InputError> {
+    Ok(Arc::new(crate::input::windows::WindowsBackend::new()))
 }
 
 #[cfg(not(windows))]
-fn start_windows() -> Arc<dyn InputBackend> {
-    // `resolve` never returns `BackendKind::Windows` on this platform.
-    unreachable!("Windows SendInput was selected on a non-Windows build")
+fn start_windows() -> Result<Arc<dyn InputBackend>, InputError> {
+    Err(InputError::new(
+        "Windows SendInput is only available in a Windows build",
+    ))
 }
 
 #[cfg(test)]
@@ -239,5 +240,11 @@ mod tests {
         );
         assert!(resolve(BackendChoice::Windows, Platform::Linux, true).is_err());
         assert!(resolve(BackendChoice::Windows, Platform::Other, true).is_err());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn the_non_windows_stub_returns_an_error_instead_of_panicking() {
+        assert!(start_windows().is_err());
     }
 }

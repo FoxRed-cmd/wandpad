@@ -1,8 +1,9 @@
 //! The **Input backend** seam: Commands in, operating-system input out.
 //!
 //! A Session turns wire messages into [`Command`]s and hands them to one
-//! backend. Platform backends (SendInput, XTest, uinput) arrive in later
-//! slices; this module defines the contract they implement.
+//! backend. The M0 platform backends are Windows `SendInput` and Linux X11
+//! XTest, both mouse-only. The uinput/Wayland backend arrives in #13; this
+//! module defines the contract every backend implements.
 
 use std::fmt;
 
@@ -47,6 +48,13 @@ impl Capabilities {
         keyboard: false,
         media: false,
     };
+
+    /// Motion, buttons and scroll only (the M0 platform backends).
+    pub const MOUSE_ONLY: Self = Self {
+        mouse: true,
+        keyboard: false,
+        media: false,
+    };
 }
 
 /// A backend failed to realize a Command.
@@ -71,8 +79,18 @@ impl fmt::Display for InputError {
 
 impl std::error::Error for InputError {}
 
+/// The error a mouse-only M0 backend returns for a Command it does not claim.
+pub(crate) fn unsupported(backend: &str, capability: &str) -> InputError {
+    InputError::new(format!(
+        "{capability} injection is not part of the {backend} M0 backend"
+    ))
+}
+
 /// The result of realizing one Command.
 pub type InputResult = Result<(), InputError>;
+
+/// One Command may emit at most this many wheel notches per axis.
+pub(crate) const MAX_NOTCHES: i32 = 32;
 
 /// Realizes **Commands** as operating-system input for one platform.
 pub trait InputBackend: Send + Sync + 'static {
@@ -157,6 +175,7 @@ mod tests {
 
 pub mod fake;
 pub mod select;
+mod wheel;
 
 #[cfg(windows)]
 pub mod windows;

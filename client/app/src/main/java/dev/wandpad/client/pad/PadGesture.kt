@@ -104,6 +104,9 @@ class PadGesture(
     private var lastCentroidX = 0f
     private var lastCentroidY = 0f
 
+    /** The one button a hold gesture would currently be keeping down, if any. */
+    private var heldButton: MouseButton? = null
+
     /** One-finger state from a fresh touch down. */
     fun onDown(frame: PadFrame): List<PadCommand> {
         val points = frame.points
@@ -167,8 +170,16 @@ class PadGesture(
         return commands
     }
 
-    /** The up sample; it may still contain other pointers. */
-    fun onUp(frame: PadFrame): List<PadCommand> {
+    /**
+     * One pointer went up; the frame may still contain other pointers.
+     *
+     * [final] is true only for the system's last pointer-up (`ACTION_UP`),
+     * whose frame still carries the last pointer. The recogniser therefore
+     * cannot rely on an empty frame to know the gesture ended: an intermediate
+     * pointer-up parks it in [Mode.IgnoreUntilUp], and only this explicit
+     * signal returns it to [Mode.Idle] for the next touch.
+     */
+    fun onUp(frame: PadFrame, final: Boolean): List<PadCommand> {
         val commands = mutableListOf<PadCommand>()
         when (mode) {
             Mode.OneFinger -> {
@@ -178,10 +189,9 @@ class PadGesture(
                 if (duration <= tapTimeoutMs && travel <= tapSlopPx) {
                     click(MouseButton.LEFT, commands)
                 }
-                mode = Mode.Idle
             }
 
-            Mode.Moving -> mode = Mode.Idle
+            Mode.Moving -> Unit
 
             Mode.TwoFingerUndecided -> {
                 val duration = frame.timeMs - startTimeMs
@@ -192,32 +202,32 @@ class PadGesture(
                 if (duration <= tapTimeoutMs && travel <= tapSlopPx) {
                     click(MouseButton.RIGHT, commands)
                 }
-                mode = Mode.IgnoreUntilUp
             }
 
-            Mode.Scrolling -> {
-                commands += PadCommand.Scroll(0f, 0f, finish = true)
-                mode = Mode.IgnoreUntilUp
-            }
+            Mode.Scrolling -> commands += PadCommand.Scroll(0f, 0f, finish = true)
 
             Mode.Idle, Mode.IgnoreUntilUp -> Unit
         }
 
-        if (frame.points.isEmpty()) {
-            mode = Mode.Idle
-        } else {
-            lastTimeMs = frame.timeMs
+        lastTimeMs = frame.timeMs
+        mode = when {
+            final -> Mode.Idle
+            mode == Mode.Idle -> Mode.Idle
+            else -> Mode.IgnoreUntilUp
         }
         return commands
     }
 
     /** The system took the gesture away; never synthesize a click. */
     fun onCancel(): List<PadCommand> {
-        val commands = if (mode == Mode.Scrolling) {
-            listOf(PadCommand.Scroll(0f, 0f, finish = true))
-        } else {
-            emptyList()
+        val commands = mutableListOf<PadCommand>()
+        if (mode == Mode.Scrolling) {
+            commands += PadCommand.Scroll(0f, 0f, finish = true)
         }
+        heldButton?.let { button ->
+            commands += PadCommand.Button(button, down = false)
+        }
+        heldButton = null
         mode = Mode.Idle
         return commands
     }
@@ -298,6 +308,8 @@ class PadGesture(
 
     private fun click(button: MouseButton, commands: MutableList<PadCommand>) {
         commands += PadCommand.Button(button, down = true)
+        heldButton = button
         commands += PadCommand.Button(button, down = false)
+        heldButton = null
     }
 }

@@ -16,13 +16,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 
 use crate::proto::{MediaAction, MouseButton};
 
-use super::{Capabilities, InputBackend, InputError, InputResult, take_whole};
-
-/// One wheel notch in Windows' `mouseData` units.
-const WHEEL_DELTA: i32 = 120;
-
-/// One Command may emit at most this many wheel notches per axis.
-const MAX_NOTCHES: i32 = 32;
+use super::wheel::windows_scroll;
+use super::{
+    Capabilities, InputBackend, InputError, InputResult, MAX_NOTCHES, take_whole, unsupported,
+};
 
 /// The `SendInput` backend.
 #[derive(Debug, Default)]
@@ -74,11 +71,7 @@ impl WindowsBackend {
 
 impl InputBackend for WindowsBackend {
     fn capabilities(&self) -> Capabilities {
-        Capabilities {
-            mouse: true,
-            keyboard: false,
-            media: false,
-        }
+        Capabilities::MOUSE_ONLY
     }
 
     fn move_pointer(&self, dx: f64, dy: f64) -> InputResult {
@@ -116,35 +109,26 @@ impl InputBackend for WindowsBackend {
             )
         };
 
-        // Protocol direction: positive dy follows the finger down and positive
-        // dx follows it right. Windows reports wheel-up and wheel-right as
-        // positive, so the vertical sign flips and the horizontal one does not.
-        if vertical != 0 {
-            let data = (-vertical * WHEEL_DELTA) as u32;
-            self.mouse(0, 0, data, MOUSEEVENTF_WHEEL)?;
-        }
-        if horizontal != 0 {
-            let data = (horizontal * WHEEL_DELTA) as u32;
-            self.mouse(0, 0, data, MOUSEEVENTF_HWHEEL)?;
+        for event in windows_scroll(vertical, horizontal) {
+            let flags = if event.horizontal {
+                MOUSEEVENTF_HWHEEL
+            } else {
+                MOUSEEVENTF_WHEEL
+            };
+            self.mouse(0, 0, event.delta as u32, flags)?;
         }
         Ok(())
     }
 
     fn key(&self, _code: u32, _down: bool) -> InputResult {
-        Err(InputError::new(
-            "keyboard injection is not part of the Windows M0 backend",
-        ))
+        Err(unsupported("Windows", "keyboard"))
     }
 
     fn text(&self, _text: &str) -> InputResult {
-        Err(InputError::new(
-            "text injection is not part of the Windows M0 backend",
-        ))
+        Err(unsupported("Windows", "text"))
     }
 
     fn media(&self, _action: MediaAction) -> InputResult {
-        Err(InputError::new(
-            "media injection is not part of the Windows M0 backend",
-        ))
+        Err(unsupported("Windows", "media"))
     }
 }

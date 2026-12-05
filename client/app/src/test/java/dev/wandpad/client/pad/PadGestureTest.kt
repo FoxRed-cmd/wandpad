@@ -9,14 +9,21 @@ import org.junit.Test
 /**
  * The pure part of the Pad: touch frames in, Commands out.
  *
- * These tests feed the same shape the View produces (current and historical
- * MotionEvent samples) and assert mouse-level outcomes, never internal state.
+ * These tests feed the same shape the View produces: historical move samples,
+ * and an up frame that still contains the pointer(s) the real `MotionEvent`
+ * carries. In particular the *final* up frame is never empty, so tests cannot
+ * rely on a frame shape the app can never produce.
  */
 class PadGestureTest {
     private fun point(id: Int, x: Float, y: Float) = PadPoint(id, x, y)
 
     private fun frame(timeMs: Long, vararg points: PadPoint) =
         PadFrame(timeMs, points.toList())
+
+    private fun click(button: MouseButton) = listOf(
+        PadCommand.Button(button, down = true),
+        PadCommand.Button(button, down = false),
+    )
 
     private fun PadGesture.downOne(timeMs: Long, x: Float = 100f, y: Float = 100f) =
         onDown(frame(timeMs, point(0, x, y)))
@@ -35,38 +42,44 @@ class PadGestureTest {
         y1: Float,
     ) = onMove(listOf(frame(timeMs, point(0, x0, y0), point(1, x1, y1))))
 
+    /** An `ACTION_POINTER_UP`: other pointers are still in the frame. */
+    private fun PadGesture.pointerUp(timeMs: Long, vararg points: PadPoint) =
+        onUp(frame(timeMs, *points), final = false)
+
+    /** An `ACTION_UP`: the frame still contains the last pointer. */
+    private fun PadGesture.finalUp(timeMs: Long, vararg points: PadPoint) =
+        onUp(frame(timeMs, *points), final = true)
+
+    private fun PadGesture.tap(timeMs: Long): List<PadCommand> {
+        downOne(timeMs)
+        return finalUp(timeMs + 120, point(0, 101f, 100f))
+    }
+
     @Test
     fun tappingOneFingerClicksLeft() {
         val pad = PadGesture()
 
         assertEquals(emptyList<PadCommand>(), pad.downOne(0))
-        val commands = pad.onUp(frame(120, point(0, 101f, 100f)))
+        val commands = pad.finalUp(120, point(0, 101f, 100f))
 
-        assertEquals(
-            listOf(
-                PadCommand.Button(MouseButton.LEFT, down = true),
-                PadCommand.Button(MouseButton.LEFT, down = false),
-            ),
-            commands,
-        )
+        assertEquals(click(MouseButton.LEFT), commands)
     }
 
     @Test
-    fun tappingTwoFingersClicksRight() {
+    fun tappingTwoFingersClicksRightExactlyOnce() {
         val pad = PadGesture()
 
         pad.downOne(0)
         assertEquals(emptyList<PadCommand>(), pad.secondFinger(10))
-        val commands = pad.onUp(frame(120, point(1, 200f, 100f)))
+        val commands = pad.pointerUp(120, point(0, 100f, 100f), point(1, 200f, 100f))
 
+        assertEquals(click(MouseButton.RIGHT), commands)
+        // The last finger's ACTION_UP still carries a pointer but must not
+        // emit a second click.
         assertEquals(
-            listOf(
-                PadCommand.Button(MouseButton.RIGHT, down = true),
-                PadCommand.Button(MouseButton.RIGHT, down = false),
-            ),
-            commands,
+            emptyList<PadCommand>(),
+            pad.finalUp(150, point(0, 100f, 100f)),
         )
-        assertEquals(emptyList<PadCommand>(), pad.onUp(frame(150)))
     }
 
     @Test
@@ -82,7 +95,10 @@ class PadGestureTest {
         assertTrue("rightward drag moves right, got ${move.dx}", move.dx > 0f)
         assertEquals(0f, move.dy, 0.001f)
 
-        assertEquals(emptyList<PadCommand>(), pad.onUp(frame(100, point(0, 130f, 100f))))
+        assertEquals(
+            emptyList<PadCommand>(),
+            pad.finalUp(100, point(0, 130f, 100f)),
+        )
     }
 
     @Test
@@ -125,10 +141,13 @@ class PadGestureTest {
         pad.twoFingerMove(15, 100f, 120f, 200f, 120f)
         pad.twoFingerMove(25, 100f, 140f, 200f, 140f)
 
-        val end = pad.onUp(frame(30, point(1, 200f, 140f)))
+        val end = pad.pointerUp(30, point(0, 100f, 140f), point(1, 200f, 140f))
         val finish = end.filterIsInstance<PadCommand.Scroll>().single()
         assertTrue(finish.finish)
-        assertEquals(emptyList<PadCommand>(), pad.onUp(frame(40)))
+        assertEquals(
+            emptyList<PadCommand>(),
+            pad.finalUp(40, point(0, 100f, 140f)),
+        )
     }
 
     @Test
@@ -170,8 +189,14 @@ class PadGestureTest {
                 ),
             ),
         )
-        assertEquals(emptyList<PadCommand>(), pad.onUp(frame(30, point(2, 60f, 60f))))
-        assertEquals(emptyList<PadCommand>(), pad.onUp(frame(40)))
+        assertEquals(
+            emptyList<PadCommand>(),
+            pad.pointerUp(30, point(0, 40f, 40f), point(1, 50f, 50f), point(2, 60f, 60f)),
+        )
+        assertEquals(
+            emptyList<PadCommand>(),
+            pad.finalUp(40, point(0, 40f, 40f)),
+        )
     }
 
     @Test
@@ -180,7 +205,89 @@ class PadGestureTest {
 
         pad.downOne(0)
         assertEquals(emptyList<PadCommand>(), pad.onCancel())
-        assertEquals(emptyList<PadCommand>(), pad.onUp(frame(100, point(0, 100f, 100f))))
+        assertEquals(
+            emptyList<PadCommand>(),
+            pad.finalUp(100, point(0, 100f, 100f)),
+        )
+    }
+
+    // Every one of these was terminal before the explicit final-up signal.
+
+    @Test
+    fun tappingAgainAfterATapClicksAgain() {
+        val pad = PadGesture()
+
+        assertEquals(click(MouseButton.LEFT), pad.tap(0))
+        assertEquals(click(MouseButton.LEFT), pad.tap(200))
+    }
+
+    @Test
+    fun tappingAfterATwoFingerTapClicksLeft() {
+        val pad = PadGesture()
+
+        pad.downOne(0)
+        pad.secondFinger(10)
+        assertEquals(
+            click(MouseButton.RIGHT),
+            pad.pointerUp(120, point(0, 100f, 100f), point(1, 200f, 100f)),
+        )
+        pad.finalUp(130, point(0, 100f, 100f))
+
+        assertEquals(click(MouseButton.LEFT), pad.tap(200))
+    }
+
+    @Test
+    fun tappingAfterATwoFingerScrollClicksLeft() {
+        val pad = PadGesture()
+
+        pad.downOne(0)
+        pad.secondFinger(5)
+        pad.twoFingerMove(15, 100f, 120f, 200f, 120f)
+        pad.twoFingerMove(25, 100f, 140f, 200f, 140f)
+        pad.pointerUp(30, point(0, 100f, 140f), point(1, 200f, 140f))
+        pad.finalUp(40, point(0, 100f, 140f))
+
+        assertEquals(click(MouseButton.LEFT), pad.tap(200))
+    }
+
+    @Test
+    fun tappingAfterAThirdFingerInterruptionClicksLeft() {
+        val pad = PadGesture()
+
+        pad.downOne(0)
+        pad.secondFinger(5)
+        pad.onDown(frame(10, point(0, 0f, 0f), point(1, 1f, 1f), point(2, 2f, 2f)))
+        pad.pointerUp(30, point(0, 40f, 40f), point(1, 50f, 50f), point(2, 60f, 60f))
+        pad.finalUp(40, point(0, 40f, 40f))
+
+        assertEquals(click(MouseButton.LEFT), pad.tap(200))
+    }
+
+    @Test
+    fun cancellingMidDragResetsAndTheNextTapClicks() {
+        val pad = PadGesture()
+
+        pad.downOne(0)
+        val drag = pad.oneFingerMove(20, 130f)
+        assertTrue(drag.any { it is PadCommand.Move })
+        assertEquals(emptyList<PadCommand>(), pad.onCancel())
+
+        assertEquals(click(MouseButton.LEFT), pad.tap(200))
+    }
+
+    @Test
+    fun cancellingMidScrollFinishesItAndTheNextTapClicks() {
+        val pad = PadGesture()
+
+        pad.downOne(0)
+        pad.secondFinger(5)
+        pad.twoFingerMove(15, 100f, 120f, 200f, 120f)
+        pad.twoFingerMove(25, 100f, 140f, 200f, 140f)
+        val cancelled = pad.onCancel()
+        val finish = cancelled.filterIsInstance<PadCommand.Scroll>().single()
+        assertTrue(finish.finish)
+
+        assertEquals(click(MouseButton.LEFT), pad.tap(200))
     }
 
     @Test

@@ -56,10 +56,13 @@ class PadView @JvmOverloads constructor(
             -> emit(gesture.onDown(frameOf(event)))
             MotionEvent.ACTION_MOVE -> emit(gesture.onMove(framesOf(event)))
 
-            MotionEvent.ACTION_POINTER_UP -> emit(gesture.onUp(frameOf(event)))
+            // An ACTION_POINTER_UP still has other pointers down; only
+            // ACTION_UP is the final signal, even though its frame still
+            // carries the last pointer.
+            MotionEvent.ACTION_POINTER_UP -> emit(gesture.onUp(frameOf(event), final = false))
 
             MotionEvent.ACTION_UP -> {
-                emit(gesture.onUp(frameOf(event)))
+                emit(gesture.onUp(frameOf(event), final = true))
                 performClick()
             }
 

@@ -5,8 +5,10 @@
     <string name="session_connecting">Connecting to Host…</string>
     <string name="session_connected">Connected to %1$s</string>
     <string name="session_disconnected">Not connected</string>
-    <string name="session_reconnect">Reconnect</string>
-    <string name="session_hint">Start the Host, then run:\nadb reverse tcp:17321 tcp:17321</string>
+    <string name="session_connect">Connect</string>
+    <string name="session_host_address">Host address</string>
+    <string name="session_host_address_invalid">Use host:port, for example 127.0.0.1:17321</string>
+    <string name="session_hint">Start the Host, then run:\nadb reverse tcp:17321 tcp:17321\nor type the Host\'s LAN address above.</string>
     <string name="session_rtt">%1$d ms</string>
     <string name="session_channel">Session</string>
     <string name="session_action_disconnect">Disconnect</string>

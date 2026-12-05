@@ -1,0 +1,50 @@
+package dev.wandpad.client.session
+
+/**
+ * The service's Session lifecycle, free of Android so the teardown and
+ * return-to-app paths can be unit-tested.
+ *
+ * A Session is either not started, starting, live or ended. An ended Session
+ * must be started again when the UI returns, and a `Disconnected` report stops
+ * the service exactly once. This is the state machine that makes a bind-only
+ * recreation connect instead of leaving the UI on an endless spinner.
+ */
+class SessionLifecycle {
+    private enum class Phase {
+        Ended,
+        Starting,
+        Live,
+    }
+
+    private var phase = Phase.Ended
+
+    /** A foreground start request; true when the connection must be opened. */
+    fun start(): Boolean = when (phase) {
+        Phase.Ended -> {
+            phase = Phase.Starting
+            true
+        }
+
+        Phase.Starting, Phase.Live -> false
+    }
+
+    /** The Host handshake finished. */
+    fun connected() {
+        phase = Phase.Live
+    }
+
+    /** The Session ended; true when the service should stop itself. */
+    fun disconnected(): Boolean {
+        val stop = phase != Phase.Ended
+        phase = Phase.Ended
+        return stop
+    }
+
+    /** The user pressed Disconnect. */
+    fun disconnect(): Boolean = disconnected()
+
+    /** The service is being destroyed; a later recreation starts over. */
+    fun destroyed() {
+        phase = Phase.Ended
+    }
+}

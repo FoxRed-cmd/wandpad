@@ -24,22 +24,28 @@ import okhttp3.WebSocketListener
 /**
  * One plaintext WebSocket Session with the Host.
  *
- * M0 deliberately has no TLS or Pairing: it connects to [DEFAULT_HOST_URL],
- * sends `hello`, waits for `hello_ok` and then forwards Pad Commands. A
- * heartbeat `ping` every second keeps the Host's Session alive; `pong` also
- * supplies the RTT shown in the UI.
+ * M0 deliberately has no TLS or Pairing: it connects to the address the user
+ * saved on the connect screen, sends `hello`, waits for `hello_ok` and then
+ * forwards Pad Commands. A heartbeat `ping` every second keeps the Host's
+ * Session alive; `pong` also supplies the RTT shown in the UI.
  */
 class HostConnection(
     private val scope: CoroutineScope,
     private val clientName: String,
     private val clientVersion: String,
     private val onState: (SessionState) -> Unit,
-    private val url: String = DEFAULT_HOST_URL,
+    val url: String = HostAddress.DEFAULT.url,
 ) {
     private val http = OkHttpClient()
     private var socket: WebSocket? = null
     private var heartbeat: Job? = null
     private var pingId = 0L
+
+    @Volatile
+    private var closed = false
+
+    /** A closed connection cannot be reopened; the service builds a new one. */
+    val isClosed: Boolean get() = closed
 
     @Volatile
     private var connecting = false
@@ -55,7 +61,7 @@ class HostConnection(
 
     /** Open the Session. Calling this while one is live is a no-op. */
     fun connect() {
-        if (connecting || connected) {
+        if (closed || connecting || connected) {
             return
         }
         connecting = true
@@ -77,8 +83,12 @@ class HostConnection(
         socket?.send(Protocol.encode(message))
     }
 
-    /** Close the Session on purpose. */
+    /** Close the Session on purpose and release the HTTP client's threads. */
     fun close() {
+        if (closed) {
+            return
+        }
+        closed = true
         connected = false
         connecting = false
         heartbeat?.cancel()
@@ -86,6 +96,8 @@ class HostConnection(
         socket?.close(CODE_NORMAL, "client closed")
         socket = null
         host = null
+        http.dispatcher.executorService.shutdown()
+        http.connectionPool.evictAll()
     }
 
     private fun startHeartbeat() {
@@ -143,10 +155,16 @@ class HostConnection(
 
     private inner class Listener : WebSocketListener() {
         override fun onOpen(webSocket: WebSocket, response: Response) {
+            if (webSocket !== socket) {
+                return
+            }
             webSocket.send(Protocol.encode(helloMessage(clientName, clientVersion)))
         }
 
         override fun onMessage(webSocket: WebSocket, text: String) {
+            if (webSocket !== socket) {
+                return
+            }
             val message = try {
                 Protocol.decode(text)
             } catch (error: ProtocolError) {
@@ -185,13 +203,13 @@ class HostConnection(
         }
 
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-            if (connected || connecting) {
+            if (webSocket === socket && (connected || connecting)) {
                 disconnect(reason.ifBlank { "Session closed" })
             }
         }
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-            if (connected || connecting) {
+            if (webSocket === socket && (connected || connecting)) {
                 disconnect(t.message ?: "connection failed")
             }
         }

@@ -270,8 +270,13 @@ async fn inject_commands(
             let latency = latency.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 for timed in &batch {
-                    let _ = input::apply(backend.as_ref(), &timed.command);
-                    latency.record(timed.received.elapsed());
+                    // Only a realized Command is a real command-to-inject
+                    // sample. A backend that refuses the Command (for example
+                    // a mouse-only M0 backend receiving `key`) never injected
+                    // anything, so it must not improve the percentiles.
+                    if input::apply(backend.as_ref(), &timed.command).is_ok() {
+                        latency.record(timed.received.elapsed());
+                    }
                 }
             })
             .await;
@@ -317,4 +322,86 @@ pub async fn serve_forever(port: u16, backend: Arc<dyn InputBackend>) -> io::Res
             let _ = tokio::signal::ctrl_c().await;
         })
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::input::{Capabilities, Command, FakeBackend, InputError, InputResult};
+    use crate::proto::{MediaAction, MouseButton};
+    use crate::session::Session;
+
+    /// A backend that refuses every Command, like a mouse-only M0 backend
+    /// receiving `key`/`text`/`media`.
+    #[derive(Debug)]
+    struct RefusingBackend;
+
+    impl InputBackend for RefusingBackend {
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::NONE
+        }
+
+        fn move_pointer(&self, _dx: f64, _dy: f64) -> InputResult {
+            Err(InputError::new("refused"))
+        }
+
+        fn button(&self, _button: MouseButton, _down: bool) -> InputResult {
+            Err(InputError::new("refused"))
+        }
+
+        fn scroll(&self, _dx: f64, _dy: f64, _finish: bool) -> InputResult {
+            Err(InputError::new("refused"))
+        }
+
+        fn key(&self, _code: u32, _down: bool) -> InputResult {
+            Err(InputError::new("refused"))
+        }
+
+        fn text(&self, _text: &str) -> InputResult {
+            Err(InputError::new("refused"))
+        }
+
+        fn media(&self, _action: MediaAction) -> InputResult {
+            Err(InputError::new("refused"))
+        }
+    }
+
+    fn queue_with(command: Command) -> CommandQueueHandle {
+        let session = Session::new(SessionConfig::default(), Instant::now());
+        let queue = session.commands();
+        queue.push(command);
+        queue.close();
+        queue
+    }
+
+    #[tokio::test]
+    async fn a_refused_apply_is_not_recorded_as_latency() {
+        let latency = Arc::new(LatencyRecorder::new());
+
+        inject_commands(
+            queue_with(Command::Move { dx: 1.0, dy: 0.0 }),
+            Arc::new(RefusingBackend),
+            latency.clone(),
+        )
+        .await;
+
+        assert!(
+            latency.snapshot().is_none(),
+            "a refused Command injected nothing and needs no latency sample"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_applied_command_is_recorded_once() {
+        let latency = Arc::new(LatencyRecorder::new());
+
+        inject_commands(
+            queue_with(Command::Move { dx: 1.0, dy: 0.0 }),
+            Arc::new(FakeBackend::new()),
+            latency.clone(),
+        )
+        .await;
+
+        assert_eq!(latency.snapshot().expect("one sample").samples, 1);
+    }
 }

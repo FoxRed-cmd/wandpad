@@ -2,8 +2,9 @@
 //! percentiles.
 //!
 //! One sample is the time between a Command entering the injection queue and
-//! the platform backend call returning for it. The numbers are logged when a
-//! Session ends (see `crate::net`); nothing here is sent to the Client.
+//! the platform backend call returning successfully for it. A refused
+//! `input::apply` injected nothing and is not sampled. The numbers are logged
+//! when a Session ends (see `crate::net`); nothing here is sent to the Client.
 
 use std::collections::VecDeque;
 use std::sync::Mutex;

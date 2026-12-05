@@ -22,6 +22,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 
 /**
  * Keeps the Session alive while the Client is backgrounded.
@@ -29,6 +30,11 @@ import kotlinx.coroutines.flow.asStateFlow
  * The WebSocket lives here, not in the Activity: the foreground service holds
  * a `connectedDevice` type, a high-performance Wi-Fi lock and a Disconnect
  * action. The UI binds to [state] and never owns the connection.
+ *
+ * Android may destroy the service while the Activity is backgrounded. The
+ * Activity therefore starts it again from `onStart`, and every start request
+ * rebuilds or reconnects the [HostConnection] when necessary; this is also the
+ * path that resumes after a notification Disconnect or a Host quit.
  */
 class SessionService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -37,20 +43,17 @@ class SessionService : Service() {
     private val _state = MutableStateFlow<SessionState>(SessionState.Connecting)
     val state: StateFlow<SessionState> = _state.asStateFlow()
 
+    private val lifecycle = SessionLifecycle()
     private var connection: HostConnection? = null
+    private var hostAddress: HostAddress = HostAddress.DEFAULT
     private var wifiLock: WifiManager.WifiLock? = null
+
+    /** Main-confined: every mutation happens in [onStartCommand], [publish] or [stopSession]. */
     private var stopping = false
 
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
-        val version = packageManager.getPackageInfo(packageName, 0).versionName ?: "0.1.0"
-        connection = HostConnection(
-            scope = scope,
-            clientName = Build.MODEL?.ifBlank { "Android" } ?: "Android",
-            clientVersion = version,
-            onState = ::publish,
-        )
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -59,16 +62,26 @@ class SessionService : Service() {
             return START_NOT_STICKY
         }
 
+        // Reached on launch, Reconnect, and when the UI returns to a service
+        // that Android destroyed while backgrounded. A bind-only recreation
+        // never gets here, which is why MainActivity starts on every onStart.
         stopping = false
         startForegroundWithType(buildNotification(getString(R.string.session_notification_connecting)))
         acquireWifiLock()
-        connection?.connect()
+
+        val address = HostSettings.load(this)
+        val shouldConnect = lifecycle.start()
+        val rebuilt = ensureConnection(address)
+        if (shouldConnect || rebuilt) {
+            connection?.connect()
+        }
         return START_NOT_STICKY
     }
 
     override fun onBind(intent: Intent?): IBinder = binder
 
     override fun onDestroy() {
+        lifecycle.destroyed()
         connection?.close()
         releaseWifiLock()
         scope.cancel()
@@ -76,18 +89,38 @@ class SessionService : Service() {
         super.onDestroy()
     }
 
+    /**
+     * Publish a Session state on the main thread.
+     *
+     * [HostConnection] calls this from OkHttp reader threads, so it must not
+     * touch notifications, the Wi-Fi lock or [stopping] directly.
+     */
     private fun publish(next: SessionState) {
+        scope.launch { applyState(next) }
+    }
+
+    /** Main-confined state change. */
+    private fun applyState(next: SessionState) {
+        if (stopping) {
+            return
+        }
         _state.value = next
         when (next) {
             is SessionState.Connecting -> updateNotification(
                 getString(R.string.session_notification_connecting),
             )
 
-            is SessionState.Connected -> updateNotification(
-                getString(R.string.session_notification_connected, next.hostName),
-            )
+            is SessionState.Connected -> {
+                lifecycle.connected()
+                updateNotification(
+                    getString(R.string.session_notification_connected, next.hostName),
+                )
+            }
 
-            is SessionState.Disconnected -> stopSession()
+            is SessionState.Disconnected -> {
+                lifecycle.disconnected()
+                stopSession()
+            }
         }
     }
 
@@ -95,6 +128,7 @@ class SessionService : Service() {
     fun disconnect() {
         connection?.close()
         _state.value = SessionState.Disconnected(getString(R.string.session_disconnected))
+        lifecycle.disconnect()
         stopSession()
     }
 
@@ -112,6 +146,31 @@ class SessionService : Service() {
         stopSelf()
     }
 
+    /**
+     * Return the connection for [address], replacing the old one when the
+     * address changed or the old connection was closed.
+     *
+     * Returns true when a new [HostConnection] was built and must be
+     * connected.
+     */
+    private fun ensureConnection(address: HostAddress): Boolean {
+        val current = connection
+        if (current != null && !current.isClosed && address == hostAddress) {
+            return false
+        }
+        current?.close()
+        hostAddress = address
+        val version = packageManager.getPackageInfo(packageName, 0).versionName ?: "0.1.0"
+        connection = HostConnection(
+            scope = scope,
+            clientName = Build.MODEL?.ifBlank { "Android" } ?: "Android",
+            clientVersion = version,
+            onState = ::publish,
+            url = address.url,
+        )
+        return true
+    }
+
     private fun startForegroundWithType(notification: Notification) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(
@@ -125,6 +184,7 @@ class SessionService : Service() {
     }
 
     @Suppress("DEPRECATION")
+    @Synchronized
     private fun acquireWifiLock() {
         if (wifiLock != null) {
             return
@@ -141,6 +201,7 @@ class SessionService : Service() {
         }
     }
 
+    @Synchronized
     private fun releaseWifiLock() {
         wifiLock?.let { lock ->
             if (lock.isHeld) {
