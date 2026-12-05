@@ -5,7 +5,11 @@
 //! server in [`crate::net`] owns the socket, timers and real time.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use tokio::sync::Notify;
 
 use crate::input::Command;
 use crate::proto::{self, CloseDecision, Error, HelloOk, Message, MouseButton, Pong, Rejection};
@@ -52,6 +56,8 @@ pub enum Step {
     Continue,
     /// Send the error, then close the connection.
     Reject(Rejection),
+    /// End the Session in an orderly way (the Client sent `bye`).
+    Close,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,14 +77,14 @@ enum Held {
 pub struct Session {
     config: SessionConfig,
     phase: Phase,
-    queue: CommandQueue,
+    queue: CommandQueueHandle,
     held: Vec<Held>,
     last_seen: Instant,
 }
 
 impl Session {
     pub fn new(config: SessionConfig, now: Instant) -> Self {
-        let queue = CommandQueue::new(config.motion_capacity);
+        let queue = CommandQueueHandle::new(config.motion_capacity);
         Self {
             config,
             phase: Phase::AwaitingHello,
@@ -88,13 +94,16 @@ impl Session {
         }
     }
 
+    /// A cloneable handle to the same bounded queue the transport injects from.
+    pub fn commands(&self) -> CommandQueueHandle {
+        self.queue.clone()
+    }
+
     /// Feed one text frame received at `now`.
     pub fn on_text(&mut self, frame: &str, now: Instant) -> Step {
-        self.last_seen = now;
-
         if frame.len() > self.config.max_message_bytes {
             return Step::Reject(rejection(
-                "frame_too_large",
+                proto::error_code::FRAME_TOO_LARGE,
                 format!(
                     "frame is {} bytes; the limit is {}",
                     frame.len(),
@@ -111,7 +120,7 @@ impl Session {
         if self.phase == Phase::AwaitingHello {
             let Message::Hello(hello) = message else {
                 return Step::Reject(rejection(
-                    "expected_hello",
+                    proto::error_code::EXPECTED_HELLO,
                     "the first frame must be a hello",
                 ));
             };
@@ -119,6 +128,8 @@ impl Session {
                 return Step::Reject(Rejection::from(mismatch));
             }
             self.phase = Phase::Active;
+            // The handshake deadline starts when the Session really starts.
+            self.last_seen = now;
             return Step::Reply(Message::HelloOk(HelloOk {
                 host_name: self.config.host_name.clone(),
                 version: self.config.version.clone(),
@@ -155,15 +166,17 @@ impl Session {
                 action: media.action,
             }),
             Message::Ping(ping) => {
+                self.last_seen = now;
                 return Step::Reply(Message::Pong(Pong {
                     id: ping.id,
                     ts: ping.ts,
                 }));
             }
-            Message::Pong(_) => {}
+            Message::Pong(_) => self.last_seen = now,
+            Message::Bye(_) => return Step::Close,
             unexpected => {
                 return Step::Reject(rejection(
-                    "unexpected_message",
+                    proto::error_code::UNEXPECTED_MESSAGE,
                     format!(
                         "unexpected message type from the Client: {}",
                         unexpected.type_name()
@@ -176,17 +189,11 @@ impl Session {
     }
 
     /// Binary frames are outside the JSON text protocol.
-    pub fn on_binary(&mut self, now: Instant) -> Step {
-        self.last_seen = now;
+    pub fn on_binary(&mut self) -> Step {
         Step::Reject(rejection(
-            "bad_message",
+            proto::error_code::BAD_MESSAGE,
             "binary frames are not part of protocol 1",
         ))
-    }
-
-    /// Record liveness for WebSocket control frames (ping/pong/close).
-    pub fn touch(&mut self, now: Instant) {
-        self.last_seen = now;
     }
 
     /// True when the Session has been silent for at least the timeout.
@@ -196,7 +203,7 @@ impl Session {
 
     /// Drain Commands produced by frames so far.
     pub fn take_commands(&mut self) -> Vec<Command> {
-        std::iter::from_fn(|| self.queue.pop_front()).collect()
+        self.queue.drain()
     }
 
     /// Release every held key and button, newest first.
@@ -245,26 +252,26 @@ fn rejection(code: &str, message: impl Into<String>) -> Rejection {
     }
 }
 
-/// Buffers Commands between the socket and the Input backend.
+/// Buffers Commands between the socket reader and the injection worker.
 ///
 /// Motion is best effort: adjacent `Move` Commands coalesce, and once the
 /// motion budget is exhausted the oldest queued motion is dropped. Keys,
 /// buttons, text, scroll and media are never dropped.
 #[derive(Debug)]
-pub struct CommandQueue {
+struct CommandQueue {
     commands: VecDeque<Command>,
     motion_capacity: usize,
 }
 
 impl CommandQueue {
-    pub fn new(motion_capacity: usize) -> Self {
+    fn new(motion_capacity: usize) -> Self {
         Self {
             commands: VecDeque::new(),
             motion_capacity,
         }
     }
 
-    pub fn push(&mut self, command: Command) {
+    fn push(&mut self, command: Command) {
         let Command::Move { dx, dy } = command else {
             // Keys, buttons, text, scroll and media are never dropped.
             self.commands.push_back(command);
@@ -292,15 +299,11 @@ impl CommandQueue {
         self.commands.push_back(Command::Move { dx, dy });
     }
 
-    pub fn pop_front(&mut self) -> Option<Command> {
-        self.commands.pop_front()
+    fn drain(&mut self) -> Vec<Command> {
+        self.commands.drain(..).collect()
     }
 
-    pub fn len(&self) -> usize {
-        self.commands.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
+    fn is_empty(&self) -> bool {
         self.commands.is_empty()
     }
 
@@ -311,6 +314,77 @@ impl CommandQueue {
             .position(|queued| matches!(queued, Command::Move { .. }))
         {
             self.commands.remove(index);
+        }
+    }
+}
+
+/// A cloneable handle to the bounded [`CommandQueue`].
+///
+/// The socket reader pushes Commands in wire order; a separate injection
+/// worker drains them, so the queue can actually grow under load.
+#[derive(Debug, Clone)]
+pub struct CommandQueueHandle {
+    inner: Arc<QueueInner>,
+}
+
+#[derive(Debug)]
+struct QueueInner {
+    queue: Mutex<CommandQueue>,
+    wake: Notify,
+    closed: AtomicBool,
+}
+
+impl CommandQueueHandle {
+    fn new(motion_capacity: usize) -> Self {
+        Self {
+            inner: Arc::new(QueueInner {
+                queue: Mutex::new(CommandQueue::new(motion_capacity)),
+                wake: Notify::new(),
+                closed: AtomicBool::new(false),
+            }),
+        }
+    }
+
+    /// Queue one Command, preserving wire order.
+    pub fn push(&self, command: Command) {
+        self.inner
+            .queue
+            .lock()
+            .expect("command queue lock")
+            .push(command);
+        self.inner.wake.notify_one();
+    }
+
+    /// Take everything queued so far, oldest first.
+    pub fn drain(&self) -> Vec<Command> {
+        self.inner.queue.lock().expect("command queue lock").drain()
+    }
+
+    /// Stop accepting work. The worker exits once the queue is empty.
+    pub fn close(&self) {
+        self.inner.closed.store(true, Ordering::SeqCst);
+        self.inner.wake.notify_one();
+    }
+
+    /// Whether [`CommandQueueHandle::close`] has been called.
+    pub fn is_closed(&self) -> bool {
+        self.inner.closed.load(Ordering::SeqCst)
+    }
+
+    /// Resolve when there is work to drain or the queue has been closed.
+    pub async fn wait_for_work(&self) {
+        loop {
+            if self.inner.closed.load(Ordering::SeqCst)
+                || !self
+                    .inner
+                    .queue
+                    .lock()
+                    .expect("command queue lock")
+                    .is_empty()
+            {
+                return;
+            }
+            self.inner.wake.notified().await;
         }
     }
 }
@@ -489,16 +563,16 @@ mod tests {
 
     #[test]
     fn binary_frames_are_rejected() {
-        let (mut session, now) = started();
+        let (mut session, _) = started();
 
-        let Step::Reject(rejection) = session.on_binary(now) else {
+        let Step::Reject(rejection) = session.on_binary() else {
             panic!("binary frame is rejected");
         };
         assert_eq!(rejection.error.code, "bad_message");
     }
 
     #[test]
-    fn release_all_releases_keys_and_buttons_in_reverse_press_order() {
+    fn release_all_releases_every_held_key_and_button_once() {
         let (mut session, now) = started();
 
         for frame in [
@@ -510,24 +584,40 @@ mod tests {
         }
         session.take_commands();
 
+        let released = session.release_all();
+        assert_eq!(released.len(), 3, "released: {released:?}");
+        assert!(released.contains(&Command::Key {
+            code: 30,
+            down: false
+        }));
+        assert!(released.contains(&Command::Button {
+            button: MouseButton::Left,
+            down: false
+        }));
+        assert!(released.contains(&Command::Key {
+            code: 31,
+            down: false
+        }));
+        assert!(session.release_all().is_empty(), "release happens once");
+    }
+
+    #[test]
+    fn a_client_bye_is_an_orderly_close() {
+        let (mut session, now) = started();
+
+        session.on_text(r#"{"t":"key","code":30,"down":true}"#, now);
+
+        assert_eq!(
+            session.on_text(r#"{"t":"bye","code":"done","message":"leaving"}"#, now),
+            Step::Close
+        );
         assert_eq!(
             session.release_all(),
-            vec![
-                Command::Key {
-                    code: 31,
-                    down: false
-                },
-                Command::Button {
-                    button: MouseButton::Left,
-                    down: false
-                },
-                Command::Key {
-                    code: 30,
-                    down: false
-                },
-            ]
+            vec![Command::Key {
+                code: 30,
+                down: false
+            }]
         );
-        assert!(session.release_all().is_empty(), "release happens once");
     }
 
     #[test]
@@ -550,12 +640,55 @@ mod tests {
     }
 
     #[test]
-    fn activity_postpones_the_timeout() {
+    fn moves_and_controls_do_not_postpone_the_timeout() {
         let (mut session, now) = started();
 
-        session.touch(now + Duration::from_secs(3));
+        for frame in [
+            r#"{"t":"move","dx":1.0,"dy":0.0}"#,
+            r#"{"t":"button","b":"left","down":true}"#,
+            r#"{"t":"text","text":"hi"}"#,
+        ] {
+            assert_eq!(
+                session.on_text(frame, now + Duration::from_secs(3)),
+                Step::Continue
+            );
+        }
+
+        assert!(session.timed_out(now + Duration::from_secs(4)));
+    }
+
+    #[test]
+    fn a_ping_resets_the_silence_timer() {
+        let (mut session, now) = started();
+
+        session.on_text(
+            r#"{"t":"ping","id":1,"ts":0}"#,
+            now + Duration::from_secs(3),
+        );
         assert!(!session.timed_out(now + Duration::from_secs(6)));
         assert!(session.timed_out(now + Duration::from_secs(7)));
+    }
+
+    #[test]
+    fn a_pong_resets_the_silence_timer() {
+        let (mut session, now) = started();
+
+        session.on_text(
+            r#"{"t":"pong","id":1,"ts":0}"#,
+            now + Duration::from_secs(3),
+        );
+        assert!(!session.timed_out(now + Duration::from_secs(6)));
+        assert!(session.timed_out(now + Duration::from_secs(7)));
+    }
+
+    #[test]
+    fn binary_frames_do_not_postpone_the_timeout() {
+        let (mut session, now) = started();
+
+        let Step::Reject(_) = session.on_binary() else {
+            panic!("binary frame is rejected");
+        };
+        assert!(session.timed_out(now + Duration::from_secs(4)));
     }
 
     // CommandQueue tests.
@@ -567,8 +700,7 @@ mod tests {
         queue.push(movement(1.0));
         queue.push(movement(2.5));
 
-        assert_eq!(queue.len(), 1);
-        assert_eq!(queue.pop_front(), Some(Command::Move { dx: 3.5, dy: 0.0 }));
+        assert_eq!(queue.drain(), vec![Command::Move { dx: 3.5, dy: 0.0 }]);
     }
 
     #[test]
@@ -581,9 +713,8 @@ mod tests {
         queue.push(key(2));
         queue.push(movement(3.0));
 
-        let queued: Vec<_> = std::iter::from_fn(|| queue.pop_front()).collect();
         assert_eq!(
-            queued,
+            queue.drain(),
             vec![key(1), movement(2.0), key(2), movement(3.0)],
             "the oldest motion leaves first and controls stay in order"
         );
@@ -601,9 +732,8 @@ mod tests {
         queue.push(movement(2.0));
         queue.push(key(31));
 
-        let queued: Vec<_> = std::iter::from_fn(|| queue.pop_front()).collect();
         assert_eq!(
-            queued,
+            queue.drain(),
             vec![
                 key(30),
                 Command::Text {

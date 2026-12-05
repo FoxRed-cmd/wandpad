@@ -110,43 +110,6 @@ pub fn apply(backend: &dyn InputBackend, command: &Command) -> InputResult {
     }
 }
 
-/// A backend that accepts and discards Commands.
-///
-/// The Host CLI uses it until the platform backends land; it still reports the
-/// capabilities of a fully featured backend so the Session can be exercised.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct NullBackend;
-
-impl InputBackend for NullBackend {
-    fn capabilities(&self) -> Capabilities {
-        Capabilities::ALL
-    }
-
-    fn move_pointer(&self, _dx: f64, _dy: f64) -> InputResult {
-        Ok(())
-    }
-
-    fn button(&self, _button: MouseButton, _down: bool) -> InputResult {
-        Ok(())
-    }
-
-    fn scroll(&self, _dx: f64, _dy: f64, _finish: bool) -> InputResult {
-        Ok(())
-    }
-
-    fn key(&self, _code: u32, _down: bool) -> InputResult {
-        Ok(())
-    }
-
-    fn text(&self, _text: &str) -> InputResult {
-        Ok(())
-    }
-
-    fn media(&self, _action: MediaAction) -> InputResult {
-        Ok(())
-    }
-}
-
 pub mod fake;
 
 pub use fake::FakeBackend;

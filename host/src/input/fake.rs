@@ -1,43 +1,123 @@
-//! A thread-safe recorder used by tests as the **Input backend**.
+//! A recording sink used by tests and by the Host before platform backends land.
 
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 
 use crate::proto::{MediaAction, MouseButton};
 
 use super::{Capabilities, Command, InputBackend, InputResult};
 
 /// Records every Command it receives, in order.
-#[derive(Debug, Default)]
+///
+/// The recorder can be switched off ([`FakeBackend::null`]); the backend then
+/// accepts and discards Commands and reports no capabilities. A test can also
+/// hold the recorder ([`FakeBackend::hold`]) to build a backlog in the
+/// Session's bounded queue.
+#[derive(Debug)]
 pub struct FakeBackend {
-    commands: Mutex<Vec<Command>>,
+    commands: Option<Mutex<Vec<Command>>>,
+    capabilities: Capabilities,
+    gate: Gate,
+}
+
+impl Default for FakeBackend {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl FakeBackend {
+    /// A recording backend that reports every capability.
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            commands: Some(Mutex::new(Vec::new())),
+            capabilities: Capabilities::ALL,
+            gate: Gate::default(),
+        }
+    }
+
+    /// A discarding backend that reports no capabilities.
+    pub fn null() -> Self {
+        Self {
+            commands: None,
+            capabilities: Capabilities::NONE,
+            gate: Gate::default(),
+        }
     }
 
     /// A snapshot of the ordered Command stream.
     pub fn commands(&self) -> Vec<Command> {
-        self.commands.lock().expect("fake backend lock").clone()
+        self.commands
+            .as_ref()
+            .map(|commands| commands.lock().expect("fake backend lock").clone())
+            .unwrap_or_default()
     }
 
     /// Forget everything recorded so far.
     pub fn clear(&self) {
-        self.commands.lock().expect("fake backend lock").clear();
+        if let Some(commands) = &self.commands {
+            commands.lock().expect("fake backend lock").clear();
+        }
+    }
+
+    /// Block injection until [`FakeBackend::resume`] is called.
+    ///
+    /// This lets an end-to-end test build a real backlog in the Session's
+    /// bounded queue.
+    pub fn hold(&self) {
+        self.gate.close();
+    }
+
+    /// Allow injection to proceed again.
+    pub fn resume(&self) {
+        self.gate.open();
     }
 
     fn record(&self, command: Command) {
-        self.commands
-            .lock()
-            .expect("fake backend lock")
-            .push(command);
+        let Some(commands) = &self.commands else {
+            return;
+        };
+        self.gate.wait();
+        commands.lock().expect("fake backend lock").push(command);
+    }
+}
+
+/// A test-controlled gate in front of the recorder.
+#[derive(Debug)]
+struct Gate {
+    open: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl Default for Gate {
+    fn default() -> Self {
+        Self {
+            open: Mutex::new(true),
+            changed: Condvar::new(),
+        }
+    }
+}
+
+impl Gate {
+    fn wait(&self) {
+        let mut open = self.open.lock().expect("fake backend gate");
+        while !*open {
+            open = self.changed.wait(open).expect("fake backend gate");
+        }
+    }
+
+    fn close(&self) {
+        *self.open.lock().expect("fake backend gate") = false;
+    }
+
+    fn open(&self) {
+        *self.open.lock().expect("fake backend gate") = true;
+        self.changed.notify_all();
     }
 }
 
 impl InputBackend for FakeBackend {
     fn capabilities(&self) -> Capabilities {
-        Capabilities::ALL
+        self.capabilities
     }
 
     fn move_pointer(&self, dx: f64, dy: f64) -> InputResult {
@@ -107,5 +187,15 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn the_null_variant_reports_no_capabilities_and_records_nothing() {
+        let backend = FakeBackend::null();
+
+        assert_eq!(backend.capabilities(), Capabilities::NONE);
+        backend.move_pointer(1.0, 1.0).unwrap();
+        backend.key(30, true).unwrap();
+        assert!(backend.commands().is_empty());
     }
 }

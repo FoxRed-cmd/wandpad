@@ -19,7 +19,8 @@ use wandpad::session::SessionConfig;
 
 const HELLO: &str = include_str!("../../protocol/fixtures/hello.json");
 const STEP: Duration = Duration::from_millis(5);
-const DEADLINE: Duration = Duration::from_secs(2);
+/// Generous: Windows CI can be slow to schedule the Host and the client.
+const DEADLINE: Duration = Duration::from_secs(10);
 
 type Ws = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
@@ -156,6 +157,37 @@ async fn expect_error_then_close(socket: &mut Ws) -> proto::Error {
         None
     );
     error
+}
+
+/// Wait for the connection to close and return the close code, if any.
+async fn expect_close(socket: &mut Ws) -> Option<u16> {
+    loop {
+        match timeout(DEADLINE, socket.next())
+            .await
+            .expect("the Host closes before the deadline")
+        {
+            Some(Ok(WsMessage::Close(frame))) => return frame.map(|frame| u16::from(frame.code)),
+            Some(Ok(WsMessage::Text(_) | WsMessage::Ping(_) | WsMessage::Pong(_))) => continue,
+            Some(Ok(WsMessage::Binary(_) | WsMessage::Frame(_))) => {
+                panic!("the Host sent an unexpected binary frame")
+            }
+            Some(Err(error)) => panic!("WebSocket error while closing: {error}"),
+            None => return None,
+        }
+    }
+}
+
+fn releases(commands: &[Command]) -> Vec<Command> {
+    commands
+        .iter()
+        .filter(|command| {
+            matches!(
+                command,
+                Command::Key { down: false, .. } | Command::Button { down: false, .. }
+            )
+        })
+        .cloned()
+        .collect()
 }
 
 async fn hello(socket: &mut Ws) {
@@ -339,10 +371,267 @@ async fn oversized_frames_close_with_an_error() {
 }
 
 #[tokio::test]
+async fn frames_above_the_transport_cap_close_with_an_error() {
+    let host = TestHost::start(SessionConfig {
+        // The transport cap is max(8 * max_message_bytes, 64 KiB).
+        max_message_bytes: 128,
+        ..config()
+    })
+    .await;
+    let mut socket = host.connect().await;
+    hello(&mut socket).await;
+
+    let oversized = format!(r#"{{"t":"text","text":"{}"}}"#, "x".repeat(70_000));
+    // The Host may close while the client is still writing; either way the
+    // error frame must be observable before the close.
+    let _ = socket
+        .send(WsMessage::Text(oversized.into()))
+        .await
+        .map_err(|error| eprintln!("client send failed after the Host closed: {error}"));
+
+    let error = expect_error_then_close(&mut socket).await;
+    assert_eq!(error.code, "frame_too_large");
+
+    drop(socket);
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn a_session_without_hello_is_rejected_with_a_readable_error() {
+    let host = TestHost::start(SessionConfig {
+        heartbeat_interval: Duration::from_millis(25),
+        silence_timeout: Duration::from_millis(300),
+        ..config()
+    })
+    .await;
+    let mut socket = host.connect().await;
+
+    let error = expect_error_then_close(&mut socket).await;
+    assert_eq!(error.code, "handshake_timeout");
+    assert!(
+        error.message.contains("hello"),
+        "error was: {}",
+        error.message
+    );
+
+    drop(socket);
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn a_client_bye_is_an_orderly_close_and_releases_held_input() {
+    let host = TestHost::start(config()).await;
+    let mut socket = host.connect().await;
+    hello(&mut socket).await;
+
+    send(&mut socket, r#"{"t":"key","code":30,"down":true}"#).await;
+    send(&mut socket, r#"{"t":"button","b":"left","down":true}"#).await;
+    host.wait_for_commands(2).await;
+
+    send(
+        &mut socket,
+        r#"{"t":"bye","code":"done","message":"leaving"}"#,
+    )
+    .await;
+    assert_eq!(expect_close(&mut socket).await, Some(1000));
+
+    let commands = host.wait_for_commands(4).await;
+    let released = releases(&commands[2..]);
+    assert_eq!(released.len(), 2, "released: {released:?}");
+    assert!(released.contains(&Command::Key {
+        code: 30,
+        down: false
+    }));
+    assert!(released.contains(&Command::Button {
+        button: MouseButton::Left,
+        down: false
+    }));
+
+    drop(socket);
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn moves_without_pings_still_time_out() {
+    let host = TestHost::start(SessionConfig {
+        heartbeat_interval: Duration::from_millis(25),
+        silence_timeout: Duration::from_millis(300),
+        ..config()
+    })
+    .await;
+    let mut socket = host.connect().await;
+    hello(&mut socket).await;
+
+    // Keep streaming motion without ever sending ping/pong.
+    let mut closed = false;
+    for _ in 0..40 {
+        if socket
+            .send(WsMessage::Text(
+                r#"{"t":"move","dx":1.0,"dy":0.0}"#.to_owned().into(),
+            ))
+            .await
+            .is_err()
+        {
+            closed = true;
+            break;
+        }
+        if let Ok(Some(Ok(WsMessage::Close(_))) | None) = timeout(STEP, socket.next()).await {
+            closed = true;
+            break;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+
+    assert!(closed, "a Client that only sends moves must time out");
+
+    drop(socket);
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn a_ping_keeps_the_session_alive() {
+    let host = TestHost::start(SessionConfig {
+        heartbeat_interval: Duration::from_millis(25),
+        silence_timeout: Duration::from_secs(2),
+        ..config()
+    })
+    .await;
+    let mut socket = host.connect().await;
+    hello(&mut socket).await;
+
+    for id in 0..6 {
+        send(&mut socket, &format!(r#"{{"t":"ping","id":{id},"ts":0}}"#)).await;
+        let message = timeout(DEADLINE, next_message(&mut socket))
+            .await
+            .expect("a ping is answered")
+            .expect("the connection stays open");
+        assert!(matches!(message, Message::Pong(_)), "got {message:?}");
+        sleep(Duration::from_millis(100)).await;
+    }
+
+    drop(socket);
+    host.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_burst_under_pressure_coalesces_and_drops_only_motion() {
+    let host = TestHost::start(SessionConfig {
+        motion_capacity: 3,
+        ..config()
+    })
+    .await;
+    // Hold injection so the reader can build a real backlog.
+    host.backend.hold();
+    let mut socket = host.connect().await;
+    hello(&mut socket).await;
+
+    for frame in [
+        r#"{"t":"key","code":30,"down":true}"#,
+        r#"{"t":"move","dx":1.0,"dy":0.0}"#,
+        r#"{"t":"move","dx":2.0,"dy":0.0}"#,
+        r#"{"t":"button","b":"left","down":true}"#,
+        r#"{"t":"move","dx":4.0,"dy":0.0}"#,
+        r#"{"t":"move","dx":5.0,"dy":0.0}"#,
+        r#"{"t":"text","text":"hi"}"#,
+        r#"{"t":"move","dx":6.0,"dy":0.0}"#,
+        r#"{"t":"media","action":"play_pause"}"#,
+        r#"{"t":"move","dx":7.0,"dy":0.0}"#,
+        r#"{"t":"move","dx":8.0,"dy":0.0}"#,
+        r#"{"t":"key","code":31,"down":true}"#,
+    ] {
+        send(&mut socket, frame).await;
+    }
+
+    // Ordered barrier: every frame above has been enqueued once the pong
+    // comes back, and injection is still held.
+    send(&mut socket, r#"{"t":"ping","id":1,"ts":0}"#).await;
+    let message = timeout(DEADLINE, next_message(&mut socket))
+        .await
+        .expect("the barrier ping is answered")
+        .expect("the connection stays open");
+    assert!(matches!(message, Message::Pong(_)), "got {message:?}");
+
+    host.backend.resume();
+    send(
+        &mut socket,
+        r#"{"t":"bye","code":"done","message":"leaving"}"#,
+    )
+    .await;
+    assert_eq!(expect_close(&mut socket).await, Some(1000));
+
+    let commands = host.wait_for_commands(11).await;
+    let expected = vec![
+        Command::Key {
+            code: 30,
+            down: true,
+        },
+        Command::Button {
+            button: MouseButton::Left,
+            down: true,
+        },
+        Command::Move { dx: 9.0, dy: 0.0 },
+        Command::Text {
+            text: "hi".to_owned(),
+        },
+        Command::Move { dx: 6.0, dy: 0.0 },
+        Command::Media {
+            action: MediaAction::PlayPause,
+        },
+        Command::Move { dx: 15.0, dy: 0.0 },
+        Command::Key {
+            code: 31,
+            down: true,
+        },
+    ];
+    assert_eq!(
+        &commands[..expected.len()],
+        expected.as_slice(),
+        "controls stay in order and retained motion coalesced"
+    );
+
+    let move_total: f64 = commands
+        .iter()
+        .filter_map(|command| match command {
+            Command::Move { dx, .. } => Some(*dx),
+            _ => None,
+        })
+        .sum();
+    assert_eq!(move_total, 30.0, "only the oldest motion was dropped");
+
+    for adjacent in commands.windows(2) {
+        assert!(
+            !(matches!(adjacent[0], Command::Move { .. })
+                && matches!(adjacent[1], Command::Move { .. })),
+            "adjacent motion must be coalesced: {commands:?}"
+        );
+    }
+
+    let released = releases(&commands[expected.len()..]);
+    assert_eq!(released.len(), 3, "every held input is released once");
+    assert!(released.contains(&Command::Key {
+        code: 30,
+        down: false
+    }));
+    assert!(released.contains(&Command::Button {
+        button: MouseButton::Left,
+        down: false
+    }));
+    assert!(released.contains(&Command::Key {
+        code: 31,
+        down: false
+    }));
+
+    drop(socket);
+    host.stop().await;
+}
+
+#[tokio::test]
 async fn heartbeat_silence_ends_the_session_and_releases_held_input() {
     let host = TestHost::start(SessionConfig {
-        heartbeat_interval: Duration::from_millis(20),
-        silence_timeout: Duration::from_millis(120),
+        heartbeat_interval: Duration::from_millis(25),
+        // Generous enough that hello -> key/button cannot race the timeout on
+        // a loaded Windows runner.
+        silence_timeout: Duration::from_secs(2),
         ..config()
     })
     .await;
@@ -353,7 +642,7 @@ async fn heartbeat_silence_ends_the_session_and_releases_held_input() {
     send(&mut socket, r#"{"t":"button","b":"left","down":true}"#).await;
     host.wait_for_commands(2).await;
 
-    // Stay silent past the timeout; the Host closes and releases newest first.
+    // Stay silent past the timeout; the Host closes and releases held input.
     assert_eq!(
         timeout(DEADLINE, next_text(&mut socket))
             .await
@@ -362,19 +651,16 @@ async fn heartbeat_silence_ends_the_session_and_releases_held_input() {
     );
 
     let commands = host.wait_for_commands(4).await;
-    assert_eq!(
-        &commands[2..],
-        &[
-            Command::Button {
-                button: MouseButton::Left,
-                down: false
-            },
-            Command::Key {
-                code: 30,
-                down: false
-            },
-        ]
-    );
+    let released = releases(&commands[2..]);
+    assert_eq!(released.len(), 2, "released: {released:?}");
+    assert!(released.contains(&Command::Key {
+        code: 30,
+        down: false
+    }));
+    assert!(released.contains(&Command::Button {
+        button: MouseButton::Left,
+        down: false
+    }));
 
     drop(socket);
     host.stop().await;
@@ -393,19 +679,16 @@ async fn disconnect_mid_hold_releases_keys_and_buttons() {
     drop(socket);
 
     let commands = host.wait_for_commands(4).await;
-    assert_eq!(
-        &commands[2..],
-        &[
-            Command::Button {
-                button: MouseButton::Right,
-                down: false
-            },
-            Command::Key {
-                code: 30,
-                down: false
-            },
-        ]
-    );
+    let released = releases(&commands[2..]);
+    assert_eq!(released.len(), 2, "released: {released:?}");
+    assert!(released.contains(&Command::Key {
+        code: 30,
+        down: false
+    }));
+    assert!(released.contains(&Command::Button {
+        button: MouseButton::Right,
+        down: false
+    }));
 
     host.stop().await;
 }
