@@ -19,7 +19,7 @@ data class Fingerprint private constructor(val hex: String) {
     val display: String get() = hex.chunked(2).joinToString(":")
 
     /** The raw digest, for OkHttp's `sha256/` pin format. */
-    val bytes: ByteArray get() = hexToBytes(hex)
+    val bytes: ByteArray get() = requireNotNull(Hex.decode(hex)) { "a parsed fingerprint is hex" }
 
     /** Whether this digest matches one certificate's SubjectPublicKeyInfo. */
     fun matchesSubjectPublicKeyInfo(spki: ByteArray): Boolean =
@@ -52,14 +52,7 @@ data class Fingerprint private constructor(val hex: String) {
         /** Compute the identity of a certificate's SubjectPublicKeyInfo. */
         fun ofSubjectPublicKeyInfo(spki: ByteArray): Fingerprint {
             val digest = MessageDigest.getInstance("SHA-256").digest(spki)
-            return Fingerprint(
-                digest.joinToString("") { "%02X".format(it.toInt() and 0xFF) },
-            )
+            return Fingerprint(Hex.encode(digest).uppercase(Locale.ROOT))
         }
     }
 }
-
-private fun hexToBytes(hex: String): ByteArray =
-    ByteArray(hex.length / 2) { index ->
-        hex.substring(index * 2, index * 2 + 2).toInt(16).toByte()
-    }

@@ -8,11 +8,13 @@
 
 use std::env;
 use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+
+use crate::store;
 
 /// The default TCP port from `docs/spec.md` §5.
 pub const DEFAULT_PORT: u16 = 17321;
@@ -84,136 +86,25 @@ impl Config {
 
     /// Persist the settings to `path`, creating its directory if needed.
     ///
-    /// The write goes to a sibling temporary file first and is then renamed
-    /// over the destination, so a crash cannot leave a half-written config.
-    /// On Unix the file is created with mode `0600` (the config will hold the
-    /// pairing secret); Windows inherits the private ACL of the user's
+    /// The write goes to a sibling temporary file first and is then atomically
+    /// replaced, so a crash cannot leave a half-written config. On Unix the
+    /// file is `0600`; Windows inherits the private ACL of the user's
     /// `%APPDATA%` directory.
     pub fn save_to(&self, path: &Path) -> Result<(), ConfigError> {
-        let parent = path.parent().ok_or_else(|| {
-            ConfigError::new(format!("{} has no parent directory", path.display()))
-        })?;
-        fs::create_dir_all(parent).map_err(|error| {
-            ConfigError::new(format!(
-                "could not create the config directory {}: {error}",
-                parent.display()
-            ))
-        })?;
-
         let text = toml::to_string_pretty(self)
             .map_err(|error| ConfigError::new(format!("could not encode Host config: {error}")))?;
-        let temporary = temporary_path(path);
-
-        let write = || -> io::Result<()> {
-            let mut file = create_private_file(&temporary)?;
-            file.write_all(text.as_bytes())?;
-            file.sync_all()?;
-            tighten_permissions(&file)?;
-            Ok(())
-        };
-        if let Err(error) = write() {
-            let _ = fs::remove_file(&temporary);
-            return Err(ConfigError::new(format!(
-                "could not write {}: {error}",
-                temporary.display()
-            )));
-        }
-
-        if let Err(error) = replace_file(&temporary, path) {
-            let _ = fs::remove_file(&temporary);
-            return Err(ConfigError::new(format!(
-                "could not replace {}: {error}",
+        store::write_private_atomic(path, text.as_bytes()).map_err(|error| {
+            ConfigError::new(format!(
+                "could not write the Host config {}: {error}",
                 path.display()
-            )));
-        }
-        Ok(())
+            ))
+        })
     }
 
     /// The Host config file path for this platform.
     pub fn path() -> PathBuf {
         config_dir().join("config.toml")
     }
-}
-
-/// Create the temporary config file, requesting owner-only access on Unix.
-pub(crate) fn create_private_file(path: &Path) -> io::Result<fs::File> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        // The mode is applied at creation time; the process umask cannot
-        // widen it.
-        options.mode(0o600);
-    }
-    match options.open(path) {
-        // A previous crash can leave a temporary file behind.
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            fs::remove_file(path)?;
-            options.open(path)
-        }
-        result => result,
-    }
-}
-
-/// Make sure an existing file is owner-only too (belt and braces).
-#[cfg(unix)]
-pub(crate) fn tighten_permissions(file: &fs::File) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    file.set_permissions(fs::Permissions::from_mode(0o600))
-}
-
-#[cfg(not(unix))]
-pub(crate) fn tighten_permissions(_file: &fs::File) -> io::Result<()> {
-    Ok(())
-}
-
-/// Rename `temporary` over `destination`.
-#[cfg(not(windows))]
-pub(crate) fn replace_file(temporary: &Path, destination: &Path) -> io::Result<()> {
-    fs::rename(temporary, destination)
-}
-
-/// Replace the destination atomically.
-///
-/// `MoveFileExW` with `MOVEFILE_REPLACE_EXISTING` is the Windows primitive for
-/// an atomic replace; a plain rename cannot overwrite an existing file.
-#[cfg(windows)]
-pub(crate) fn replace_file(temporary: &Path, destination: &Path) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-
-    use windows_sys::Win32::Storage::FileSystem::{
-        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-    };
-
-    fn wide(path: &Path) -> Vec<u16> {
-        path.as_os_str().encode_wide().chain(Some(0)).collect()
-    }
-
-    let source = wide(temporary);
-    let target = wide(destination);
-    // SAFETY: both pointers are NUL-terminated UTF-16 strings that live for
-    // the duration of the call.
-    let replaced = unsafe {
-        MoveFileExW(
-            source.as_ptr(),
-            target.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if replaced == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
-
-fn temporary_path(path: &Path) -> PathBuf {
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "config.toml".to_owned());
-    path.with_file_name(format!("{name}.tmp.{}", std::process::id()))
 }
 
 /// `$XDG_CONFIG_HOME/wandpad` or `%APPDATA%\Wandpad`.

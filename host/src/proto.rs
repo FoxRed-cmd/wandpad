@@ -23,6 +23,10 @@ pub mod error_code {
     pub const FRAME_TOO_LARGE: &str = "frame_too_large";
     /// The first frame was not `hello`.
     pub const EXPECTED_HELLO: &str = "expected_hello";
+    /// After `hello`, the Client sent neither `pair` nor `auth`.
+    pub const EXPECTED_AUTH: &str = "expected_auth";
+    /// The Pairing did not include this Command's Capability.
+    pub const CAPABILITY_DENIED: &str = "capability_denied";
     /// The peer speaks a different protocol major.
     pub const VERSION_MISMATCH: &str = "version_mismatch";
     /// The Client sent a message the active Session does not accept.

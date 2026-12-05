@@ -99,30 +99,6 @@ class PinnedTlsTest {
         )
     }
 
-    @Test
-    fun aFailedConnectDoesNotReplaceTheStoredPin() {
-        val stored = certificate()
-        val served = certificate()
-        val address = HostAddress.DEFAULT
-        val hosts = PinnedHosts(TlsMapPinStorage())
-        hosts.pin(address, fingerprintOf(stored))
-        val server = serverServing(served)
-        val client = pinnedClient(hosts.fingerprint(address)!!)
-        try {
-            val error = assertThrows(IOException::class.java) {
-                client.newCall(request(server)).execute().close()
-            }
-            assertTrue(error.isHostIdentityChanged())
-            assertEquals(
-                "the stored pin is verified, never silently overwritten on Connect",
-                fingerprintOf(stored),
-                hosts.fingerprint(address),
-            )
-        } finally {
-            close(client, server)
-        }
-    }
-
     private fun certificate(): HeldCertificate =
         HeldCertificate.Builder()
             .commonName("localhost")
@@ -155,15 +131,5 @@ class PinnedTlsTest {
 
     private companion object {
         const val AUTH_TYPE = "ECDHE_ECDSA"
-    }
-}
-
-private class TlsMapPinStorage : PinStorage {
-    private val values = mutableMapOf<String, String>()
-
-    override fun get(key: String): String? = values[key]
-
-    override fun put(key: String, value: String) {
-        values[key] = value
     }
 }

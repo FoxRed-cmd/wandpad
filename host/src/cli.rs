@@ -8,6 +8,7 @@ use crate::config::{self, Config};
 use crate::identity::HostIdentity;
 use crate::input::{BackendChoice, BackendKind, InputBackend, choose};
 use crate::net::Server;
+use crate::pairing::{self, HostAdvertisement, PAIRINGS_FILE, PairingManager};
 use crate::session::SessionConfig;
 use crate::setup;
 use crate::single_instance::{
@@ -103,6 +104,20 @@ fn host(port_override: Option<u16>, input: BackendChoice) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let advertisement = HostAdvertisement {
+        host: pairing::discover_lan_address(),
+        port,
+        fingerprint: identity.fingerprint().colon_hex(),
+        name: "wandpad".to_owned(),
+    };
+    let pairing =
+        match PairingManager::load(config::config_dir().join(PAIRINGS_FILE), advertisement) {
+            Ok(pairing) => Arc::new(pairing),
+            Err(error) => {
+                eprintln!("wandpad: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
     let status = StatusHandle::new(port);
 
     let ipc = match start_ipc(&status, Arc::clone(&control)) {
@@ -124,7 +139,7 @@ fn host(port_override: Option<u16>, input: BackendChoice) -> ExitCode {
     // The portal worker owns the grant and the restore token. Backends
     // without a portal get a controller that truthfully reports unavailable.
     let text = text_controller(&runtime, status.clone(), selection.kind);
-
+    let backend_capabilities = selection.backend.capabilities();
     let (server, address) = match bind_listener(
         &runtime,
         port,
@@ -132,6 +147,7 @@ fn host(port_override: Option<u16>, input: BackendChoice) -> ExitCode {
         selection.backend,
         Some(Arc::new(text.clone())),
         identity,
+        Arc::clone(&pairing),
     ) {
         Ok(bound) => bound,
         Err(error) => {
@@ -157,6 +173,8 @@ fn host(port_override: Option<u16>, input: BackendChoice) -> ExitCode {
         status,
         disconnects,
         control,
+        pairing,
+        capabilities: backend_capabilities,
         port_override,
         text,
     });
@@ -247,6 +265,7 @@ fn bind_listener(
     backend: Arc<dyn InputBackend>,
     text: Option<Arc<dyn crate::input::TextInjector>>,
     identity: HostIdentity,
+    pairing: Arc<PairingManager>,
 ) -> Result<(Server, std::net::SocketAddr), String> {
     let session_config = SessionConfig::default();
     let server = runtime
@@ -257,6 +276,7 @@ fn bind_listener(
             session_config,
             status.clone(),
             identity,
+            pairing,
         ))
         .map_err(|error| format!("could not listen on port {port}: {error}"))?;
     let address = server

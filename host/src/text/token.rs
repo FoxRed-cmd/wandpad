@@ -13,7 +13,7 @@
 
 use std::fmt;
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 
 /// File name inside the Host config directory.
@@ -83,45 +83,14 @@ impl TokenStore {
                 "refusing to persist an empty or malformed full text restore token",
             ));
         }
-        let parent = self.path.parent().ok_or_else(|| {
+        let mut bytes = token.as_bytes().to_vec();
+        bytes.push(b'\n');
+        crate::store::write_private_atomic(&self.path, &bytes).map_err(|error| {
             TokenError::new(format!(
-                "the token path {} has no parent directory",
-                self.path.display()
-            ))
-        })?;
-        fs::create_dir_all(parent).map_err(|error| {
-            TokenError::new(format!(
-                "could not create the config directory {}: {error}",
-                parent.display()
-            ))
-        })?;
-
-        let temporary = self
-            .path
-            .with_file_name(format!("{TOKEN_FILE_NAME}.tmp.{}", std::process::id()));
-        let write = || -> io::Result<()> {
-            let mut file = crate::config::create_private_file(&temporary)?;
-            file.write_all(token.as_bytes())?;
-            file.write_all(b"\n")?;
-            file.sync_all()?;
-            crate::config::tighten_permissions(&file)?;
-            Ok(())
-        };
-        if let Err(error) = write() {
-            let _ = fs::remove_file(&temporary);
-            return Err(TokenError::new(format!(
                 "could not write the full text restore token {}: {error}",
-                temporary.display()
-            )));
-        }
-        if let Err(error) = crate::config::replace_file(&temporary, &self.path) {
-            let _ = fs::remove_file(&temporary);
-            return Err(TokenError::new(format!(
-                "could not replace the full text restore token {}: {error}",
                 self.path.display()
-            )));
-        }
-        Ok(())
+            ))
+        })
     }
 
     /// Forget the stored token (for example when the portal issues none).

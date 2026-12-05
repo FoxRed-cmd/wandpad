@@ -11,12 +11,17 @@ dropped, renamed or given a field one side cannot parse.
 Both sides ignore unknown fields, so adding a field is backward compatible.
 `hello.json` is the source of truth for the protocol major: `proto: 1`.
 
-`nonce` belongs to `challenge` only. `hello_ok` carries the host name, version,
-`text_full` and the chosen input backend's `capabilities`; `challenge` adds the
-`nonce` the Client signs. The spec table groups those payloads, but the
-fixtures and typed models are the precise shape. `capabilities` is optional for
-older Hosts; a Client that does not see `keyboard` keeps pinch disabled rather
-than sending keys a mouse-only backend will reject.
+`hello` is answered by `hello_ok` and then `challenge`, never by silent trust.
+`hello_ok` is informational: the Host name, version, `text_full` and the
+capabilities of the actual input backend. The following `challenge` carries the
+Host name, version, `text_full` and the fresh `nonce` that the proof is bound
+to. The Client then sends either `pair{token, client_name}` (first pairing,
+answered by `pair_result`) or `auth{pairing_id, mac}` with
+`HMAC-SHA256(secret, nonce)` (answered by `auth_ok` or `auth_fail`). Neither
+`hello_ok` nor `challenge` authenticates anything; only `auth_ok` starts a
+Session. `auth_ok` and `pair_result` carry the stored `capabilities` intersected
+with the backend, so a Client that does not see `keyboard` keeps pinch disabled
+rather than sending keys a mouse-only backend will reject.
 
 `text_full` is the Host's live full-text capability. `hello_ok` reads it when
 the frame is sent; while a Session is attached the Host also pushes
