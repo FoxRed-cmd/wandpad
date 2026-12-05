@@ -13,7 +13,7 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use wandpad::input::Command;
 use wandpad::input::FakeBackend;
-use wandpad::net::Server;
+use wandpad::net::{DisconnectHandle, Server};
 use wandpad::proto::{self, MediaAction, Message, MouseButton};
 use wandpad::session::SessionConfig;
 
@@ -27,6 +27,7 @@ type Ws = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 struct TestHost {
     url: String,
     backend: Arc<FakeBackend>,
+    disconnects: DisconnectHandle,
     shutdown: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<()>>,
 }
@@ -38,6 +39,7 @@ impl TestHost {
             .await
             .expect("bind the test Host");
         let address = server.local_addr().expect("read the bound address");
+        let disconnects = server.disconnect_handle();
         let (shutdown, stopped) = oneshot::channel();
         let task = tokio::spawn(async move {
             server
@@ -51,6 +53,7 @@ impl TestHost {
         Self {
             url: format!("ws://{address}/"),
             backend,
+            disconnects,
             shutdown: Some(shutdown),
             task: Some(task),
         }
@@ -690,5 +693,31 @@ async fn disconnect_mid_hold_releases_keys_and_buttons() {
         down: false
     }));
 
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn the_host_disconnect_button_ends_the_session_and_releases_input() {
+    let host = TestHost::start(config()).await;
+    let mut socket = host.connect().await;
+    hello(&mut socket).await;
+
+    send(&mut socket, r#"{"t":"key","code":30,"down":true}"#).await;
+    host.wait_for_commands(1).await;
+
+    host.disconnects.disconnect_all();
+
+    assert_eq!(expect_close(&mut socket).await, Some(1000));
+    let commands = host.wait_for_commands(2).await;
+    assert_eq!(
+        commands.last(),
+        Some(&Command::Key {
+            code: 30,
+            down: false
+        }),
+        "held input is released before the Session ends"
+    );
+
+    drop(socket);
     host.stop().await;
 }
