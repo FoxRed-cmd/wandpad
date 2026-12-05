@@ -7,6 +7,7 @@
 //! every backend implements.
 
 use std::fmt;
+use std::sync::Arc;
 
 use crate::proto::{MediaAction, MouseButton};
 
@@ -93,6 +94,19 @@ pub type InputResult = Result<(), InputError>;
 /// One Command may emit at most this many wheel notches per axis.
 pub(crate) const MAX_NOTCHES: i32 = 32;
 
+/// A full-Unicode text injector that a backend may route `text` to.
+///
+/// On GNOME/KDE Wayland this is the portal grant; a backend without one keeps
+/// using its layout mapping. The trait lives here so the uinput backend can be
+/// wired and tested without the `text` module knowing about uinput.
+pub trait TextInjector: Send + Sync {
+    /// Whether arbitrary Unicode can be typed right now.
+    fn is_full_text(&self) -> bool;
+
+    /// Submit one whole string for typing.
+    fn type_text(&self, text: &str) -> InputResult;
+}
+
 /// Realizes **Commands** as operating-system input for one platform.
 pub trait InputBackend: Send + Sync + 'static {
     /// Which Command categories this backend can provide.
@@ -115,6 +129,12 @@ pub trait InputBackend: Send + Sync + 'static {
 
     /// A media key action.
     fn media(&self, action: MediaAction) -> InputResult;
+
+    /// Route `text` through a full-text injector when the platform has one.
+    ///
+    /// The default is a no-op: X11, Windows and fake keep their own text
+    /// behaviour, and the M0 backends do not gain a new capability.
+    fn attach_text_injector(&self, _injector: Arc<dyn TextInjector>) {}
 }
 
 /// Hand one Command to a backend.

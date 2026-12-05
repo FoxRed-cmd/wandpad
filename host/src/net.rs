@@ -296,7 +296,12 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
     // A TCP/WebSocket connection is not yet a Session: only a valid `hello`
     // starts one, so unauthenticated sockets never show up in status.
     let mut active: Option<ActiveSession> = None;
-    let mut session = Session::new(state.config.clone(), Instant::now());
+    // `text_full` can change while the Host is running (a grant is made or
+    // lost), so each new Session advertises the live value rather than the
+    // one captured when the listener bound.
+    let mut session_config = state.config.clone();
+    session_config.text_full = state.status.snapshot().text_full;
+    let mut session = Session::new(session_config, Instant::now());
     let commands = session.commands();
     let latency = Arc::new(LatencyRecorder::new());
     let worker = tokio::spawn(inject_commands(

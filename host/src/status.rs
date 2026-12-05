@@ -7,6 +7,7 @@
 use std::sync::{Arc, Mutex};
 
 use crate::identity::Fingerprint;
+use crate::text::TextState;
 
 /// One immutable view of the Host at a point in time.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,9 +18,13 @@ pub struct HostStatus {
     pub listening: bool,
     /// How many Sessions are connected right now.
     pub active_sessions: usize,
-    /// Whether the Host can type arbitrary Unicode (placeholder until the
-    /// portal/back-end slices land).
+    /// Whether the Host can type arbitrary Unicode right now.
     pub text_full: bool,
+    /// The reason behind `text_full`: unavailable, needs grant, granted or
+    /// restore failed.
+    pub text_state: TextState,
+    /// A short explanation for the window banner when full text is limited.
+    pub text_notice: Option<String>,
     /// The stable Host identity the Client pins. `None` before the identity is
     /// loaded.
     pub identity_fingerprint: Option<Fingerprint>,
@@ -32,11 +37,7 @@ impl HostStatus {
             "running on port {}; {}; full text {}",
             self.port,
             session_summary(self.active_sessions),
-            if self.text_full {
-                "available"
-            } else {
-                "unavailable"
-            }
+            self.text_state.label()
         );
         if let Some(fingerprint) = &self.identity_fingerprint {
             use std::fmt::Write as _;
@@ -64,15 +65,33 @@ pub struct StatusHandle {
 impl StatusHandle {
     /// A handle that is not listening yet.
     pub fn new(port: u16, text_full: bool) -> Self {
+        let text_state = if text_full {
+            TextState::Granted
+        } else {
+            TextState::Unavailable
+        };
         Self {
             inner: Arc::new(Mutex::new(HostStatus {
                 port,
                 listening: false,
                 active_sessions: 0,
                 text_full,
+                text_state,
+                text_notice: None,
                 identity_fingerprint: None,
             })),
         }
+    }
+
+    /// Record the full-text state and its explanation.
+    ///
+    /// `text_full` is derived here, so the protocol, the window and the CLI
+    /// cannot disagree about how much text the Host can type.
+    pub fn set_text(&self, state: TextState, notice: Option<String>) {
+        let mut status = self.lock();
+        status.text_state = state;
+        status.text_full = state == TextState::Granted;
+        status.text_notice = notice;
     }
 
     /// Record the stable Host identity shown to the user and pinned by Clients.
@@ -134,6 +153,8 @@ mod tests {
                 listening: false,
                 active_sessions: 0,
                 text_full: false,
+                text_state: TextState::Unavailable,
+                text_notice: None,
                 identity_fingerprint: None,
             }
         );
@@ -152,6 +173,8 @@ mod tests {
                 listening: true,
                 active_sessions: 1,
                 text_full: false,
+                text_state: TextState::Unavailable,
+                text_notice: None,
                 identity_fingerprint: None,
             }
         );
@@ -195,7 +218,41 @@ mod tests {
 
         assert_eq!(
             status.summary(),
-            "running on port 17321; 2 active Sessions; full text available"
+            "running on port 17321; 2 active Sessions; full text granted"
+        );
+    }
+
+    #[test]
+    fn text_full_follows_the_shared_text_state() {
+        let status = StatusHandle::new(17321, false);
+
+        status.set_text(TextState::NeedsGrant, Some("needs a grant".to_owned()));
+        assert!(!status.snapshot().text_full);
+        assert_eq!(status.snapshot().text_state, TextState::NeedsGrant);
+        assert_eq!(
+            status.summary(),
+            "running on port 17321; no active Session; full text needs grant"
+        );
+
+        status.set_text(TextState::Granted, None);
+        assert!(status.snapshot().text_full);
+        assert_eq!(
+            status.summary(),
+            "running on port 17321; no active Session; full text granted"
+        );
+
+        status.set_text(
+            TextState::RestoreFailed,
+            Some("the token expired".to_owned()),
+        );
+        assert!(!status.snapshot().text_full);
+        assert_eq!(
+            status.summary(),
+            "running on port 17321; no active Session; full text restore failed"
+        );
+        assert_eq!(
+            status.snapshot().text_notice.as_deref(),
+            Some("the token expired")
         );
     }
 

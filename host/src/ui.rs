@@ -20,6 +20,7 @@ use crate::net::DisconnectHandle;
 use crate::proto::Capability;
 use crate::single_instance::Control;
 use crate::status::{StatusHandle, session_summary};
+use crate::text::{TextController, TextState};
 
 /// Larger than the window needs, but Cyrillic-capable and OFL licensed.
 const FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/LiberationSans-Regular.ttf");
@@ -27,18 +28,28 @@ const FONT_NAME: &str = "liberation-sans";
 
 const HOST_LAYOUTS: [&str; 7] = ["us", "uk", "de", "fr", "es", "ru", "se"];
 
-/// The shared "Full text" label.
+/// The shared "Full text" state label.
 ///
 /// `text_full` is the capability the Host reports over the protocol; the
 /// backend-specific reason belongs in the backend's own docs, not in this
-/// window (X11 and Windows have different limits from uinput).
-fn full_text_label(text_full: bool) -> &'static str {
-    if text_full {
-        "available"
-    } else {
-        "unavailable — only layout-mapped keycodes can be typed"
+/// window.
+fn full_text_label(state: TextState) -> &'static str {
+    match state {
+        TextState::Granted => "granted — any Unicode text can be typed",
+        TextState::NeedsGrant => {
+            "needs grant — only layout-mapped keycodes can be typed until you grant it"
+        }
+        TextState::RestoreFailed => "restore failed — using layout keycodes; grant again to retry",
+        TextState::Unavailable => "unavailable — only layout-mapped keycodes can be typed",
     }
 }
+
+/// The explanation shown next to the explicit Grant action.
+const GRANT_EXPLANATION: &str = "Wandpad can type any Unicode text — mixed Russian and \
+English, accents, emoji — into the application that has focus. GNOME and KDE on \
+Wayland require a one-time desktop permission for this. Nothing is requested until \
+you click the button; the system dialog appears only then. The permission is stored \
+and restored silently the next time Wandpad starts.";
 
 /// A Pairing's display model. Empty until Pairing (#8) populates it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,6 +123,8 @@ pub struct Startup {
     pub control: Arc<Control>,
     /// The `--port` value for this run, if it differs from the saved config.
     pub port_override: Option<u16>,
+    /// The full-text grant worker and its live state.
+    pub text: TextController,
 }
 
 /// Open the Host window and run until it is explicitly quit.
@@ -185,6 +198,7 @@ struct UiShell {
     settings_error: Option<String>,
     clients: Vec<PairedClient>,
     port_override: Option<u16>,
+    text: TextController,
 }
 
 impl UiShell {
@@ -204,6 +218,7 @@ impl UiShell {
             settings_error: None,
             clients: Vec::new(),
             port_override: startup.port_override,
+            text: startup.text,
         }
     }
 
@@ -264,7 +279,50 @@ impl UiShell {
                 format!("Could not save settings: {error}"),
             );
         }
+        self.text_banner(ui);
         ui.separator();
+    }
+
+    /// A banner, not a surprise dialog: full text is limited and the user can
+    /// re-grant from here when that would help.
+    fn text_banner(&mut self, ui: &mut egui::Ui) {
+        let status = self.status.snapshot();
+        if status.text_state == TextState::Granted {
+            return;
+        }
+        let notice = status.text_notice.clone().unwrap_or_else(|| {
+            "full text is limited; only layout-mapped keycodes can be typed".to_owned()
+        });
+        let text = self.text.clone();
+        ui.horizontal_wrapped(|ui| {
+            ui.colored_label(egui::Color32::YELLOW, format!("Full text: {notice}."));
+            if status.text_state.offers_regrant()
+                && ui
+                    .button("Grant full text…")
+                    .on_hover_text(GRANT_EXPLANATION)
+                    .clicked()
+            {
+                text.request_grant();
+            }
+        });
+    }
+
+    /// The explicit action. Only this window calls it; there is no HTTP
+    /// surface and no automatic prompt.
+    fn grant_button(&mut self, ui: &mut egui::Ui, state: TextState) {
+        let text = self.text.clone();
+        let button = ui
+            .add_enabled(
+                state.offers_regrant(),
+                egui::Button::new("Grant full text…"),
+            )
+            .on_hover_text(GRANT_EXPLANATION);
+        if button.clicked() {
+            text.request_grant();
+        }
+        if state == TextState::Granted {
+            ui.label("A grant is active.");
+        }
     }
 
     fn status_page(&mut self, ui: &mut egui::Ui) {
@@ -316,7 +374,7 @@ impl UiShell {
                 ui.end_row();
 
                 ui.label("Full text");
-                ui.label(full_text_label(status.text_full));
+                ui.label(full_text_label(status.text_state));
                 ui.end_row();
             });
     }
@@ -403,6 +461,21 @@ impl UiShell {
             .checkbox(&mut self.config.start_minimized, "Start minimized")
             .changed();
         ui.label("Start-minimized takes effect on the next launch.");
+
+        ui.separator();
+        ui.heading("Full text");
+        ui.label(GRANT_EXPLANATION);
+        let text_state = self.status.snapshot().text_state;
+        ui.horizontal(|ui| {
+            ui.label("State:");
+            ui.strong(full_text_label(text_state));
+        });
+        self.grant_button(ui, text_state);
+        if let Some(notice) = self.status.snapshot().text_notice
+            && text_state != TextState::Granted
+        {
+            ui.label(notice);
+        }
 
         if should_persist(self.settings_dirty(), settled) {
             self.persist_settings();
@@ -508,15 +581,28 @@ mod tests {
 
     #[test]
     fn the_full_text_label_stays_backend_neutral() {
-        assert_eq!(full_text_label(true), "available");
-        let unavailable = full_text_label(false);
-        assert!(unavailable.contains("layout-mapped keycodes"));
-        for backend_specific in ["uinput", "#11", "#14", "#15", "Wayland"] {
-            assert!(
-                !unavailable.contains(backend_specific),
-                "shared UI text must not name {backend_specific}: {unavailable}"
-            );
+        assert!(full_text_label(TextState::Granted).contains("any Unicode"));
+        for state in [
+            TextState::NeedsGrant,
+            TextState::RestoreFailed,
+            TextState::Unavailable,
+        ] {
+            let label = full_text_label(state);
+            assert!(label.contains("layout"), "{state:?}: {label}");
+            for backend_specific in ["uinput", "#11", "#14", "#15", "Wayland"] {
+                assert!(
+                    !label.contains(backend_specific),
+                    "shared UI text must not name {backend_specific}: {label}"
+                );
+            }
         }
+    }
+
+    #[test]
+    fn the_grant_explanation_is_explicit_and_one_time() {
+        assert!(GRANT_EXPLANATION.contains("one-time"));
+        assert!(GRANT_EXPLANATION.contains("Nothing is requested until"));
+        assert!(GRANT_EXPLANATION.contains("restored silently"));
     }
 
     #[test]

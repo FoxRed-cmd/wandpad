@@ -10,6 +10,7 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use wandpad::input::Command;
 use wandpad::proto::{self, MediaAction, Message, MouseButton};
 use wandpad::session::SessionConfig;
+use wandpad::text::TextState;
 
 use common::{DEADLINE, RunningHost, STEP, Ws};
 
@@ -127,6 +128,43 @@ async fn hello_is_answered_with_hello_ok() {
     assert_eq!(hello_ok.host_name, "desk");
     assert_eq!(hello_ok.version, "0.1.0");
     assert!(hello_ok.text_full);
+
+    drop(socket);
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn hello_ok_advertises_the_live_full_text_state() {
+    let host = RunningHost::start("session-live-text", config()).await;
+    host.status.set_text(TextState::NeedsGrant, None);
+    let mut socket = host.connect().await;
+
+    send(&mut socket, HELLO).await;
+    let Message::HelloOk(hello_ok) = timeout(DEADLINE, next_message(&mut socket))
+        .await
+        .expect("hello is answered")
+        .expect("the connection stays open")
+    else {
+        panic!("expected hello_ok");
+    };
+    assert!(
+        !hello_ok.text_full,
+        "a new Session must not advertise a grant the Host does not have"
+    );
+
+    drop(socket);
+
+    host.status.set_text(TextState::Granted, None);
+    let mut socket = host.connect().await;
+    send(&mut socket, HELLO).await;
+    let Message::HelloOk(hello_ok) = timeout(DEADLINE, next_message(&mut socket))
+        .await
+        .expect("hello is answered")
+        .expect("the connection stays open")
+    else {
+        panic!("expected hello_ok");
+    };
+    assert!(hello_ok.text_full, "a live grant is advertised at once");
 
     drop(socket);
     host.stop().await;

@@ -7,12 +7,14 @@
 //! exact emitted event stream be tested without `/dev/uinput`.
 
 use std::io;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, RwLock};
 
 use crate::proto::{MediaAction, MouseButton};
 
 use super::encoding::{self, Device, Encoded};
-use crate::input::{Capabilities, InputBackend, InputError, InputResult, MAX_NOTCHES, take_whole};
+use crate::input::{
+    Capabilities, InputBackend, InputError, InputResult, MAX_NOTCHES, TextInjector, take_whole,
+};
 
 /// A writer for encoded events, one virtual device at a time.
 pub trait EventSink: Send {
@@ -29,6 +31,8 @@ struct State<S> {
 pub struct UinputBackend<S> {
     state: Mutex<State<S>>,
     layout: String,
+    /// The portal text injector, attached after backend selection.
+    text_injector: RwLock<Option<Arc<dyn TextInjector>>>,
 }
 
 impl<S: EventSink> UinputBackend<S> {
@@ -42,6 +46,7 @@ impl<S: EventSink> UinputBackend<S> {
                 scroll: [0.0; 2],
             }),
             layout: layout.to_owned(),
+            text_injector: RwLock::new(None),
         }
     }
 
@@ -109,6 +114,18 @@ impl<S: EventSink + 'static> InputBackend for UinputBackend<S> {
     }
 
     fn text(&self, text: &str) -> InputResult {
+        // A live portal grant types arbitrary Unicode, including mixed
+        // scripts and emoji. Without one the uinput path stays in charge and
+        // the configured layout is the only mapping available.
+        if let Some(injector) = self
+            .text_injector
+            .read()
+            .expect("text injector lock")
+            .clone()
+            && injector.is_full_text()
+        {
+            return injector.type_text(text);
+        }
         let layout = encoding::layout(&self.layout).map_err(InputError::new)?;
         let encoded =
             encoding::text(text, layout).map_err(|error| InputError::new(error.to_string()))?;
@@ -134,6 +151,10 @@ impl<S: EventSink + 'static> InputBackend for UinputBackend<S> {
 
     fn media(&self, action: MediaAction) -> InputResult {
         self.send(encoding::media(action))
+    }
+
+    fn attach_text_injector(&self, injector: Arc<dyn TextInjector>) {
+        *self.text_injector.write().expect("text injector lock") = Some(injector);
     }
 }
 
@@ -364,6 +385,112 @@ mod tests {
         let error = backend.move_pointer(1.0, 1.0).unwrap_err();
         assert!(error.to_string().contains("virtual input device"));
         assert!(error.to_string().contains("broken pipe"));
+    }
+
+    #[derive(Default)]
+    struct RecordingTextInjector {
+        full_text: bool,
+        typed: Mutex<Vec<String>>,
+        error: Option<String>,
+    }
+
+    impl RecordingTextInjector {
+        fn full() -> Self {
+            Self {
+                full_text: true,
+                ..Self::default()
+            }
+        }
+
+        fn typed(&self) -> Vec<String> {
+            self.typed.lock().unwrap().clone()
+        }
+    }
+
+    impl crate::input::TextInjector for RecordingTextInjector {
+        fn is_full_text(&self) -> bool {
+            self.full_text
+        }
+
+        fn type_text(&self, text: &str) -> InputResult {
+            if let Some(error) = &self.error {
+                return Err(InputError::new(error.clone()));
+            }
+            self.typed.lock().unwrap().push(text.to_owned());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_live_grant_types_arbitrary_text_through_the_portal_instead_of_uinput() {
+        let backend = backend();
+        let sink = {
+            let state = backend.state.lock().unwrap();
+            state.sink.clone()
+        };
+        let injector = Arc::new(RecordingTextInjector::full());
+        backend.attach_text_injector(injector.clone());
+
+        backend.text("Привет, мир! 🎉").expect("portal text");
+
+        assert_eq!(injector.typed(), vec!["Привет, мир! 🎉".to_owned()]);
+        assert!(
+            sink.batches().is_empty(),
+            "the portal path must not emit fallback keycodes"
+        );
+    }
+
+    #[test]
+    fn without_a_live_grant_text_still_uses_layout_keycodes() {
+        let backend = backend();
+        let sink = {
+            let state = backend.state.lock().unwrap();
+            state.sink.clone()
+        };
+        let injector = Arc::new(RecordingTextInjector::default());
+        backend.attach_text_injector(injector.clone());
+
+        backend.text("hi").expect("layout text");
+
+        assert!(injector.typed().is_empty(), "no grant, no portal call");
+        assert_eq!(sink.batches().len(), 1);
+        assert_eq!(sink.batches()[0].device, Device::Keyboard);
+    }
+
+    #[test]
+    fn a_portal_failure_is_reported_without_falling_back_mid_string() {
+        let backend = backend();
+        let sink = {
+            let state = backend.state.lock().unwrap();
+            state.sink.clone()
+        };
+        let injector = Arc::new(RecordingTextInjector {
+            full_text: true,
+            error: Some("the portal session was lost".to_owned()),
+            ..RecordingTextInjector::default()
+        });
+        backend.attach_text_injector(injector);
+
+        let error = backend.text("hi").expect_err("the portal failure surfaces");
+
+        assert!(error.to_string().contains("session was lost"));
+        assert!(
+            sink.batches().is_empty(),
+            "a failed portal submission must not type half a string via keycodes"
+        );
+    }
+
+    #[test]
+    fn a_missing_grant_for_a_non_us_layout_still_reports_the_limit() {
+        let backend = UinputBackend::with_sink(RecordingSink::default(), "ru");
+        let injector = Arc::new(RecordingTextInjector::default());
+        backend.attach_text_injector(injector);
+
+        let error = backend
+            .text("hello")
+            .expect_err("no fallback mapping for ru");
+
+        assert!(error.to_string().contains("only the `us` layout"));
     }
 
     #[test]

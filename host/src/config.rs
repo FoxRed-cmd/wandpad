@@ -136,7 +136,7 @@ impl Config {
 }
 
 /// Create the temporary config file, requesting owner-only access on Unix.
-fn create_private_file(path: &Path) -> io::Result<fs::File> {
+pub(crate) fn create_private_file(path: &Path) -> io::Result<fs::File> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -158,19 +158,19 @@ fn create_private_file(path: &Path) -> io::Result<fs::File> {
 
 /// Make sure an existing file is owner-only too (belt and braces).
 #[cfg(unix)]
-fn tighten_permissions(file: &fs::File) -> io::Result<()> {
+pub(crate) fn tighten_permissions(file: &fs::File) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     file.set_permissions(fs::Permissions::from_mode(0o600))
 }
 
 #[cfg(not(unix))]
-fn tighten_permissions(_file: &fs::File) -> io::Result<()> {
+pub(crate) fn tighten_permissions(_file: &fs::File) -> io::Result<()> {
     Ok(())
 }
 
 /// Rename `temporary` over `destination`.
 #[cfg(not(windows))]
-fn replace_file(temporary: &Path, destination: &Path) -> io::Result<()> {
+pub(crate) fn replace_file(temporary: &Path, destination: &Path) -> io::Result<()> {
     fs::rename(temporary, destination)
 }
 
@@ -179,7 +179,7 @@ fn replace_file(temporary: &Path, destination: &Path) -> io::Result<()> {
 /// `MoveFileExW` with `MOVEFILE_REPLACE_EXISTING` is the Windows primitive for
 /// an atomic replace; a plain rename cannot overwrite an existing file.
 #[cfg(windows)]
-fn replace_file(temporary: &Path, destination: &Path) -> io::Result<()> {
+pub(crate) fn replace_file(temporary: &Path, destination: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
 
     use windows_sys::Win32::Storage::FileSystem::{
