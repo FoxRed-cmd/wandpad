@@ -19,7 +19,6 @@ use wandpad::session::SessionConfig;
 
 mod common;
 
-const HELLO: &str = include_str!("../../protocol/fixtures/hello.json");
 const MOVES: usize = 500;
 
 #[tokio::test]
@@ -29,11 +28,14 @@ async fn a_scripted_burst_is_measured_from_queue_to_backend_return() {
     let certificate = identity.certificate().clone();
     let client_config = common::client_config(certificate);
     let backend = Arc::new(FakeBackend::new());
+    let pairing = common::pairing_manager(directory.path());
+    let (pairing_id, secret) = common::issue_pairing(&pairing);
     let server = Server::bind(
         ("127.0.0.1", 0),
         backend.clone(),
         SessionConfig::default(),
         identity,
+        pairing,
     )
     .await
     .expect("bind the Host");
@@ -51,12 +53,7 @@ async fn a_scripted_burst_is_measured_from_queue_to_backend_return() {
     let mut socket = common::connect(&format!("wss://{address}/"), client_config)
         .await
         .expect("connect");
-    socket
-        .send(WsMessage::Text(HELLO.to_owned().into()))
-        .await
-        .expect("send hello");
-    let hello_ok = socket.next().await.expect("hello_ok").expect("frame");
-    assert!(matches!(hello_ok, WsMessage::Text(_)));
+    common::authenticate(&mut socket, &pairing_id, &secret).await;
 
     // One Command per millisecond keeps the Host roughly caught up. Adjacent
     // motion may still coalesce under scheduler jitter, so the exact sample

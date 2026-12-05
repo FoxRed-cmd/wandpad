@@ -11,11 +11,14 @@ use wandpad::input::{Capabilities, Command, InputBackend, InputError, InputResul
 use wandpad::proto::{self, MediaAction, Message, MouseButton};
 use wandpad::session::SessionConfig;
 
-use common::{DEADLINE, RunningHost, STEP, Ws};
+use crate::common::{RunningHost, Ws};
 
 mod common;
 
 const HELLO: &str = include_str!("../../protocol/fixtures/hello.json");
+const STEP: Duration = Duration::from_millis(5);
+/// Generous: Windows CI can be slow to schedule the Host and the client.
+const DEADLINE: Duration = Duration::from_secs(10);
 
 fn config() -> SessionConfig {
     SessionConfig {
@@ -101,18 +104,9 @@ fn releases(commands: &[Command]) -> Vec<Command> {
         .collect()
 }
 
-async fn hello(socket: &mut Ws) {
-    send(socket, HELLO).await;
-    let message = timeout(DEADLINE, next_message(socket))
-        .await
-        .expect("hello is answered")
-        .expect("the connection stays open");
-    assert!(matches!(message, Message::HelloOk(_)), "got {message:?}");
-}
-
 #[tokio::test]
-async fn hello_is_answered_with_hello_ok() {
-    let host = RunningHost::start("session-harness", config()).await;
+async fn hello_is_answered_with_hello_ok_then_a_challenge_not_trust_on_first_use() {
+    let host = RunningHost::start_paired("session-harness", config()).await;
     let mut socket = host.connect().await;
 
     send(&mut socket, HELLO).await;
@@ -120,31 +114,56 @@ async fn hello_is_answered_with_hello_ok() {
         .await
         .expect("hello is answered")
         .expect("the connection stays open");
-
     let Message::HelloOk(hello_ok) = message else {
-        panic!("expected hello_ok, got {message:?}");
+        panic!("expected hello_ok first, got {message:?}");
     };
     assert_eq!(hello_ok.host_name, "desk");
     assert_eq!(hello_ok.version, "0.1.0");
     assert!(hello_ok.text_full);
+    assert_eq!(
+        hello_ok.capabilities,
+        Some(vec![
+            proto::Capability::Mouse,
+            proto::Capability::Keyboard,
+            proto::Capability::Media
+        ]),
+        "hello_ok advertises the actual fake backend"
+    );
+
+    let message = timeout(DEADLINE, next_message(&mut socket))
+        .await
+        .expect("the challenge follows")
+        .expect("the connection stays open");
+    let Message::Challenge(challenge) = message else {
+        panic!("expected challenge, got {message:?}");
+    };
+    assert_eq!(challenge.host_name, "desk");
+    assert_eq!(challenge.version, "0.1.0");
+    assert!(challenge.text_full);
+    assert_eq!(challenge.nonce.len(), 64);
+    assert_eq!(
+        host.status.snapshot().active_sessions,
+        0,
+        "neither hello_ok nor a challenge is an authenticated Session"
+    );
 
     drop(socket);
     host.stop().await;
 }
 
 #[tokio::test]
-async fn a_socket_is_only_counted_as_a_session_after_hello() {
-    let host = RunningHost::start("session-harness", config()).await;
+async fn a_socket_is_only_counted_as_a_session_after_auth() {
+    let host = RunningHost::start_paired("session-harness", config()).await;
     let mut socket = host.connect().await;
 
     // The WebSocket is open, but no handshake has happened yet.
     assert_eq!(host.status.snapshot().active_sessions, 0);
 
-    hello(&mut socket).await;
+    host.login(&mut socket).await;
     assert_eq!(
         host.status.snapshot().active_sessions,
         1,
-        "a valid hello starts the Session"
+        "a valid auth starts the Session"
     );
 
     drop(socket);
@@ -164,7 +183,7 @@ async fn a_socket_is_only_counted_as_a_session_after_hello() {
 
 #[tokio::test]
 async fn a_session_that_does_not_start_with_hello_is_rejected() {
-    let host = RunningHost::start("session-harness", config()).await;
+    let host = RunningHost::start_paired("session-harness", config()).await;
     let mut socket = host.connect().await;
 
     send(&mut socket, r#"{"t":"move","dx":1.0,"dy":2.0}"#).await;
@@ -177,7 +196,7 @@ async fn a_session_that_does_not_start_with_hello_is_rejected() {
 
 #[tokio::test]
 async fn a_version_mismatch_closes_with_update_wandpad() {
-    let host = RunningHost::start("session-harness", config()).await;
+    let host = RunningHost::start_paired("session-harness", config()).await;
     let mut socket = host.connect().await;
 
     send(&mut socket, &HELLO.replace("\"proto\": 1", "\"proto\": 2")).await;
@@ -195,9 +214,9 @@ async fn a_version_mismatch_closes_with_update_wandpad() {
 
 #[tokio::test]
 async fn a_scripted_session_records_the_ordered_command_stream() {
-    let host = RunningHost::start("session-harness", config()).await;
+    let host = RunningHost::start_paired("session-harness", config()).await;
     let mut socket = host.connect().await;
-    hello(&mut socket).await;
+    host.login(&mut socket).await;
 
     for frame in [
         r#"{"t":"move","dx":3.5,"dy":-1.25}"#,
@@ -243,9 +262,9 @@ async fn a_scripted_session_records_the_ordered_command_stream() {
 
 #[tokio::test]
 async fn ping_is_answered_with_pong() {
-    let host = RunningHost::start("session-harness", config()).await;
+    let host = RunningHost::start_paired("session-harness", config()).await;
     let mut socket = host.connect().await;
-    hello(&mut socket).await;
+    host.login(&mut socket).await;
 
     send(&mut socket, r#"{"t":"ping","id":42,"ts":1767225600000}"#).await;
     let message = timeout(DEADLINE, next_message(&mut socket))
@@ -266,9 +285,9 @@ async fn ping_is_answered_with_pong() {
 
 #[tokio::test]
 async fn malformed_frames_close_with_an_error() {
-    let host = RunningHost::start("session-harness", config()).await;
+    let host = RunningHost::start_paired("session-harness", config()).await;
     let mut socket = host.connect().await;
-    hello(&mut socket).await;
+    host.login(&mut socket).await;
 
     send(&mut socket, "not json").await;
     let error = expect_error_then_close(&mut socket).await;
@@ -280,9 +299,9 @@ async fn malformed_frames_close_with_an_error() {
 
 #[tokio::test]
 async fn unknown_message_types_close_with_an_error() {
-    let host = RunningHost::start("session-harness", config()).await;
+    let host = RunningHost::start_paired("session-harness", config()).await;
     let mut socket = host.connect().await;
-    hello(&mut socket).await;
+    host.login(&mut socket).await;
 
     send(&mut socket, r#"{"t":"hologram","beam":true}"#).await;
     let error = expect_error_then_close(&mut socket).await;
@@ -294,16 +313,16 @@ async fn unknown_message_types_close_with_an_error() {
 
 #[tokio::test]
 async fn oversized_frames_close_with_an_error() {
-    let host = RunningHost::start(
+    let host = RunningHost::start_paired(
         "session-harness",
         SessionConfig {
-            max_message_bytes: 128,
+            max_message_bytes: 256,
             ..config()
         },
     )
     .await;
     let mut socket = host.connect().await;
-    hello(&mut socket).await;
+    host.login(&mut socket).await;
 
     let oversized = format!(r#"{{"t":"text","text":"{}"}}"#, "x".repeat(500));
     send(&mut socket, &oversized).await;
@@ -316,17 +335,17 @@ async fn oversized_frames_close_with_an_error() {
 
 #[tokio::test]
 async fn frames_above_the_transport_cap_close_with_an_error() {
-    let host = RunningHost::start(
+    let host = RunningHost::start_paired(
         "session-harness",
         SessionConfig {
             // The transport cap is max(8 * max_message_bytes, 64 KiB).
-            max_message_bytes: 128,
+            max_message_bytes: 256,
             ..config()
         },
     )
     .await;
     let mut socket = host.connect().await;
-    hello(&mut socket).await;
+    host.login(&mut socket).await;
 
     let oversized = format!(r#"{{"t":"text","text":"{}"}}"#, "x".repeat(70_000));
     // The Host may close while the client is still writing; either way the
@@ -345,7 +364,7 @@ async fn frames_above_the_transport_cap_close_with_an_error() {
 
 #[tokio::test]
 async fn a_session_without_hello_is_rejected_with_a_readable_error() {
-    let host = RunningHost::start(
+    let host = RunningHost::start_paired(
         "session-harness",
         SessionConfig {
             heartbeat_interval: Duration::from_millis(25),
@@ -370,9 +389,9 @@ async fn a_session_without_hello_is_rejected_with_a_readable_error() {
 
 #[tokio::test]
 async fn a_client_bye_is_an_orderly_close_and_releases_held_input() {
-    let host = RunningHost::start("session-harness", config()).await;
+    let host = RunningHost::start_paired("session-harness", config()).await;
     let mut socket = host.connect().await;
-    hello(&mut socket).await;
+    host.login(&mut socket).await;
 
     send(&mut socket, r#"{"t":"key","code":30,"down":true}"#).await;
     send(&mut socket, r#"{"t":"button","b":"left","down":true}"#).await;
@@ -403,7 +422,7 @@ async fn a_client_bye_is_an_orderly_close_and_releases_held_input() {
 
 #[tokio::test]
 async fn moves_without_pings_still_time_out() {
-    let host = RunningHost::start(
+    let host = RunningHost::start_paired(
         "session-harness",
         SessionConfig {
             heartbeat_interval: Duration::from_millis(25),
@@ -413,7 +432,7 @@ async fn moves_without_pings_still_time_out() {
     )
     .await;
     let mut socket = host.connect().await;
-    hello(&mut socket).await;
+    host.login(&mut socket).await;
 
     // Keep streaming motion without ever sending ping/pong.
     let mut closed = false;
@@ -443,7 +462,7 @@ async fn moves_without_pings_still_time_out() {
 
 #[tokio::test]
 async fn a_ping_keeps_the_session_alive() {
-    let host = RunningHost::start(
+    let host = RunningHost::start_paired(
         "session-harness",
         SessionConfig {
             heartbeat_interval: Duration::from_millis(25),
@@ -453,7 +472,7 @@ async fn a_ping_keeps_the_session_alive() {
     )
     .await;
     let mut socket = host.connect().await;
-    hello(&mut socket).await;
+    host.login(&mut socket).await;
 
     for id in 0..6 {
         send(&mut socket, &format!(r#"{{"t":"ping","id":{id},"ts":0}}"#)).await;
@@ -471,7 +490,7 @@ async fn a_ping_keeps_the_session_alive() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_burst_under_pressure_coalesces_and_drops_only_motion() {
-    let host = RunningHost::start(
+    let host = RunningHost::start_paired(
         "session-harness",
         SessionConfig {
             motion_capacity: 3,
@@ -482,7 +501,7 @@ async fn a_burst_under_pressure_coalesces_and_drops_only_motion() {
     // Hold injection so the reader can build a real backlog.
     host.hold();
     let mut socket = host.connect().await;
-    hello(&mut socket).await;
+    host.login(&mut socket).await;
 
     for frame in [
         r#"{"t":"key","code":30,"down":true}"#,
@@ -586,7 +605,7 @@ async fn a_burst_under_pressure_coalesces_and_drops_only_motion() {
 
 #[tokio::test]
 async fn heartbeat_silence_ends_the_session_and_releases_held_input() {
-    let host = RunningHost::start(
+    let host = RunningHost::start_paired(
         "session-harness",
         SessionConfig {
             heartbeat_interval: Duration::from_millis(25),
@@ -598,7 +617,7 @@ async fn heartbeat_silence_ends_the_session_and_releases_held_input() {
     )
     .await;
     let mut socket = host.connect().await;
-    hello(&mut socket).await;
+    host.login(&mut socket).await;
 
     send(&mut socket, r#"{"t":"key","code":30,"down":true}"#).await;
     send(&mut socket, r#"{"t":"button","b":"left","down":true}"#).await;
@@ -630,9 +649,9 @@ async fn heartbeat_silence_ends_the_session_and_releases_held_input() {
 
 #[tokio::test]
 async fn disconnect_mid_hold_releases_keys_and_buttons() {
-    let host = RunningHost::start("session-harness", config()).await;
+    let host = RunningHost::start_paired("session-harness", config()).await;
     let mut socket = host.connect().await;
-    hello(&mut socket).await;
+    host.login(&mut socket).await;
 
     send(&mut socket, r#"{"t":"key","code":30,"down":true}"#).await;
     send(&mut socket, r#"{"t":"button","b":"right","down":true}"#).await;
@@ -657,9 +676,9 @@ async fn disconnect_mid_hold_releases_keys_and_buttons() {
 
 #[tokio::test]
 async fn a_disconnect_releases_a_whole_modifier_chord() {
-    let host = RunningHost::start("session-harness", config()).await;
+    let host = RunningHost::start_paired("session-harness", config()).await;
     let mut socket = host.connect().await;
-    hello(&mut socket).await;
+    host.login(&mut socket).await;
 
     // Ctrl+Shift+C, all held as ordinary keys. None may survive the socket.
     for frame in [
@@ -688,9 +707,9 @@ async fn a_disconnect_releases_a_whole_modifier_chord() {
 
 #[tokio::test]
 async fn the_host_disconnect_button_ends_the_session_and_releases_input() {
-    let host = RunningHost::start("session-harness", config()).await;
+    let host = RunningHost::start_paired("session-harness", config()).await;
     let mut socket = host.connect().await;
-    hello(&mut socket).await;
+    host.login(&mut socket).await;
 
     send(&mut socket, r#"{"t":"key","code":30,"down":true}"#).await;
     host.wait_for_commands(1).await;
@@ -751,14 +770,17 @@ impl InputBackend for KeyRefusingBackend {
 
 #[tokio::test]
 async fn an_unsupported_key_reports_an_error_and_keeps_the_session_alive() {
-    let host = RunningHost::start_with_input(
+    let mut host = RunningHost::start_with_input(
         "session-harness",
         config(),
         std::sync::Arc::new(KeyRefusingBackend),
     )
     .await;
+    let (pairing_id, secret) = common::issue_pairing(&host.pairing);
+    host.pairing_id = pairing_id;
+    host.secret = secret;
     let mut socket = host.connect().await;
-    hello(&mut socket).await;
+    host.login(&mut socket).await;
 
     send(&mut socket, r#"{"t":"key","code":999,"down":true}"#).await;
     let message = timeout(DEADLINE, next_message(&mut socket))

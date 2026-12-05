@@ -54,9 +54,12 @@ dependencies {
     implementation(libs.androidx.compose.ui.tooling.preview)
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.kotlinx.coroutines.android)
+    implementation(libs.androidx.datastore.preferences)
     implementation(libs.okhttp)
     // API 26–28 platform TLS stops at 1.2; the bundled provider supplies 1.3.
     implementation(libs.conscrypt.android)
+    // Embedded ZXing: Apache-2.0 and works without Google Play Services.
+    implementation(libs.zxing.embedded)
 
     testImplementation(libs.junit)
     // The Android unit-test classpath otherwise resolves OkHttp's Android

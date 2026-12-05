@@ -11,14 +11,16 @@ sealed interface SessionState {
         val version: String,
         val textFull: Boolean,
         val rttMs: Long? = null,
-        /** Capabilities of the Host's backend, from `hello_ok`. */
+        /**
+         * Capabilities the Host's backend and this Pairing both allow, from
+         * `auth_ok` (narrowed from the informational `hello_ok`).
+         */
         val capabilities: Set<Capability> = emptySet(),
     ) : SessionState
 
     data class Disconnected(val message: String) : SessionState
 }
 
-// M0 has no discovery, pairing or saved Hosts yet. The default Host address is
-// loopback through `adb reverse tcp:17321 tcp:17321`; the connect screen lets
-// the user type a LAN address instead and persists it together with the Host
-// fingerprint shown in the Host window. QR/manual pairing is #8.
+// One paired Host is enough for #8: the QR/manual pairing screen stores its
+// pin and secret, and the service auto-connects it. Saved Hosts and takeover
+// are #9.
