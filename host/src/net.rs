@@ -1,0 +1,295 @@
+//! The plaintext WebSocket transport for one Host.
+//!
+//! TLS and Pairing arrive in later slices; this server only upgrades a socket,
+//! then feeds every frame to a [`Session`] and its Commands to a separate
+//! injection worker.
+
+use std::error::Error as StdError;
+use std::future::Future;
+use std::io;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Instant;
+
+use axum::Router;
+use axum::extract::State;
+use axum::extract::ws::{CloseFrame, Message as WsMessage, WebSocket, WebSocketUpgrade};
+use axum::response::Response;
+use axum::routing::any;
+use tokio::net::TcpListener;
+use tokio::time::MissedTickBehavior;
+use tungstenite::error::Error as TungsteniteError;
+
+use crate::input::{self, FakeBackend, InputBackend};
+use crate::proto::{self, error_code};
+use crate::session::{CommandQueueHandle, Session, SessionConfig, Step};
+
+/// The default TCP port from `docs/spec.md` section 5.
+pub const DEFAULT_PORT: u16 = 17321;
+
+/// RFC 6455 normal closure.
+const CLOSE_NORMAL: u16 = 1000;
+/// RFC 6455 protocol error.
+const CLOSE_PROTOCOL_ERROR: u16 = 1002;
+
+#[derive(Clone)]
+struct AppState {
+    backend: Arc<dyn InputBackend>,
+    config: SessionConfig,
+}
+
+/// A bound Host, ready to serve one or more Sessions.
+pub struct Server {
+    listener: TcpListener,
+    backend: Arc<dyn InputBackend>,
+    config: SessionConfig,
+}
+
+impl Server {
+    /// Bind the WebSocket endpoint without accepting connections yet.
+    pub async fn bind(
+        address: impl tokio::net::ToSocketAddrs,
+        backend: Arc<dyn InputBackend>,
+        config: SessionConfig,
+    ) -> io::Result<Self> {
+        let listener = TcpListener::bind(address).await?;
+        Ok(Self {
+            listener,
+            backend,
+            config,
+        })
+    }
+
+    /// The address the endpoint is actually bound to (useful with port 0).
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.listener.local_addr()
+    }
+
+    /// Serve until `shutdown` resolves, then drain connections and stop.
+    pub async fn serve<F>(self, shutdown: F) -> io::Result<()>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let state = AppState {
+            backend: self.backend,
+            config: self.config,
+        };
+        let app = Router::new().route("/", any(ws_handler)).with_state(state);
+
+        axum::serve(self.listener, app)
+            .with_graceful_shutdown(shutdown)
+            .await
+    }
+}
+
+async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {
+    // Two tiers. A message above `message_limit` is read in full and then
+    // rejected with a readable `error`; that is why the per-frame ceiling is
+    // higher, so a single oversize frame never fails before the payload has
+    // been consumed. (A frame beyond even `frame_limit` is cut off by
+    // tungstenite; the reader still tries to send an error, but unread bytes
+    // may turn the close into a reset.)
+    let message_limit = state
+        .config
+        .max_message_bytes
+        .saturating_mul(8)
+        .max(64 * 1024);
+    let frame_limit = message_limit.max(256 * 1024);
+
+    ws.max_message_size(message_limit)
+        .max_frame_size(frame_limit)
+        .on_upgrade(move |socket| handle_socket(socket, state))
+}
+
+/// How a Session ends, decided by the reader loop and acted on after held
+/// inputs have been released and injected.
+#[derive(Debug, Clone, Copy)]
+struct Terminal {
+    code: u16,
+    reason: &'static str,
+}
+
+async fn handle_socket(mut socket: WebSocket, state: AppState) {
+    let mut session = Session::new(state.config.clone(), Instant::now());
+    let commands = session.commands();
+    let worker = tokio::spawn(inject_commands(commands.clone(), state.backend.clone()));
+
+    let mut heartbeat = tokio::time::interval(state.config.heartbeat_interval);
+    heartbeat.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+    let terminal = 'session: loop {
+        tokio::select! {
+            incoming = socket.recv() => {
+                match incoming {
+                    Some(Ok(WsMessage::Text(text))) => {
+                        let step = session.on_text(text.as_str(), Instant::now());
+                        if let Some(terminal) = handle_step(&mut socket, step).await {
+                            break 'session Some(terminal);
+                        }
+                    }
+                    Some(Ok(WsMessage::Binary(_))) => {
+                        let step = session.on_binary();
+                        if let Some(terminal) = handle_step(&mut socket, step).await {
+                            break 'session Some(terminal);
+                        }
+                    }
+                    Some(Ok(WsMessage::Close(_))) => break 'session None,
+                    // Liveness is the application-level ping/pong, not
+                    // arbitrary traffic. Axum answers WebSocket pings itself.
+                    Some(Ok(WsMessage::Ping(_) | WsMessage::Pong(_))) => {}
+                    Some(Err(error)) => {
+                        if is_capacity_error(&error) {
+                            let _ = send_error(
+                                &mut socket,
+                                error_code::FRAME_TOO_LARGE,
+                                "frame is larger than the transport allows",
+                            )
+                            .await;
+                            break 'session Some(Terminal {
+                                code: CLOSE_PROTOCOL_ERROR,
+                                reason: "frame too large",
+                            });
+                        }
+                        break 'session None;
+                    }
+                    None => break 'session None,
+                }
+            }
+            _ = heartbeat.tick() => {
+                if session.timed_out(Instant::now()) {
+                    let terminal = if session.is_active() {
+                        Terminal {
+                            code: CLOSE_NORMAL,
+                            reason: "heartbeat timeout",
+                        }
+                    } else {
+                        let _ = send_error(
+                            &mut socket,
+                            error_code::HANDSHAKE_TIMEOUT,
+                            "no hello arrived before the handshake deadline",
+                        )
+                        .await;
+                        Terminal {
+                            code: CLOSE_PROTOCOL_ERROR,
+                            reason: "handshake timeout",
+                        }
+                    };
+                    break 'session Some(terminal);
+                }
+            }
+        }
+    };
+
+    // Whatever ended the Session, never leave a key or button held down.
+    // Releases go through the same queue so they stay ordered after every
+    // Command the Client already sent.
+    for command in session.release_all() {
+        commands.push(command);
+    }
+    commands.close();
+    let _ = worker.await;
+
+    if let Some(terminal) = terminal {
+        let _ = socket
+            .send(close_message(terminal.code, terminal.reason))
+            .await;
+    }
+}
+
+/// Apply a protocol step to the socket.
+///
+/// Returns the terminal state when the connection must stop reading.
+async fn handle_step(socket: &mut WebSocket, step: Step) -> Option<Terminal> {
+    match step {
+        Step::Continue => None,
+        Step::Reply(message) => {
+            let _ = socket.send(WsMessage::Text(message.encode().into())).await;
+            None
+        }
+        Step::Reject(rejection) => {
+            let _ = socket
+                .send(WsMessage::Text(
+                    proto::Message::Error(rejection.error).encode().into(),
+                ))
+                .await;
+            Some(Terminal {
+                code: CLOSE_PROTOCOL_ERROR,
+                reason: "protocol error",
+            })
+        }
+        Step::Close => Some(Terminal {
+            code: CLOSE_NORMAL,
+            reason: "bye",
+        }),
+    }
+}
+
+/// Send one protocol `error` frame, best effort.
+async fn send_error(socket: &mut WebSocket, code: &str, message: impl Into<String>) {
+    let error = proto::Error {
+        code: code.to_owned(),
+        message: message.into(),
+    };
+    let _ = socket
+        .send(WsMessage::Text(
+            proto::Message::Error(error).encode().into(),
+        ))
+        .await;
+}
+
+/// Whether the transport failed the frame because it exceeded its capacity.
+fn is_capacity_error(error: &axum::Error) -> bool {
+    error
+        .source()
+        .and_then(|source| source.downcast_ref::<TungsteniteError>())
+        .is_some_and(|error| matches!(error, TungsteniteError::Capacity(_)))
+}
+
+/// Consume Commands off the shared queue and realize them on the backend.
+///
+/// Injection runs on the blocking pool because real platform backends make
+/// blocking OS calls.
+async fn inject_commands(commands: CommandQueueHandle, backend: Arc<dyn InputBackend>) {
+    loop {
+        commands.wait_for_work().await;
+        let batch = commands.drain();
+        let had_work = !batch.is_empty();
+        if had_work {
+            let backend = backend.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                for command in &batch {
+                    let _ = input::apply(backend.as_ref(), command);
+                }
+            })
+            .await;
+        }
+        if commands.is_closed() && !had_work {
+            break;
+        }
+    }
+}
+
+fn close_message(code: u16, reason: &str) -> WsMessage {
+    WsMessage::Close(Some(CloseFrame {
+        code,
+        reason: reason.to_owned().into(),
+    }))
+}
+
+/// Serve the Host on `port` until Ctrl-C.
+pub async fn serve_forever(port: u16) -> io::Result<()> {
+    let backend: Arc<dyn InputBackend> = Arc::new(FakeBackend::null());
+    let server = Server::bind(("0.0.0.0", port), backend, SessionConfig::default()).await?;
+    let address = server.local_addr()?;
+
+    println!(
+        "wandpad {} listening on ws://{address}",
+        env!("CARGO_PKG_VERSION")
+    );
+
+    server
+        .serve(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await
+}

@@ -13,6 +13,24 @@ use serde::{Deserialize, Serialize};
 /// The protocol major version this build speaks.
 pub const PROTO_VERSION: u16 = 1;
 
+/// Wire `error.code` values.
+pub mod error_code {
+    /// The frame was not valid JSON for protocol 1.
+    pub const BAD_MESSAGE: &str = "bad_message";
+    /// The envelope named an unknown message type.
+    pub const UNKNOWN_TYPE: &str = "unknown_type";
+    /// The frame exceeded the Session's message limit.
+    pub const FRAME_TOO_LARGE: &str = "frame_too_large";
+    /// The first frame was not `hello`.
+    pub const EXPECTED_HELLO: &str = "expected_hello";
+    /// The peer speaks a different protocol major.
+    pub const VERSION_MISMATCH: &str = "version_mismatch";
+    /// The Client sent a message the active Session does not accept.
+    pub const UNEXPECTED_MESSAGE: &str = "unexpected_message";
+    /// No `hello` arrived before the handshake deadline.
+    pub const HANDSHAKE_TIMEOUT: &str = "handshake_timeout";
+}
+
 /// Define the wire message enum, its type-name list and its type lookup from a
 /// single declaration. Adding a message means adding one line to the invocation
 /// below; the enum variant, `MESSAGE_TYPES` and `type_name` all follow.
@@ -343,11 +361,11 @@ impl ProtocolError {
     pub fn to_error_message(&self) -> Error {
         match self {
             Self::MalformedEnvelope(reason) => Error {
-                code: "bad_message".to_owned(),
+                code: error_code::BAD_MESSAGE.to_owned(),
                 message: format!("malformed envelope: {reason}"),
             },
             Self::UnknownMessageType(type_name) => Error {
-                code: "unknown_type".to_owned(),
+                code: error_code::UNKNOWN_TYPE.to_owned(),
                 message: format!("unknown message type: {type_name}"),
             },
         }
@@ -400,7 +418,7 @@ impl From<VersionMismatch> for Rejection {
     fn from(mismatch: VersionMismatch) -> Self {
         Self {
             error: Error {
-                code: "version_mismatch".to_owned(),
+                code: error_code::VERSION_MISMATCH.to_owned(),
                 message: mismatch.reason(),
             },
             close: CloseDecision::AfterError,

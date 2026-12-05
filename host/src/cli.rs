@@ -2,19 +2,39 @@ use std::process::ExitCode;
 
 use clap::Parser;
 
+use crate::net::{DEFAULT_PORT, serve_forever};
+
 /// Wireless pad, keyboard and media remote for a computer.
 #[derive(Debug, Parser)]
 #[command(name = "wandpad", version)]
-pub struct Cli {}
+pub struct Cli {
+    /// TCP port to serve the WebSocket endpoint on.
+    #[arg(long, default_value_t = DEFAULT_PORT)]
+    pub port: u16,
+}
 
 /// Parse the command line and run the Host.
 pub fn run() -> ExitCode {
-    let _cli = Cli::parse();
-    println!(
-        "wandpad {} — the Host is not implemented yet",
-        env!("CARGO_PKG_VERSION")
-    );
-    ExitCode::SUCCESS
+    let cli = Cli::parse();
+
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("wandpad: could not start the async runtime: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match runtime.block_on(serve_forever(cli.port)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("wandpad: {error}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 #[cfg(test)]
@@ -38,6 +58,18 @@ mod tests {
 
     #[test]
     fn no_arguments_is_valid() {
-        assert!(Cli::try_parse_from(["wandpad"]).is_ok());
+        let cli = Cli::try_parse_from(["wandpad"]).expect("the default invocation parses");
+        assert_eq!(cli.port, DEFAULT_PORT);
+    }
+
+    #[test]
+    fn the_default_port_matches_the_spec() {
+        assert_eq!(DEFAULT_PORT, 17321);
+    }
+
+    #[test]
+    fn port_is_configurable() {
+        let cli = Cli::try_parse_from(["wandpad", "--port", "18000"]).expect("port parses");
+        assert_eq!(cli.port, 18000);
     }
 }
