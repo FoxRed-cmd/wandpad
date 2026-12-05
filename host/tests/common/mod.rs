@@ -1,0 +1,276 @@
+//! Shared helpers for the TLS integration tests.
+//!
+//! Each test file compiles its own copy of this module, so unused helpers are
+//! expected in files that only need some of them.
+#![allow(dead_code)]
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use rustls::pki_types::CertificateDer;
+use tokio::net::TcpStream;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+use tokio::time::{sleep, timeout};
+use tokio_tungstenite::MaybeTlsStream;
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Error as WsError;
+use wandpad::identity::HostIdentity;
+use wandpad::input::{Command, FakeBackend};
+use wandpad::net::{DisconnectHandle, Server};
+use wandpad::session::SessionConfig;
+use wandpad::status::StatusHandle;
+
+pub type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+pub const DEADLINE: Duration = Duration::from_secs(10);
+pub const STEP: Duration = Duration::from_millis(5);
+
+static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+
+/// A unique directory that is removed on drop.
+pub struct TempDir(PathBuf);
+
+impl TempDir {
+    pub fn new(label: &str) -> Self {
+        let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+        let path = env::temp_dir().join(format!("wandpad-{label}-{}-{id}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create the test directory");
+        Self(path)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+pub fn generate_identity(directory: &Path) -> HostIdentity {
+    HostIdentity::load_or_generate(directory).expect("generate a test Host identity")
+}
+
+/// A TLS 1.3 client configuration that trusts exactly `certificate`.
+pub fn client_config(certificate: CertificateDer<'static>) -> Arc<rustls::ClientConfig> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(certificate)
+        .expect("add the test Host certificate as the only root");
+
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls_pure::provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("the test client offers TLS 1.3")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Arc::new(config)
+}
+
+/// A TLS 1.2-only client (ring-backed, dev-only) to prove the Host refuses it.
+#[cfg(not(windows))]
+#[allow(deprecated)] // The test needs a TLS 1.2 provider; the Host does not use this.
+pub fn tls12_client_config(certificate: CertificateDer<'static>) -> Arc<rustls::ClientConfig> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(certificate)
+        .expect("add the test Host certificate as the only root");
+
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS12])
+    .expect("the ring client offers TLS 1.2")
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    Arc::new(config)
+}
+
+/// Connect a real TLS WebSocket client with the given client configuration.
+pub async fn connect(
+    url: &str,
+    config: Arc<rustls::ClientConfig>,
+) -> Result<Ws, tokio_tungstenite::tungstenite::Error> {
+    let (socket, _) = tokio_tungstenite::connect_async_tls_with_config(
+        url,
+        None,
+        false,
+        Some(tokio_tungstenite::Connector::Rustls(config)),
+    )
+    .await?;
+    Ok(socket)
+}
+
+/// Connect with a client that trusts the given certificate.
+pub async fn connect_trusting(
+    url: &str,
+    certificate: CertificateDer<'static>,
+) -> Result<Ws, tokio_tungstenite::tungstenite::Error> {
+    connect(url, client_config(certificate)).await
+}
+
+/// A real Host listener sharing the test scaffolding used by every harness.
+pub struct RunningHost {
+    pub address: std::net::SocketAddr,
+    pub status: StatusHandle,
+    pub backend: Arc<FakeBackend>,
+    pub disconnects: DisconnectHandle,
+    client_config: Arc<rustls::ClientConfig>,
+    shutdown: Option<oneshot::Sender<()>>,
+    task: Option<JoinHandle<()>>,
+    _directory: Option<TempDir>,
+}
+
+impl RunningHost {
+    /// Start a Host with a fresh identity owned by this value.
+    pub async fn start(label: &str, config: SessionConfig) -> Self {
+        let directory = TempDir::new(label);
+        let identity = generate_identity(directory.path());
+        let mut host = Self::start_with_identity(config, identity).await;
+        host._directory = Some(directory);
+        host
+    }
+
+    /// Start a Host with an identity the caller already loaded.
+    pub async fn start_with_identity(config: SessionConfig, identity: HostIdentity) -> Self {
+        let certificate = identity.certificate().clone();
+        let client_config = client_config(certificate);
+        let backend = Arc::new(FakeBackend::new());
+        let status = StatusHandle::new(0, config.text_full);
+        let server = Server::bind_with_status(
+            ("127.0.0.1", 0),
+            backend.clone(),
+            config,
+            status.clone(),
+            identity,
+        )
+        .await
+        .expect("bind the test Host");
+        let address = server.local_addr().expect("read the bound address");
+        assert!(
+            status.snapshot().listening,
+            "binding the listener makes it listening"
+        );
+        assert_eq!(
+            status.snapshot().port,
+            address.port(),
+            "status reports the actually bound port"
+        );
+        assert!(
+            status.snapshot().identity_fingerprint.is_some(),
+            "the running Host publishes its identity"
+        );
+        let disconnects = server.disconnect_handle();
+        let (shutdown, stopped) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            server
+                .serve(async move {
+                    let _ = stopped.await;
+                })
+                .await
+                .expect("serve the test Host");
+        });
+
+        Self {
+            address,
+            status,
+            backend,
+            disconnects,
+            client_config,
+            shutdown: Some(shutdown),
+            task: Some(task),
+            _directory: None,
+        }
+    }
+
+    pub fn url(&self, scheme: &str) -> String {
+        format!("{scheme}://{}/", self.address)
+    }
+
+    pub async fn connect(&self) -> Ws {
+        connect(&self.url("wss"), self.client_config.clone())
+            .await
+            .expect("connect to the test Host")
+    }
+
+    pub async fn wait_for_commands(&self, expected: usize) -> Vec<Command> {
+        timeout(DEADLINE, async {
+            loop {
+                let commands = self.backend.commands();
+                if commands.len() >= expected {
+                    return commands;
+                }
+                sleep(STEP).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "expected {expected} Commands, recorded {:?}",
+                self.backend.commands()
+            )
+        })
+    }
+
+    pub async fn stop(mut self) {
+        if let Some(shutdown) = self.shutdown.take() {
+            let _ = shutdown.send(());
+        }
+        if let Some(task) = self.task.take() {
+            timeout(DEADLINE, task)
+                .await
+                .expect("the Host stops cleanly")
+                .expect("the Host task does not panic");
+        }
+        assert!(
+            !self.status.snapshot().listening,
+            "a stopped Host is no longer listening"
+        );
+    }
+}
+
+impl Drop for RunningHost {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+        if let Some(shutdown) = self.shutdown.take() {
+            let _ = shutdown.send(());
+        }
+    }
+}
+
+/// A wrong certificate must fail certificate validation, not merely drop TCP.
+pub fn assert_certificate_error(error: &WsError) {
+    let text = error.to_string().to_lowercase();
+    assert!(
+        text.contains("certificate")
+            || text.contains("unknownissuer")
+            || text.contains("unknown issuer")
+            || text.contains("invalid peer"),
+        "expected a certificate validation failure, got: {error}"
+    );
+    assert!(
+        !text.contains("connection reset") && !text.contains("unexpected eof"),
+        "the Host must not be the one dropping the connection: {error}"
+    );
+}
+
+/// A TLS version mismatch must be a protocol failure.
+pub fn assert_protocol_error(error: &WsError) {
+    let text = error.to_string().to_lowercase();
+    assert!(
+        text.contains("protocol")
+            || text.contains("version")
+            || text.contains("alert")
+            || text.contains("tls"),
+        "expected a TLS protocol failure, got: {error}"
+    );
+}

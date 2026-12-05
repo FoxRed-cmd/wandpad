@@ -218,18 +218,17 @@ fn temporary_path(path: &Path) -> PathBuf {
 
 /// `$XDG_CONFIG_HOME/wandpad` or `%APPDATA%\Wandpad`.
 pub fn config_dir() -> PathBuf {
-    if cfg!(windows) {
-        if let Some(appdata) = env::var_os("APPDATA") {
-            if !appdata.is_empty() {
-                return PathBuf::from(appdata).join("Wandpad");
-            }
-        }
+    if cfg!(windows)
+        && let Some(appdata) = env::var_os("APPDATA")
+        && !appdata.is_empty()
+    {
+        return PathBuf::from(appdata).join("Wandpad");
     }
 
-    if let Some(xdg) = env::var_os("XDG_CONFIG_HOME") {
-        if !xdg.is_empty() {
-            return PathBuf::from(xdg).join("wandpad");
-        }
+    if let Some(xdg) = env::var_os("XDG_CONFIG_HOME")
+        && !xdg.is_empty()
+    {
+        return PathBuf::from(xdg).join("wandpad");
     }
 
     home_dir()
