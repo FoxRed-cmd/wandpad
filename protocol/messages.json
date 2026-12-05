@@ -1,0 +1,25 @@
+{
+  "messages": [
+    "auth",
+    "auth_fail",
+    "auth_ok",
+    "busy",
+    "button",
+    "bye",
+    "challenge",
+    "error",
+    "evicted",
+    "hello",
+    "hello_ok",
+    "key",
+    "media",
+    "move",
+    "pair",
+    "pair_result",
+    "ping",
+    "pong",
+    "scroll",
+    "takeover",
+    "text"
+  ]
+}

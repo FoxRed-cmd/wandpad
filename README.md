@@ -8,6 +8,8 @@ Host runs on Windows and Linux; Client is a native Android app. Pair once by sca
 
 The full design is in [docs/spec.md](docs/spec.md), vocabulary in [GLOSSARY.md](GLOSSARY.md), decisions in [docs/adr/](docs/adr/).
 
+Planned platform support: Windows 10/11; Linux Wayland (GNOME, KDE, wlroots) and X11; Android 8.0+.
+
 ## Repository layout
 
 ```
