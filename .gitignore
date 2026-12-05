@@ -1,0 +1,22 @@
+# Rust
+/target/
+**/target/
+*.rs.bk
+
+# Android / Gradle
+.gradle/
+**/build/
+local.properties
+*.iml
+.idea/
+captures/
+.externalNativeBuild/
+.cxx/
+*.jks
+*.keystore
+keystore.properties
+
+# Local working files
+.scratch/
+.env
+.DS_Store

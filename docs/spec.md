@@ -1,0 +1,202 @@
+# Wandpad — v1 design
+
+Status: shared understanding reached in the grilling session; awaiting confirmation.
+Vocabulary: `GLOSSARY.md`. Decisions: `docs/adr/`.
+
+## 1. Product and scope
+
+Wandpad turns an Android phone into a wireless **Pad**, keyboard and media remote for a computer on the local network. One **Client** connects to one **Host** at a time; many **Pairings** can be saved on both sides.
+
+Audience: open-source project for enthusiasts, published on GitHub. No stores in v1.
+
+Primary scenario: the couch. Media control, cursor, scroll, typing a title into a search box, a few desktop shortcuts. Explicit non-goals for v1: gaming latency, drawing tablets, multi-monitor absolute positioning, screen sharing, file transfer, clipboard sync, iOS/web client, input at the login greeter, headless Host.
+
+## 2. Stack
+
+| Layer | Choice |
+| --- | --- |
+| Host | Rust, tokio, axum WebSocket, rustls, rcgen, egui/eframe 0.38, ashpd (RemoteDesktop portal), wl-clipboard-rs, tray where available |
+| Client | Kotlin 2.x, Jetpack Compose + Material 3, minSdk 26, targetSdk 36 |
+| Transport | TLS 1.3 WebSocket, JSON text frames; UDP deferred |
+| Discovery | QR from the Host window, manual IP, saved Hosts; mDNS deferred |
+| Client deps | OkHttp, kotlinx.serialization, DataStore, Android Keystore, CameraX + ZXing (no Play Services) |
+| License | MIT OR Apache-2.0; no GPL/AGPL code, ideas only |
+
+## 3. Architecture
+
+Host is a single user-session process: GUI, network and input injection together. Closing the window hides it; quitting stops the Host. The Client is a normal Android app plus a `connectedDevice` foreground service that keeps the Session alive for quick resume.
+
+```
+Android Client                         Host (Rust)
+┌───────────────┐   TLS 1.3 + WS    ┌─────────────────────────┐
+│ Compose UI    │◄─────────────────►│ net (axum/rustls)       │
+│ Pad │ Keyboard│   JSON Commands   │ pairing + capabilities  │
+│ Media │ Hosts│                   │ session / takeover      │
+│ Foreground svc│                   │ input backend           │
+└───────────────┘                   │  Windows │ X11 │ uinput │
+                                    │ egui window + tray      │
+                                    └─────────────────────────┘
+```
+
+Host modules: `net`, `pairing`, `proto`, `input` (trait + `windows`, `x11`, `uinput`, `fake`), `text` (portal keysyms, wlroots clipboard, xkb fallback), `ui`, `config`, `cli`. One binary; the `fake` backend is for tests and for running the Host without injection.
+
+## 4. Identity, pairing, security
+
+- The Host generates a self-signed ECDSA P-256 certificate on first run; the SHA-256 fingerprint is its identity.
+- The Client pins the fingerprint from the QR at pairing time and refuses a different certificate later ("host identity changed").
+- Pairing flow: Host window → **Pair** → QR (`wandpad://pair?...` with IP, port, fingerprint, one-time token, name) + 6-digit code, valid 120 s. Client scans, connects over TLS, verifies the fingerprint, sends `pair{token,name}`. Host window shows the client name and asks Allow/Deny. On Allow the Host issues a random 32-byte pairing secret; both sides store it (Host config 0600, Client Android Keystore).
+- Reconnect: Host sends a nonce, Client answers `HMAC-SHA256(secret, nonce)`; TLS already authenticates the Host. Failed auth is rate-limited.
+- Manual pairing (no camera): same flow with IP + 6-digit code, but the Client cannot verify the fingerprint before first connect — TOFU plus Host-side approval, documented as lower assurance.
+- Capabilities per Pairing: mouse, keyboard, media. The Host enforces them and closes the Session on violation. Clipboard is a future Capability.
+- One Session per Host. A second paired Client gets `busy`; takeover requires confirmation in the Host window; the evicted Client is told why.
+- Kill switch: window button, tray item, `wandpad disconnect`. No global hotkey on Wayland; Windows/X11 only.
+- Full text on Wayland needs a RemoteDesktop portal grant. The Host asks for it explicitly from its window, stores the restore token and tries a silent restore at startup; if restore fails, a banner offers to re-grant. On KDE persistence may be lost across reboots (KDE bug 480235); GNOME < 46 asks every session.
+- Input works at the lock screen while the user session is alive, not at the greeter. The text portal is likely unavailable there, so lock-screen text falls back to layout keycodes.
+- No local web UI and no HTTP settings server. Host config is TOML in `$XDG_CONFIG_HOME/wandpad/` or `%APPDATA%\Wandpad\`; certificate and key live beside it with 0600 permissions.
+- No telemetry.
+
+Threat model: attacker on the LAN, malicious app or stolen phone. Not: physical access to the Host, compromised Host.
+
+## 5. Protocol
+
+TLS 1.3 WebSocket, one connection, JSON text frames. Envelope: `{"t":"<type>", ...}`. `hello` carries `proto: 1`; a major mismatch closes with a human-readable "update Wandpad". Motion may be coalesced per frame; buttons, keys and text are never dropped; if the send queue grows, drop the oldest motion first.
+
+| Direction | Type | Payload |
+| --- | --- | --- |
+| C→H | `hello` | `proto`, client name, version, platform |
+| H→C | `hello_ok` / `challenge` | host name, version, `nonce`, `text_full` |
+| C→H | `pair` | `token`, client name |
+| H→C | `pair_result` | `ok`, `pairing_id`, `secret`, capabilities, or `reason` |
+| C→H | `auth` | `pairing_id`, `mac` |
+| H→C | `auth_ok` / `auth_fail` | capabilities, host name, `text_full` / `reason` |
+| C→H | `move` | `dx`, `dy` (floats) |
+| C→H | `button` | `b` (left/right/middle), `down` |
+| C→H | `scroll` | `dx`, `dy`, `finish` |
+| C→H | `key` | evdev-style `code`, `down` (modifiers are ordinary key events) |
+| C→H | `text` | UTF-8 string |
+| C→H | `media` | `play_pause`, `next`, `prev`, `volume_up`, `volume_down`, `mute` |
+| C→H | `ping` | `id`, `ts` |
+| H→C | `pong` | `id`, `ts` |
+| C→H | `takeover` | `request` |
+| H→C | `evicted` / `busy` | `reason` |
+| Both | `error`, `bye` | `code`, `message` |
+
+`text_full` tells the Client whether the Host can type arbitrary Unicode (portal on GNOME/KDE, clipboard on wlroots) or only layout-mapped keycodes; the Client warns in the text field in the latter case.
+
+Heartbeat every 1 s; 4 s without a pong means the Session is dead. On any Session end the Host releases every pressed key and button. Reconnect with exponential backoff 0.5–5 s to the last Host. Client shows RTT from `ping`/`pong`.
+
+Port: default TCP 17321, configurable; the QR carries the real port.
+
+## 6. Input backends
+
+`InputBackend` realizes **Commands**: relative pointer motion, buttons, scroll, key down/up, text, media actions. It also exposes which capabilities it can provide.
+
+| Platform | Backend | Notes |
+| --- | --- | --- |
+| Windows | `SendInput` | relative motion; `KEYEVENTF_UNICODE` for text; media keys; UIPI blocks elevated windows unless run as admin |
+| X11 | XTest (`x11rb`) | relative motion; text via temporary keysym remap on a spare keycode; media keys via XF86 keysyms |
+| Wayland | `/dev/uinput` (`evdev`) | separate virtual keyboard, relative pointer and consumer-control devices; one code path for GNOME, KDE and wlroots |
+| Tests | `fake` | records Commands |
+
+Wayland permissions: installer/`wandpad setup` creates a dedicated `uinput` group, installs `KERNEL=="uinput", MODE="0660", GROUP="uinput", OPTIONS+="static_node=uinput"`, loads the module and adds the user, all through pkexec. Not the `input` group, which would also grant read access to every keyboard. The Host detects EACCES and shows the exact fix; a re-login is required once.
+
+Text is the only place where Wayland needs more than uinput (ADR-0002):
+
+| Platform | Text mechanism |
+| --- | --- |
+| Windows | `KEYEVENTF_UNICODE`, no layout involved |
+| X11 | temporary keysym remap on a spare keycode |
+| GNOME/KDE Wayland | RemoteDesktop portal (`ashpd`) + `NotifyKeyboardKeysym`: Latin-1 codepoint as-is, otherwise `0x01000000 + codepoint`, press + release per character; uinput stays in charge of motion, buttons, media and keycodes |
+| wlroots Wayland | clipboard via data-control (`wl-clipboard-rs`) + Ctrl+V; the previous clipboard is restored best effort |
+| Fallback | xkbcommon keycode + Shift level for the configured Host layout; mixed-script strings are not possible |
+
+Portal text is sent as a whole string (compose, then send), 1–5 ms between characters; live per-keystroke text through the portal is not a v1 goal. The portal session is created on demand from the Host window and kept for the Host's lifetime; if it dies, the Host re-creates it or falls back with a warning.
+
+Pointer feel: the Client owns the acceleration curve and sends relative deltas. Desktop pointer acceleration compounds with it; the PoC measures this. If it feels wrong, the Host can switch to absolute output through a virtual tablet without changing the protocol (the Client still sends deltas).
+
+libei/EIS is not a v1 backend (ADR-0001); the portal is used only for keysym text, not for pointer motion. A full portal backend (no udev, EIS or Notify) remains a v1.1 option.
+
+## 7. Client UX
+
+Screens: **Hosts** (saved list, connect, add via QR or manual), **Session** (Pad + toolbar), **Keyboard**, **Media**.
+
+Pad: a custom `View` inside `AndroidView`, not Compose `pointerInput`, to keep `getHistoricalX/Y` and precise multi-touch. One finger moves; tap = left click; two-finger tap = right; three-finger tap = middle; two-finger drag = scroll with inertia; double-tap-and-hold = drag; pinch = Ctrl+wheel; touches with a large `touchMajor` are palm-rejected. Edge dead zones plus `setSystemGestureExclusionRects` for Android's back gestures. Light haptic on clicks.
+
+Keyboard: an in-app Compose keyboard with RU/EN layouts, Ctrl/Alt/Shift/Win, arrows and F-keys, plus a text field with **Send** that emits one `text` Command. When the Host reports `text_full: false`, the field warns that only the Host layout is available. No `InputMethodService` in v1.
+
+Media: play/pause, next/prev, volume ±, mute. Media keys only; no OS volume APIs in v1.
+
+Session lifecycle: foreground service with `foregroundServiceType="connectedDevice"`, notification with Disconnect, `WifiLock(WIFI_MODE_FULL_HIGH_PERF)`. Auto-connect to the last Host on launch. Saved Pairings in DataStore, secrets encrypted with Keystore. Localization RU/EN.
+
+`targetSdk 36` deliberately; when bumping to 37, add the `ACCESS_LOCAL_NETWORK` runtime request (noted, not implemented in v1).
+
+## 8. Host UX
+
+egui window: status (port, active Session, full-text permission state), Pair (QR, code, countdown, Allow/Deny), Paired Clients (name, capabilities, remove), Settings (port, sensitivity, Host layout, full-text permission and Grant button, autostart, start minimized), Disconnect, About. A banner explains when full text is unavailable or the portal grant was lost.
+
+Tray (Windows, KDE, XFCE, Ubuntu GNOME with AppIndicator, wlroots bars): Open, Disconnect, Quit; icon reflects an active Session. On GNOME without a tray, the window is the only surface; closing it keeps the Host running and `wandpad` reopens it via a single-instance socket.
+
+Notifications: Session started / taken over while the window is hidden. CLI: `wandpad`, `wandpad status`, `wandpad disconnect`, `wandpad pair`, `wandpad setup`, `wandpad --version`.
+
+## 9. Packaging and support matrix
+
+| Platform | Artifact |
+| --- | --- |
+| Windows 10/11 | NSIS per-user installer in `%LOCALAPPDATA%`, HKCU autostart, no code signing (SmartScreen warning), firewall via the standard Windows prompt |
+| Ubuntu/Debian | `.deb` + tarball; `wandpad setup` for group/udev; systemd `--user` unit |
+| Fedora | `.rpm` + tarball; same setup; COPR later if wanted |
+| Arch | AUR (source + binary) |
+| Any Linux | AppImage with `wandpad setup` for permissions |
+| Android | Signed APK on GitHub Releases; F-Droid later; no Play Store, no Play Services |
+
+No auto-update: a version check and a link. No Flatpak/Snap (uinput). Support: Windows 10/11; Linux Wayland on GNOME, KDE and wlroots; X11; Ubuntu LTS, Fedora and Arch. Everything else best effort.
+
+## 10. Repo, CI, release
+
+```
+host/        Rust crate: src/{net,pairing,proto,input,text,ui,config,cli}
+client/      Android Gradle project
+protocol/    fixtures (JSON) used by both sides' tests
+docs/        spec.md, adr/, protocol notes as they grow
+GLOSSARY.md  LICENSE-MIT  LICENSE-APACHE  README.md
+```
+
+CI: `cargo fmt --check`, clippy `-D warnings`, tests on Linux and Windows; `./gradlew assembleDebug test lint` with JDK 21; protocol fixtures validated on both sides. Release workflow builds Linux (glibc baseline) and Windows binaries, `.deb`, `.rpm`, AppImage, NSIS and the APK. Host and Client share one `vX.Y.Z` tag; wire protocol stays `proto: 1`.
+
+## 11. Milestones
+
+- **M0 — PoC.** Host CLI, no TLS/GUI: Windows SendInput + X11 XTest, WS JSON. Client with a hardcoded IP: Pad move/click/scroll. Measure latency and pointer feel.
+- **M1 — Product skeleton.** Protocol, TLS, QR pairing, Host egui window (status/pair/clients/settings), saved Hosts, auto-reconnect, keyboard keys + text (Windows/X11), media keys, foreground service, signed APK. Spike: RemoteDesktop consent and keysym typing on live GNOME and KDE, including restore-token behaviour.
+- **M2 — Linux Wayland.** uinput backends, `wandpad setup`, lock-screen test, portal keysym text on GNOME/KDE, wlroots clipboard text, xkbcommon fallback, tray, autostart, packaging (.deb/.rpm/AUR/AppImage/NSIS).
+- **M3 — Polish.** Full gesture set, inertia, palm rejection, sensitivity calibration, takeover, kill switch, notifications, RU/EN, error states, full test matrix.
+- **M4 — Optional.** libei/EIS backend (no udev), mDNS, UDP, clipboard Capability, precise volume.
+
+## 12. Test plan
+
+- Rust unit tests: protocol fixtures, HMAC auth, config, backpressure, xkbcommon fallback mapping, keysym conversion.
+- Kotlin unit tests: gesture math, serialization against the same fixtures, pairing store.
+- Integration: Host with the `fake` backend plus a Rust WS client harness; scripted sessions (move, click, drag, text, disconnect mid-hold) assert released keys/buttons.
+- Manual matrix: Windows 10/11 (UIPI, firewall, autostart), Ubuntu GNOME Wayland, Fedora GNOME Wayland, KDE Plasma Wayland, Sway, X11; portal grant, deny and restore-after-reboot; lock screen; Wi-Fi power save; reconnect; two-Client takeover; mixed RU/EN/emoji text via portal and clipboard.
+- Latency: pointer-to-photon is out of reach; measure command-to-inject p50/p95 and end-to-end touch-to-visible-move by feel plus logs. Target p95 < 30 ms on Wi-Fi.
+- Security: wrong fingerprint, expired token, replayed auth, capability violation, kill switch.
+
+## 13. Known limitations (v1)
+
+- Wayland text: full Unicode on GNOME/KDE via the portal and on wlroots via the clipboard; fallback to the configured layout when the portal is denied or unavailable, and at the lock screen. KDE may re-prompt after a reboot; GNOME < 46 prompts every session. The wlroots clipboard is restored best effort and can race with a clipboard manager.
+- No input at the login greeter; lock screen yes.
+- Windows elevated windows require starting the Host as administrator.
+- No Flatpak/Snap; no mDNS; no UDP; no clipboard Capability; no multi-monitor absolute positioning; no gaming.
+- GNOME without AppIndicator has no tray; window and CLI only.
+- Linux Wayland needs one re-login after the group change.
+- No auto-update.
+
+## 14. Open risks
+
+- Double pointer acceleration on Wayland; measured in M0, absolute-tablet fallback if needed.
+- uinput behavior at the lock screen on current GNOME and KDE; verified in M2.
+- Windows firewall prompt UX on first listen.
+- xkbcommon mapping of AltGr levels and dead keys.
+- egui font coverage for Cyrillic; bundle a font if the default lacks it.
+- Portal consent: KDE losing restore tokens across reboots (bug 480235), GNOME < 46 asking every session, dialog cancellation and re-grant flow.
+- Portal availability at the lock screen; D-Bus keysym rate for long strings.
+- wl-clipboard-rs behaviour across wlroots compositors and clipboard managers.
