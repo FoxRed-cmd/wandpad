@@ -286,7 +286,7 @@ impl UiShell {
                 ui.label(if status.text_full {
                     "available"
                 } else {
-                    "unavailable — the Wayland portal and real backends arrive later"
+                    "unavailable — uinput types layout keycodes; full text arrives with #14/#15"
                 });
                 ui.end_row();
             });
