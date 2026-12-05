@@ -20,11 +20,11 @@ class KeyboardController(
 
     fun lockModifier(modifier: KeyModifier) = apply(state.lockModifier(modifier))
 
-    fun press(key: KeyboardKey) = apply(state.press(key))
+    fun press(key: KeyboardKey) = apply(if (key.repeatable) state.tap(key) else state.press(key))
 
-    fun repeat(key: KeyboardKey) = apply(state.repeat(key.code))
+    fun repeat(key: KeyboardKey) = apply(state.pulse(key.code))
 
-    fun release(code: Int) = apply(state.release(code))
+    fun release(code: KeyCode) = apply(state.release(code))
 
     /** Leaving the keyboard panel: drop held keys, keep locked modifiers. */
     fun releaseTemporary() = apply(state.releaseTemporary())

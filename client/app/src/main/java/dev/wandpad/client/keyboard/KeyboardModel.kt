@@ -1,7 +1,14 @@
 package dev.wandpad.client.keyboard
 
-import dev.wandpad.client.protocol.Key
-import dev.wandpad.client.protocol.Message
+/**
+ * An evdev key code.
+ *
+ * The protocol carries the number, but inside the keyboard model every code is
+ * this type so a hardware code cannot be confused with a key index, a label or
+ * a count. The controller unwraps it only when it builds a wire Command.
+ */
+@JvmInline
+value class KeyCode(val value: Int)
 
 /**
  * One explicit evdev key transition sent to the Host.
@@ -9,27 +16,25 @@ import dev.wandpad.client.protocol.Message
  * Modifiers are ordinary transitions, not a bitmask on another Command: a
  * chord is exactly the ordered down/up stream a physical keyboard produces.
  */
-data class KeyTransition(val code: Int, val down: Boolean) {
-    fun toMessage(): Message = Key(code = code, down = down)
-}
+data class KeyTransition(val code: KeyCode, val down: Boolean)
 
 /** A modifier the keyboard can arm or lock. Codes are the left-hand evdev keys. */
-enum class KeyModifier(val code: Int) {
-    CTRL(29),
-    ALT(56),
-    SHIFT(42),
-    WIN(125),
+enum class KeyModifier(val code: KeyCode) {
+    CTRL(KeyCode(29)),
+    ALT(KeyCode(56)),
+    SHIFT(KeyCode(42)),
+    WIN(KeyCode(125)),
 }
 
 /** One key cap: the evdev code it sends, its label and whether holding repeats. */
 data class KeyboardKey(
-    val code: Int,
+    val code: KeyCode,
     val label: String,
     val repeatable: Boolean = false,
 )
 
 /** A held physical key and the temporary modifiers pressed together with it. */
-data class HeldKey(val code: Int, val modifiers: List<KeyModifier>)
+data class HeldKey(val code: KeyCode, val modifiers: List<KeyModifier>)
 
 /** A new state plus the wire transitions that move the Host to it. */
 data class KeyboardUpdate(
@@ -78,7 +83,7 @@ data class KeyboardState(
         )
     }
 
-    /** Press a key, wrapping it in every armed modifier. */
+    /** A held non-repeatable key. Repeatable caps use [tap] and [pulse] instead. */
     fun press(key: KeyboardKey): KeyboardUpdate {
         if (held.any { it.code == key.code }) {
             return KeyboardUpdate(this, emptyList())
@@ -103,8 +108,25 @@ data class KeyboardState(
         )
     }
 
+    /**
+     * One discrete key tap: down immediately followed by up.
+     *
+     * Repeatable caps use this rather than holding the key down. A held XTest
+     * key can auto-repeat on X11, and the Client also repeats, which would
+     * double every tick after the server's repeat delay; discrete pulses never
+     * give the server a chance to repeat. Windows `SendInput` does not repeat
+     * either, so both platforms behave the same.
+     */
+    fun tap(key: KeyboardKey): KeyboardUpdate = pulse(key.code)
+
+    /** One repeat tick for a repeatable cap, again without a held key. */
+    fun pulse(code: KeyCode): KeyboardUpdate = KeyboardUpdate(
+        this,
+        listOf(KeyTransition(code, true), KeyTransition(code, false)),
+    )
+
     /** Release a held key and any modifier that only it was using. */
-    fun release(code: Int): KeyboardUpdate {
+    fun release(code: KeyCode): KeyboardUpdate {
         val index = held.indexOfLast { it.code == code }
         if (index < 0) {
             return KeyboardUpdate(this, emptyList())
@@ -127,17 +149,6 @@ data class KeyboardState(
         return KeyboardUpdate(copy(held = nextHeld, modifierUsers = users), events)
     }
 
-    /** A client-side repeat tick: release then press the same key again. */
-    fun repeat(code: Int): KeyboardUpdate {
-        if (held.none { it.code == code }) {
-            return KeyboardUpdate(this, emptyList())
-        }
-        return KeyboardUpdate(
-            this,
-            listOf(KeyTransition(code, false), KeyTransition(code, true)),
-        )
-    }
-
     /**
      * Lift held keys and temporary modifiers while keeping locked modifiers.
      *
@@ -153,7 +164,7 @@ data class KeyboardState(
         held.asReversed().forEach { events += KeyTransition(it.code, false) }
         modifierUsers.keys
             .filterNot { it in locked }
-            .sortedBy { it.code }
+            .sortedBy { it.code.value }
             .forEach { events += KeyTransition(it.code, false) }
         return KeyboardUpdate(
             copy(held = emptyList(), modifierUsers = emptyMap()),
@@ -169,7 +180,7 @@ data class KeyboardState(
         val events = mutableListOf<KeyTransition>()
         held.asReversed().forEach { events += KeyTransition(it.code, false) }
         (modifierUsers.keys + locked)
-            .sortedBy { it.code }
+            .sortedBy { it.code.value }
             .forEach { events += KeyTransition(it.code, false) }
         return KeyboardUpdate(KeyboardState(), events)
     }

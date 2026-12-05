@@ -7,7 +7,7 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use tokio::time::{sleep, timeout};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
-use wandpad::input::Command;
+use wandpad::input::{Capabilities, Command, InputBackend, InputError, InputResult};
 use wandpad::proto::{self, MediaAction, Message, MouseButton};
 use wandpad::session::SessionConfig;
 
@@ -480,7 +480,7 @@ async fn a_burst_under_pressure_coalesces_and_drops_only_motion() {
     )
     .await;
     // Hold injection so the reader can build a real backlog.
-    host.backend.hold();
+    host.hold();
     let mut socket = host.connect().await;
     hello(&mut socket).await;
 
@@ -510,7 +510,7 @@ async fn a_burst_under_pressure_coalesces_and_drops_only_motion() {
         .expect("the connection stays open");
     assert!(matches!(message, Message::Pong(_)), "got {message:?}");
 
-    host.backend.resume();
+    host.resume();
     send(
         &mut socket,
         r#"{"t":"bye","code":"done","message":"leaving"}"#,
@@ -706,6 +706,85 @@ async fn the_host_disconnect_button_ends_the_session_and_releases_input() {
             down: false
         }),
         "held input is released before the Session ends"
+    );
+
+    drop(socket);
+    host.stop().await;
+}
+
+/// A backend that refuses every key, like X11 receiving a code its keymap
+/// cannot map or Windows receiving an unknown evdev code.
+#[derive(Debug)]
+struct KeyRefusingBackend;
+
+impl InputBackend for KeyRefusingBackend {
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::ALL
+    }
+
+    fn move_pointer(&self, _dx: f64, _dy: f64) -> InputResult {
+        Ok(())
+    }
+
+    fn button(&self, _button: MouseButton, _down: bool) -> InputResult {
+        Ok(())
+    }
+
+    fn scroll(&self, _dx: f64, _dy: f64, _finish: bool) -> InputResult {
+        Ok(())
+    }
+
+    fn key(&self, code: u32, _down: bool) -> InputResult {
+        Err(InputError::new(format!(
+            "evdev key code {code} has no X11 mapping"
+        )))
+    }
+
+    fn text(&self, _text: &str) -> InputResult {
+        Ok(())
+    }
+
+    fn media(&self, _action: MediaAction) -> InputResult {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn an_unsupported_key_reports_an_error_and_keeps_the_session_alive() {
+    let host = RunningHost::start_with_input(
+        "session-harness",
+        config(),
+        std::sync::Arc::new(KeyRefusingBackend),
+    )
+    .await;
+    let mut socket = host.connect().await;
+    hello(&mut socket).await;
+
+    send(&mut socket, r#"{"t":"key","code":999,"down":true}"#).await;
+    let message = timeout(DEADLINE, next_message(&mut socket))
+        .await
+        .expect("the failure is reported before the deadline")
+        .expect("the connection stays open");
+    let Message::Error(error) = message else {
+        panic!("expected an error frame, got {message:?}");
+    };
+    assert_eq!(error.code, "injection_failed");
+    assert!(
+        error.message.contains("999"),
+        "error named the failing code: {}",
+        error.message
+    );
+
+    // The Session must survive a Command it could not inject.
+    send(&mut socket, r#"{"t":"ping","id":7,"ts":0}"#).await;
+    let message = timeout(DEADLINE, next_message(&mut socket))
+        .await
+        .expect("the Session still answers after an injection error")
+        .expect("the connection stays open");
+    assert_eq!(
+        message,
+        Message::Pong(proto::Pong { id: 7, ts: 0 }),
+        "the Session survives"
     );
 
     drop(socket);

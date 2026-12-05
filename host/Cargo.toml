@@ -55,6 +55,8 @@ windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 futures-util = "0.3"
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 ttf-parser = "0.25"
+# Independent X11 keysym values for keymap tests.
+xkeysym = "0.2"
 
 # The Host itself uses the pure-Rust provider so a Windows `cargo check` needs
 # no C toolchain. This ring-backed client exists only on Unix CI to prove that

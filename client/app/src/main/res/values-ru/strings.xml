@@ -18,7 +18,7 @@
     <string name="session_action_disconnect">Отключить</string>
     <string name="session_notification_connecting">Подключение…</string>
     <string name="session_notification_connected">Подключено к %1$s</string>
-    <string name="pad_content_description">Сенсорная панель</string>
+    <string name="pad_content_description">Pad</string>
     <string name="pad_sensitivity">Чувствительность %1$d%%</string>
     <string name="pad_sensitivity_decrease">−</string>
     <string name="pad_sensitivity_increase">+</string>
@@ -26,7 +26,7 @@
     <string name="pad_haptics_off">Вибрация выкл.</string>
     <string name="pad_inertia_on">Инерция вкл.</string>
     <string name="pad_inertia_off">Инерция выкл.</string>
-    <string name="keyboard_tab_pad">Панель</string>
+    <string name="keyboard_tab_pad">Pad</string>
     <string name="keyboard_tab_keyboard">Клавиатура</string>
     <string name="keyboard_hint">Кратко: следующая клавиша · Удержание: фиксация</string>
     <string name="keyboard_ctrl">Ctrl</string>

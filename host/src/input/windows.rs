@@ -24,6 +24,25 @@ use super::{
     Capabilities, InputBackend, InputError, InputResult, MAX_NOTCHES, take_whole, unsupported,
 };
 
+/// One keyboard transition's `SendInput` intent.
+///
+/// A scan-code stroke lets the active Windows layout translate the physical
+/// key; a virtual-key stroke is used for media keys, which have no scan code
+/// in the evdev table.
+#[derive(Debug, Clone, Copy)]
+enum KeyStroke {
+    Scan { scan: u16, extended: bool },
+    Virtual { vk: u16, extended: bool },
+}
+
+impl KeyStroke {
+    fn extended(self) -> bool {
+        match self {
+            Self::Scan { extended, .. } | Self::Virtual { extended, .. } => extended,
+        }
+    }
+}
+
 /// The `SendInput` backend.
 #[derive(Debug, Default)]
 pub struct WindowsBackend {
@@ -74,19 +93,16 @@ impl WindowsBackend {
     /// One keyboard transition. Scan-code injection is the default so the
     /// active Windows layout translates the physical key; media keys use
     /// their virtual-key code instead.
-    fn keyboard(
-        &self,
-        vk: u16,
-        scan: u16,
-        extended: bool,
-        scan_code: bool,
-        down: bool,
-    ) -> InputResult {
+    fn keyboard(&self, stroke: KeyStroke, down: bool) -> InputResult {
         let mut flags = KEYBD_EVENT_FLAGS(0);
-        if scan_code {
-            flags |= KEYEVENTF_SCANCODE;
-        }
-        if extended {
+        let (vk, scan) = match stroke {
+            KeyStroke::Scan { scan, .. } => {
+                flags |= KEYEVENTF_SCANCODE;
+                (0, scan)
+            }
+            KeyStroke::Virtual { vk, .. } => (vk, 0),
+        };
+        if stroke.extended() {
             flags |= KEYEVENTF_EXTENDEDKEY;
         }
         if !down {
@@ -161,7 +177,13 @@ impl InputBackend for WindowsBackend {
 
     fn key(&self, code: u32, down: bool) -> InputResult {
         let mapped = keymap::windows_key(code).map_err(InputError::new)?;
-        self.keyboard(0, mapped.scan, mapped.extended, true, down)
+        self.keyboard(
+            KeyStroke::Scan {
+                scan: mapped.scan,
+                extended: mapped.extended,
+            },
+            down,
+        )
     }
 
     fn text(&self, _text: &str) -> InputResult {
@@ -170,7 +192,11 @@ impl InputBackend for WindowsBackend {
 
     fn media(&self, action: MediaAction) -> InputResult {
         let mapped = keymap::windows_media_key(action);
-        self.keyboard(mapped.vk, 0, mapped.extended, false, true)?;
-        self.keyboard(mapped.vk, 0, mapped.extended, false, false)
+        let stroke = KeyStroke::Virtual {
+            vk: mapped.vk,
+            extended: mapped.extended,
+        };
+        self.keyboard(stroke, true)?;
+        self.keyboard(stroke, false)
     }
 }

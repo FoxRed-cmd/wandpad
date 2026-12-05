@@ -7,7 +7,7 @@ import org.junit.Test
 
 /** The pure keyboard state machine: sticky modifiers, holds, repeat and release-all. */
 class KeyboardStateTest {
-    private val c = KeyboardKey(code = 46, label = "c")
+    private val c = KeyboardKey(code = KeyCode(46), label = "c")
 
     private fun events(vararg updates: KeyboardUpdate): List<KeyTransition> =
         updates.flatMap { it.events }
@@ -54,7 +54,7 @@ class KeyboardStateTest {
 
         assertEquals(
             listOf(29, 42, 46, 46, 42, 29),
-            events(down, up).map { it.code },
+            events(down, up).map { it.code.value },
         )
         assertEquals(
             listOf(true, true, true, false, false, false),
@@ -71,15 +71,15 @@ class KeyboardStateTest {
         )
         assertTrue(locked.state.isDown(KeyModifier.SHIFT))
 
-        val first = locked.state.press(KeyboardKey(30, "a"))
-        val firstUp = first.state.release(30)
-        val second = firstUp.state.press(KeyboardKey(48, "b"))
-        val secondUp = second.state.release(48)
+        val first = locked.state.press(KeyboardKey(KeyCode(30), "a"))
+        val firstUp = first.state.release(KeyCode(30))
+        val second = firstUp.state.press(KeyboardKey(KeyCode(48), "b"))
+        val secondUp = second.state.release(KeyCode(48))
 
         assertEquals(
             "the locked Shift is not repeated or released around each key",
             listOf(30, 30, 48, 48),
-            events(first, firstUp, second, secondUp).map { it.code },
+            events(first, firstUp, second, secondUp).map { it.code.value },
         )
         assertTrue(secondUp.state.isDown(KeyModifier.SHIFT))
 
@@ -92,41 +92,41 @@ class KeyboardStateTest {
     }
 
     @Test
-    fun holdingARepeatableKeyEmitsUpDownPairsAndReleasesExactlyOnce() {
-        val arrow = KeyboardKey(106, "→", repeatable = true)
-        val down = KeyboardState().press(arrow)
-        val repeat1 = down.state.repeat(arrow.code)
-        val repeat2 = repeat1.state.repeat(arrow.code)
-        val up = repeat2.state.release(arrow.code)
+    fun holdingARepeatableKeySendsPulsesAndNeverLeavesItDown() {
+        val arrow = KeyboardKey(KeyCode(106), "→", repeatable = true)
+        val down = KeyboardState().tap(arrow)
+        val repeat1 = down.state.pulse(arrow.code)
+        val repeat2 = repeat1.state.pulse(arrow.code)
 
         assertEquals(
+            "each press is a complete down/up pulse, so X11 cannot auto-repeat",
             listOf(
-                KeyTransition(106, true),
-                KeyTransition(106, false),
-                KeyTransition(106, true),
-                KeyTransition(106, false),
-                KeyTransition(106, true),
-                KeyTransition(106, false),
+                KeyTransition(KeyCode(106), true),
+                KeyTransition(KeyCode(106), false),
+                KeyTransition(KeyCode(106), true),
+                KeyTransition(KeyCode(106), false),
+                KeyTransition(KeyCode(106), true),
+                KeyTransition(KeyCode(106), false),
             ),
-            events(down, repeat1, repeat2, up),
+            events(down, repeat1, repeat2),
         )
-        assertTrue(up.state.held.isEmpty())
-        assertTrue("no repeat after release", up.state.repeat(arrow.code).events.isEmpty())
+        assertTrue(down.state.held.isEmpty())
+        assertTrue("nothing to release after a pulse", down.state.release(arrow.code).events.isEmpty())
     }
 
     @Test
     fun releaseAllLiftsEveryHeldKeyAndModifierOnce() {
         val shifted = KeyboardState().toggleModifier(KeyModifier.SHIFT).state
-        val withA = shifted.press(KeyboardKey(30, "a"))
+        val withA = shifted.press(KeyboardKey(KeyCode(30), "a"))
         val locked = withA.state.lockModifier(KeyModifier.CTRL)
-        val withB = locked.state.press(KeyboardKey(48, "b"))
+        val withB = locked.state.press(KeyboardKey(KeyCode(48), "b"))
 
         val released = withB.state.releaseAll()
 
         assertEquals(
             "newest key first, then every held modifier",
             listOf(48, 30, 29, 42),
-            released.events.map { it.code },
+            released.events.map { it.code.value },
         )
         assertTrue(released.events.all { !it.down })
         assertTrue(released.state.held.isEmpty())
@@ -139,16 +139,31 @@ class KeyboardStateTest {
     @Test
     fun leavingTheKeyboardLiftsHeldKeysButKeepsLockedShiftForPadClicks() {
         val locked = KeyboardState().lockModifier(KeyModifier.SHIFT).state
-        val holding = locked.press(KeyboardKey(30, "a")).state
+        val holding = locked.press(KeyboardKey(KeyCode(30), "a")).state
 
         val released = holding.releaseTemporary()
 
         assertEquals(
-            listOf(KeyTransition(30, down = false)),
+            listOf(KeyTransition(KeyCode(30), down = false)),
             released.events,
         )
         assertTrue(released.state.held.isEmpty())
         assertTrue("locked Shift survives switching to the Pad", released.state.isDown(KeyModifier.SHIFT))
+    }
+
+    @Test
+    fun tappingALockedModifierOnThePadReleasesIt() {
+        val locked = KeyboardState().lockModifier(KeyModifier.SHIFT).state
+        val released = locked.releaseTemporary()
+
+        assertTrue(released.state.isDown(KeyModifier.SHIFT))
+        val tapped = released.state.toggleModifier(KeyModifier.SHIFT)
+        assertEquals(
+            listOf(KeyTransition(KeyModifier.SHIFT.code, down = false)),
+            tapped.events,
+        )
+        assertTrue(tapped.state.locked.isEmpty())
+        assertFalse(tapped.state.isDown(KeyModifier.SHIFT))
     }
 
     @Test

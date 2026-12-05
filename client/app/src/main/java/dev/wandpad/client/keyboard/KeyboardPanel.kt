@@ -39,8 +39,9 @@ import kotlinx.coroutines.launch
  *
  * KeyModifier taps arm the modifier for the next key; long-pressing a modifier
  * locks it down (which is how Shift+click works on the Pad). Repeatable keys
- * repeat client-side after [KeyboardRepeat.INITIAL_DELAY_MS], because
- * injected key-downs do not auto-repeat on Windows.
+ * repeat client-side after [KeyboardRepeat.INITIAL_DELAY_MS] as discrete
+ * down/up pulses: injected key-downs do not auto-repeat on Windows, and on X11
+ * a held XTest key could repeat on its own and double every tick.
  */
 @Composable
 fun KeyboardPanel(
@@ -75,14 +76,9 @@ fun KeyboardPanel(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(5.dp),
         ) {
-            for ((mod, label) in listOf(
-                KeyModifier.CTRL to R.string.keyboard_ctrl,
-                KeyModifier.ALT to R.string.keyboard_alt,
-                KeyModifier.SHIFT to R.string.keyboard_shift,
-                KeyModifier.WIN to R.string.keyboard_win,
-            )) {
+            for (mod in KeyModifier.entries) {
                 ModifierKey(
-                    label = stringResource(label),
+                    label = stringResource(modifierLabel(mod)),
                     keyModifier = mod,
                     controller = controller,
                     highlight = mod in state.locked,
@@ -107,6 +103,54 @@ fun KeyboardPanel(
             KeyRow(row, controller)
         }
         Spacer(Modifier.height(4.dp))
+    }
+}
+
+private fun modifierLabel(modifier: KeyModifier): Int = when (modifier) {
+    KeyModifier.CTRL -> R.string.keyboard_ctrl
+    KeyModifier.ALT -> R.string.keyboard_alt
+    KeyModifier.SHIFT -> R.string.keyboard_shift
+    KeyModifier.WIN -> R.string.keyboard_win
+}
+
+/**
+ * Visible chips for locked modifiers outside the keyboard.
+ *
+ * A locked Shift stays down on purpose so Pad clicks can be Shift+click, but
+ * it must never be invisible: each chip names the modifier and a tap lifts it.
+ */
+@Composable
+fun LockedModifierBar(
+    controller: KeyboardController,
+    modifier: Modifier = Modifier,
+) {
+    val locked = controller.state.locked
+    if (locked.isEmpty()) {
+        return
+    }
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        for (keyModifier in KeyModifier.entries.filter { it in locked }) {
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(MaterialTheme.colorScheme.primary)
+                    .clickable { controller.toggleModifier(keyModifier) }
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = "${stringResource(modifierLabel(keyModifier))} ×",
+                    color = MaterialTheme.colorScheme.onPrimary,
+                    fontWeight = FontWeight.SemiBold,
+                    style = MaterialTheme.typography.labelLarge,
+                )
+            }
+        }
     }
 }
 

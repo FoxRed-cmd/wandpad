@@ -48,13 +48,6 @@ class SessionService : Service() {
     private var pinnedHost: PinnedHost? = null
     private var wifiLock: WifiManager.WifiLock? = null
 
-    /**
-     * Keys this service sent down and has not yet seen up. The UI releases its
-     * own state, but teardown can race the Activity; these ups are the
-     * service's defensive half (the Host's release-all is the other half).
-     */
-    private val heldKeys = mutableSetOf<Int>()
-
     /** Main-confined: every mutation happens in [onStartCommand], [publish] or [stopSession]. */
     private var stopping = false
 
@@ -105,7 +98,7 @@ class SessionService : Service() {
 
     override fun onDestroy() {
         lifecycle.destroyed()
-        releaseHeldKeys()
+        connection?.releaseHeldKeys()
         connection?.close()
         releaseWifiLock()
         scope.cancel()
@@ -143,7 +136,9 @@ class SessionService : Service() {
 
             is SessionState.Disconnected -> {
                 lifecycle.disconnected()
-                releaseHeldKeys()
+                // The connection owns the held-key ledger; if the socket is
+                // already gone the Host's release-all covers the other end.
+                connection?.releaseHeldKeys()
                 stopSession()
             }
         }
@@ -151,7 +146,7 @@ class SessionService : Service() {
 
     /** User asked to end the Session from the notification or the UI. */
     fun disconnect() {
-        releaseHeldKeys()
+        connection?.releaseHeldKeys()
         connection?.close()
         _state.value = SessionState.Disconnected(getString(R.string.session_disconnected))
         lifecycle.disconnect()
@@ -159,21 +154,7 @@ class SessionService : Service() {
     }
 
     fun send(command: PadCommand) {
-        if (command is PadCommand.Key) {
-            if (command.down) heldKeys.add(command.code) else heldKeys.remove(command.code)
-        }
         connection?.send(command)
-    }
-
-    /** Send ups for keys the service still believes are down. */
-    private fun releaseHeldKeys() {
-        if (heldKeys.isEmpty()) {
-            return
-        }
-        for (code in heldKeys.toList()) {
-            connection?.send(PadCommand.Key(code = code, down = false))
-        }
-        heldKeys.clear()
     }
 
     private fun stopSession() {

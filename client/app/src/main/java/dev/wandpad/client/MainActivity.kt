@@ -61,6 +61,7 @@ import dev.wandpad.client.keyboard.KeyboardController
 import dev.wandpad.client.keyboard.KeyboardLocale
 import dev.wandpad.client.keyboard.KeyboardPanel
 import dev.wandpad.client.keyboard.KeyboardSettings
+import dev.wandpad.client.keyboard.LockedModifierBar
 import dev.wandpad.client.pad.PadCommand
 import dev.wandpad.client.pad.PadPreferences
 import dev.wandpad.client.pad.PadSettings
@@ -231,7 +232,7 @@ fun SessionScreen(
     val keyboardController = remember {
         KeyboardController { transitions ->
             val target = currentBinder
-            transitions.forEach { target?.send(PadCommand.Key(it.code, it.down)) }
+            transitions.forEach { target?.send(PadCommand.Key(it.code.value, it.down)) }
         }
     }
 
@@ -299,6 +300,10 @@ fun SessionScreen(
                             .fillMaxWidth(),
                     )
                 } else {
+                    // A modifier locked on the keyboard stays down for
+                    // Shift+click, so the Pad must show it and let a tap lift
+                    // it; otherwise every Pad click is silently modified.
+                    LockedModifierBar(controller = keyboardController)
                     PadSurface(
                         preferences = padPreferences,
                         keyboardAvailable = keyboardAvailable,

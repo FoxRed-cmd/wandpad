@@ -20,7 +20,7 @@ use tokio_tungstenite::MaybeTlsStream;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Error as WsError;
 use wandpad::identity::HostIdentity;
-use wandpad::input::{Command, FakeBackend};
+use wandpad::input::{Command, FakeBackend, InputBackend};
 use wandpad::net::{DisconnectHandle, Server};
 use wandpad::session::SessionConfig;
 use wandpad::status::StatusHandle;
@@ -120,7 +120,9 @@ pub async fn connect_trusting(
 pub struct RunningHost {
     pub address: std::net::SocketAddr,
     pub status: StatusHandle,
-    pub backend: Arc<FakeBackend>,
+    pub backend: Arc<dyn InputBackend>,
+    /// Present for the default recording fake; `None` for a custom backend.
+    fake: Option<Arc<FakeBackend>>,
     pub disconnects: DisconnectHandle,
     client_config: Arc<rustls::ClientConfig>,
     shutdown: Option<oneshot::Sender<()>>,
@@ -138,11 +140,33 @@ impl RunningHost {
         host
     }
 
+    /// Start a Host with a fresh identity and a custom Input backend.
+    pub async fn start_with_input(
+        label: &str,
+        config: SessionConfig,
+        backend: Arc<dyn InputBackend>,
+    ) -> Self {
+        let directory = TempDir::new(label);
+        let identity = generate_identity(directory.path());
+        let mut host = Self::start_with_input_and_identity(config, identity, backend, None).await;
+        host._directory = Some(directory);
+        host
+    }
+
     /// Start a Host with an identity the caller already loaded.
     pub async fn start_with_identity(config: SessionConfig, identity: HostIdentity) -> Self {
+        let fake = Arc::new(FakeBackend::new());
+        Self::start_with_input_and_identity(config, identity, fake.clone(), Some(fake)).await
+    }
+
+    async fn start_with_input_and_identity(
+        config: SessionConfig,
+        identity: HostIdentity,
+        backend: Arc<dyn InputBackend>,
+        fake: Option<Arc<FakeBackend>>,
+    ) -> Self {
         let certificate = identity.certificate().clone();
         let client_config = client_config(certificate);
-        let backend = Arc::new(FakeBackend::new());
         let status = StatusHandle::new(0, config.text_full);
         let server = Server::bind_with_status(
             ("127.0.0.1", 0),
@@ -182,6 +206,7 @@ impl RunningHost {
             address,
             status,
             backend,
+            fake,
             disconnects,
             client_config,
             shutdown: Some(shutdown),
@@ -200,10 +225,34 @@ impl RunningHost {
             .expect("connect to the test Host")
     }
 
+    /// Commands recorded by the default fake backend.
+    pub fn commands(&self) -> Vec<Command> {
+        self.fake
+            .as_ref()
+            .expect("this Host records Commands through the fake backend")
+            .commands()
+    }
+
+    /// Pause the default fake backend after it records a Command.
+    pub fn hold(&self) {
+        self.fake
+            .as_ref()
+            .expect("this Host records Commands through the fake backend")
+            .hold();
+    }
+
+    /// Resume the default fake backend.
+    pub fn resume(&self) {
+        self.fake
+            .as_ref()
+            .expect("this Host records Commands through the fake backend")
+            .resume();
+    }
+
     pub async fn wait_for_commands(&self, expected: usize) -> Vec<Command> {
         timeout(DEADLINE, async {
             loop {
-                let commands = self.backend.commands();
+                let commands = self.commands();
                 if commands.len() >= expected {
                     return commands;
                 }
@@ -214,7 +263,7 @@ impl RunningHost {
         .unwrap_or_else(|_| {
             panic!(
                 "expected {expected} Commands, recorded {:?}",
-                self.backend.commands()
+                self.commands()
             )
         })
     }

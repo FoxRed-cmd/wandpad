@@ -23,7 +23,7 @@ class KeyboardLayoutTest {
 
         val actual = allKeys(KeyboardLocale.EN)
             .filter { it.label.length == 1 && it.label[0] in 'a'..'z' }
-            .associate { it.label[0] to it.code }
+            .associate { it.label[0] to it.code.value }
 
         assertEquals(expected, actual)
     }
@@ -44,7 +44,7 @@ class KeyboardLayoutTest {
         val letters = allKeys(KeyboardLocale.RU).filter { key ->
             key.label.length == 1 && key.label[0] in 'а'..'я' || key.label == "ё"
         }
-        val actual = letters.associate { it.label[0] to it.code }
+        val actual = letters.associate { it.label[0] to it.code.value }
 
         assertEquals(33, actual.size)
         assertEquals(expected, actual)
@@ -52,8 +52,8 @@ class KeyboardLayoutTest {
 
     @Test
     fun switchingLocaleChangesTheLabelAndCodeThatTheSamePositionSends() {
-        val enByCode = allKeys(KeyboardLocale.EN).associateBy { it.code }
-        val ruByCode = allKeys(KeyboardLocale.RU).associateBy { it.code }
+        val enByCode = allKeys(KeyboardLocale.EN).associateBy { it.code.value }
+        val ruByCode = allKeys(KeyboardLocale.RU).associateBy { it.code.value }
 
         assertEquals("/", enByCode.getValue(53).label)
         assertEquals(".", ruByCode.getValue(53).label)
@@ -64,14 +64,22 @@ class KeyboardLayoutTest {
     }
 
     @Test
+    fun backslashIsAvailableInBothLayoutsBecauseTheHostSupportsCode43() {
+        for (locale in KeyboardLocale.entries) {
+            val backslash = allKeys(locale).single { it.code == KeyCode(43) }
+            assertEquals("\\", backslash.label)
+        }
+    }
+
+    @Test
     fun numbersPunctuationAndSpaceAreShared() {
         for (locale in KeyboardLocale.entries) {
             val keys = allKeys(locale)
             for ((code, label) in listOf(2 to "1", 11 to "0", 12 to "-", 13 to "=")) {
-                assertEquals("$locale $code", label, keys.first { it.code == code }.label)
+                assertEquals("$locale $code", label, keys.first { it.code.value == code }.label)
             }
             assertEquals("Space", KeyboardLayouts.space.label)
-            assertEquals(57, KeyboardLayouts.space.code)
+            assertEquals(57, KeyboardLayouts.space.code.value)
         }
     }
 
@@ -82,12 +90,12 @@ class KeyboardLayoutTest {
         assertEquals(12, functions.size)
         assertEquals(
             listOf(59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 87, 88),
-            functions.map { it.code },
+            functions.map { it.code.value },
         )
         assertTrue(functions.all { it.repeatable })
 
         val arrows = KeyboardLayouts.arrowRow()
-        assertEquals(listOf(105, 103, 108, 106), arrows.map { it.code })
+        assertEquals(listOf(105, 103, 108, 106), arrows.map { it.code.value })
         assertTrue(arrows.all { it.repeatable })
 
         assertFalse(KeyboardLayouts.rows(KeyboardLocale.EN).flatten().any { it.repeatable })
@@ -96,7 +104,7 @@ class KeyboardLayoutTest {
     @Test
     fun navigationAndEditingKeysCoverTheAcceptanceCriteria() {
         val codes = (KeyboardLayouts.navigationRow() + KeyboardLayouts.editingRow())
-            .map { it.code }
+            .map { it.code.value }
             .toSet()
 
         assertTrue(codes.containsAll(setOf(102, 107, 104, 109, 110, 111)))
@@ -105,10 +113,10 @@ class KeyboardLayoutTest {
 
     @Test
     fun modifiersUseLeftCtrlAltShiftAndWinCodes() {
-        assertEquals(29, KeyModifier.CTRL.code)
-        assertEquals(56, KeyModifier.ALT.code)
-        assertEquals(42, KeyModifier.SHIFT.code)
-        assertEquals(125, KeyModifier.WIN.code)
+        assertEquals(29, KeyModifier.CTRL.code.value)
+        assertEquals(56, KeyModifier.ALT.code.value)
+        assertEquals(42, KeyModifier.SHIFT.code.value)
+        assertEquals(125, KeyModifier.WIN.code.value)
         assertEquals(4, KeyModifier.entries.size)
     }
 }

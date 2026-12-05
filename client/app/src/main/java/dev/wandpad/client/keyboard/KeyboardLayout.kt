@@ -18,55 +18,48 @@ enum class KeyboardLocale {
  */
 object KeyboardLayouts {
     private fun key(code: Int, label: String, repeatable: Boolean = false) =
-        KeyboardKey(code = code, label = label, repeatable = repeatable)
+        KeyboardKey(code = KeyCode(code), label = label, repeatable = repeatable)
 
-    /** Number row, letter rows and the grave/ё key. */
-    fun rows(locale: KeyboardLocale): List<List<KeyboardKey>> = listOf(
-        listOf(
-            key(2, "1"), key(3, "2"), key(4, "3"), key(5, "4"), key(6, "5"),
-            key(7, "6"), key(8, "7"), key(9, "8"), key(10, "9"), key(11, "0"),
-            key(12, "-"), key(13, "="),
-        ),
-        when (locale) {
-            KeyboardLocale.EN -> listOf(
-                key(16, "q"), key(17, "w"), key(18, "e"), key(19, "r"),
-                key(20, "t"), key(21, "y"), key(22, "u"), key(23, "i"),
-                key(24, "o"), key(25, "p"), key(26, "["), key(27, "]"),
-            )
+    /** Codes shared by both layouts, in the order the labels appear. */
+    private val numberCodes = listOf(2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13)
+    private val numberLabels = listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "=")
+    private val topCodes = listOf(16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27)
+    private val homeCodes = listOf(30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40)
+    private val bottomCodes = listOf(43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53)
 
-            KeyboardLocale.RU -> listOf(
-                key(16, "й"), key(17, "ц"), key(18, "у"), key(19, "к"),
-                key(20, "е"), key(21, "н"), key(22, "г"), key(23, "ш"),
-                key(24, "щ"), key(25, "з"), key(26, "х"), key(27, "ъ"),
-            )
-        },
-        when (locale) {
-            KeyboardLocale.EN -> listOf(
-                key(30, "a"), key(31, "s"), key(32, "d"), key(33, "f"),
-                key(34, "g"), key(35, "h"), key(36, "j"), key(37, "k"),
-                key(38, "l"), key(39, ";"), key(40, "'"),
-            )
-
-            KeyboardLocale.RU -> listOf(
-                key(30, "ф"), key(31, "ы"), key(32, "в"), key(33, "а"),
-                key(34, "п"), key(35, "р"), key(36, "о"), key(37, "л"),
-                key(38, "д"), key(39, "ж"), key(40, "э"),
-            )
-        },
-        when (locale) {
-            KeyboardLocale.EN -> listOf(
-                key(44, "z"), key(45, "x"), key(46, "c"), key(47, "v"),
-                key(48, "b"), key(49, "n"), key(50, "m"), key(51, ","),
-                key(52, "."), key(53, "/"),
-            )
-
-            KeyboardLocale.RU -> listOf(
-                key(44, "я"), key(45, "ч"), key(46, "с"), key(47, "м"),
-                key(48, "и"), key(49, "т"), key(50, "ь"), key(51, "б"),
-                key(52, "ю"), key(53, "."),
-            )
-        },
+    /** One locale's letter labels for the three letter rows. */
+    private class LetterRows(
+        val top: List<String>,
+        val home: List<String>,
+        val bottom: List<String>,
     )
+
+    private val letters = mapOf(
+        KeyboardLocale.EN to LetterRows(
+            top = listOf("q", "w", "e", "r", "t", "y", "u", "i", "o", "p", "[", "]"),
+            home = listOf("a", "s", "d", "f", "g", "h", "j", "k", "l", ";", "'"),
+            bottom = listOf("\\", "z", "x", "c", "v", "b", "n", "m", ",", ".", "/"),
+        ),
+        KeyboardLocale.RU to LetterRows(
+            top = listOf("й", "ц", "у", "к", "е", "н", "г", "ш", "щ", "з", "х", "ъ"),
+            home = listOf("ф", "ы", "в", "а", "п", "р", "о", "л", "д", "ж", "э"),
+            bottom = listOf("\\", "я", "ч", "с", "м", "и", "т", "ь", "б", "ю", "."),
+        ),
+    )
+
+    private fun row(codes: List<Int>, labels: List<String>): List<KeyboardKey> =
+        codes.zip(labels) { code, label -> key(code, label) }
+
+    /** Number row and the three letter rows for [locale]. */
+    fun rows(locale: KeyboardLocale): List<List<KeyboardKey>> {
+        val table = letters.getValue(locale)
+        return listOf(
+            row(numberCodes, numberLabels),
+            row(topCodes, table.top),
+            row(homeCodes, table.home),
+            row(bottomCodes, table.bottom),
+        )
+    }
 
     /** The key left of `1`: backtick in EN, ё in RU. */
     fun grave(locale: KeyboardLocale): KeyboardKey = when (locale) {
