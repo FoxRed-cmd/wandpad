@@ -11,7 +11,12 @@
 //! are platform-independent and unit-tested everywhere. The real device
 //! writer in [`uinput`] is Linux-only.
 
+// The encoding and backend logic are platform-independent and unit-tested
+// everywhere, but reaching them requires the Linux-only `/dev/uinput` writer.
+// On other targets they are therefore unused from the library's perspective.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) mod backend;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) mod encoding;
 
 #[cfg(target_os = "linux")]
