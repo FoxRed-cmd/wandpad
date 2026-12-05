@@ -134,6 +134,48 @@ class ProtocolContractTest {
     }
 
     @Test
+    fun rejectedDecodeFailuresProduceAnErrorAndACloseDecision() {
+        val failures = listOf(
+            runCatching { Protocol.decode("""{"t":"hologram","beam":true}""") }.exceptionOrNull(),
+            runCatching { Protocol.decode("""{"t":"move"}""") }.exceptionOrNull(),
+            runCatching { Protocol.decode("not json") }.exceptionOrNull(),
+        )
+
+        for (failure in failures) {
+            val rejection = (failure as ProtocolError).toRejection()
+
+            assertEquals(CloseDecision.AFTER_ERROR, rejection.close)
+            assertTrue("error code must not be empty", rejection.error.code.isNotEmpty())
+            assertTrue("error message must not be empty", rejection.error.message.isNotEmpty())
+            assertTrue(
+                "error message decodes back",
+                Protocol.decode(Protocol.encode(rejection.error)) is ErrorMessage,
+            )
+        }
+    }
+
+    @Test
+    fun rejectedVersionMismatchProducesAnUpdateWandpadErrorAndACloseDecision() {
+        val mismatch = ProtocolVersion.negotiate(ProtocolVersion.CURRENT + 1) as Negotiation.Mismatch
+        val rejection = mismatch.toRejection()
+
+        assertEquals(CloseDecision.AFTER_ERROR, rejection.close)
+        assertEquals("version_mismatch", rejection.error.code)
+        assertTrue(
+            "error was: ${rejection.error.message}",
+            rejection.error.message.contains("update Wandpad"),
+        )
+        assertTrue(
+            "error was: ${rejection.error.message}",
+            rejection.error.message.contains((ProtocolVersion.CURRENT + 1).toString()),
+        )
+        assertTrue(
+            "error message decodes back",
+            Protocol.decode(Protocol.encode(rejection.error)) is ErrorMessage,
+        )
+    }
+
+    @Test
     fun unknownFieldsAreIgnoredSoNewFieldsDoNotBreakOldParsers() {
         val frame = """
             {

@@ -67,7 +67,7 @@ data class Hello(
     val version: String,
     val platform: String,
 ) : Message() {
-    override val type: String get() = "hello"
+    override val type: String get() = serializer().descriptor.serialName
 }
 
 /** H→C: the Host accepted `hello`. */
@@ -78,7 +78,7 @@ data class HelloOk(
     val version: String,
     @SerialName("text_full") val textFull: Boolean,
 ) : Message() {
-    override val type: String get() = "hello_ok"
+    override val type: String get() = serializer().descriptor.serialName
 }
 
 /** H→C: the Host asks the Client to prove the stored pairing secret. */
@@ -90,7 +90,7 @@ data class Challenge(
     val nonce: String,
     @SerialName("text_full") val textFull: Boolean,
 ) : Message() {
-    override val type: String get() = "challenge"
+    override val type: String get() = serializer().descriptor.serialName
 }
 
 /** C→H: one-time pairing token from the QR code. */
@@ -100,7 +100,7 @@ data class Pair(
     val token: String,
     @SerialName("client_name") val clientName: String,
 ) : Message() {
-    override val type: String get() = "pair"
+    override val type: String get() = serializer().descriptor.serialName
 }
 
 /** H→C: the outcome of a pairing attempt. */
@@ -113,7 +113,7 @@ data class PairResult(
     val capabilities: List<Capability>? = null,
     val reason: String? = null,
 ) : Message() {
-    override val type: String get() = "pair_result"
+    override val type: String get() = serializer().descriptor.serialName
 }
 
 /** C→H: the Client's HMAC answer to a `challenge`. */
@@ -123,7 +123,7 @@ data class Auth(
     @SerialName("pairing_id") val pairingId: String,
     val mac: String,
 ) : Message() {
-    override val type: String get() = "auth"
+    override val type: String get() = serializer().descriptor.serialName
 }
 
 /** H→C: the pairing secret matched. */
@@ -134,7 +134,7 @@ data class AuthOk(
     @SerialName("host_name") val hostName: String,
     @SerialName("text_full") val textFull: Boolean,
 ) : Message() {
-    override val type: String get() = "auth_ok"
+    override val type: String get() = serializer().descriptor.serialName
 }
 
 /** H→C: the pairing secret did not match. */
@@ -143,7 +143,7 @@ data class AuthOk(
 data class AuthFail(
     val reason: String,
 ) : Message() {
-    override val type: String get() = "auth_fail"
+    override val type: String get() = serializer().descriptor.serialName
 }
 
 /** C→H: relative pointer motion. Fractional and negative deltas are expected. */
@@ -153,7 +153,7 @@ data class Move(
     val dx: Double,
     val dy: Double,
 ) : Message() {
-    override val type: String get() = "move"
+    override val type: String get() = serializer().descriptor.serialName
 }
 
 /** C→H: a mouse button transition. */
@@ -163,7 +163,7 @@ data class Button(
     val b: MouseButton,
     val down: Boolean,
 ) : Message() {
-    override val type: String get() = "button"
+    override val type: String get() = serializer().descriptor.serialName
 }
 
 /** C→H: relative scroll motion. */
@@ -174,7 +174,7 @@ data class Scroll(
     val dy: Double,
     val finish: Boolean,
 ) : Message() {
-    override val type: String get() = "scroll"
+    override val type: String get() = serializer().descriptor.serialName
 }
 
 /** C→H: an evdev-style key transition. */
@@ -184,7 +184,7 @@ data class Key(
     val code: Int,
     val down: Boolean,
 ) : Message() {
-    override val type: String get() = "key"
+    override val type: String get() = serializer().descriptor.serialName
 }
 
 /** C→H: a UTF-8 string to type on the Host. */
@@ -193,7 +193,7 @@ data class Key(
 data class Text(
     val text: String,
 ) : Message() {
-    override val type: String get() = "text"
+    override val type: String get() = serializer().descriptor.serialName
 }
 
 /** C→H: a media key press. */
@@ -202,7 +202,7 @@ data class Text(
 data class Media(
     val action: MediaAction,
 ) : Message() {
-    override val type: String get() = "media"
+    override val type: String get() = serializer().descriptor.serialName
 }
 
 /** C→H: heartbeat request. */
@@ -212,7 +212,7 @@ data class Ping(
     val id: Long,
     val ts: Long,
 ) : Message() {
-    override val type: String get() = "ping"
+    override val type: String get() = serializer().descriptor.serialName
 }
 
 /** H→C: heartbeat answer. */
@@ -222,7 +222,7 @@ data class Pong(
     val id: Long,
     val ts: Long,
 ) : Message() {
-    override val type: String get() = "pong"
+    override val type: String get() = serializer().descriptor.serialName
 }
 
 /** C→H: ask to take over an occupied Host. */
@@ -231,7 +231,7 @@ data class Pong(
 data class Takeover(
     val request: Boolean,
 ) : Message() {
-    override val type: String get() = "takeover"
+    override val type: String get() = serializer().descriptor.serialName
 }
 
 /** H→C: another Client took the Session over. */
@@ -240,7 +240,7 @@ data class Takeover(
 data class Evicted(
     val reason: String,
 ) : Message() {
-    override val type: String get() = "evicted"
+    override val type: String get() = serializer().descriptor.serialName
 }
 
 /** H→C: the Host already has a Session. */
@@ -249,7 +249,7 @@ data class Evicted(
 data class Busy(
     val reason: String,
 ) : Message() {
-    override val type: String get() = "busy"
+    override val type: String get() = serializer().descriptor.serialName
 }
 
 /** Either direction: a protocol-level failure. */
@@ -259,7 +259,7 @@ data class ErrorMessage(
     val code: String,
     val message: String,
 ) : Message() {
-    override val type: String get() = "error"
+    override val type: String get() = serializer().descriptor.serialName
 }
 
 /** Either direction: an orderly Session end. */
@@ -269,5 +269,5 @@ data class Bye(
     val code: String,
     val message: String,
 ) : Message() {
-    override val type: String get() = "bye"
+    override val type: String get() = serializer().descriptor.serialName
 }

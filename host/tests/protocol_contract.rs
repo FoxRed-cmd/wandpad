@@ -4,7 +4,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use serde_json::{Value, json};
-use wandpad::proto::{self, Message, PROTO_VERSION, ProtocolError};
+use wandpad::proto::{self, CloseDecision, Message, PROTO_VERSION, ProtocolError, Rejection};
 
 fn protocol_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../protocol")
@@ -136,14 +136,56 @@ fn protocol_failures_produce_valid_error_messages() {
         assert!(!error.code.is_empty(), "error code must not be empty");
         assert!(!error.message.is_empty(), "error message must not be empty");
 
-        let frame = Message::Error(error)
-            .encode()
-            .expect("error message encodes");
+        let frame = Message::Error(error).encode();
         assert!(
             matches!(proto::decode(&frame), Ok(Message::Error(_))),
             "error message decodes back: {frame}"
         );
     }
+}
+
+#[test]
+fn rejected_decode_failures_produce_an_error_and_a_close_decision() {
+    let failures = [
+        proto::decode(r#"{"t":"hologram","beam":true}"#).expect_err("unknown type"),
+        proto::decode(r#"{"t":"move"}"#).expect_err("malformed move"),
+        proto::decode("not json").expect_err("malformed envelope"),
+    ];
+
+    for failure in failures {
+        let rejection = Rejection::from(failure);
+        assert_eq!(rejection.close, CloseDecision::AfterError);
+        assert!(!rejection.error.code.is_empty());
+        assert!(!rejection.error.message.is_empty());
+
+        let frame = Message::Error(rejection.error).encode();
+        assert!(matches!(proto::decode(&frame), Ok(Message::Error(_))));
+    }
+}
+
+#[test]
+fn a_different_major_produces_an_update_wandpad_error_and_a_close_decision() {
+    let mismatch = proto::negotiate_version(PROTO_VERSION + 1).expect_err("major mismatch");
+    let rejection = Rejection::from(mismatch);
+
+    assert_eq!(rejection.close, CloseDecision::AfterError);
+    assert_eq!(rejection.error.code, "version_mismatch");
+    assert!(
+        rejection.error.message.contains("update Wandpad"),
+        "error was: {}",
+        rejection.error.message
+    );
+    assert!(
+        rejection
+            .error
+            .message
+            .contains(&(PROTO_VERSION + 1).to_string()),
+        "error was: {}",
+        rejection.error.message
+    );
+
+    let frame = Message::Error(rejection.error).encode();
+    assert!(matches!(proto::decode(&frame), Ok(Message::Error(_))));
 }
 
 #[test]
@@ -171,9 +213,7 @@ fn every_fixture_round_trips_through_typed_messages() {
 
         let message =
             proto::decode(&text).unwrap_or_else(|error| panic!("{name} decodes: {error}"));
-        let encoded = message
-            .encode()
-            .unwrap_or_else(|error| panic!("{name} encodes: {error}"));
+        let encoded = message.encode();
         let encoded_value: Value = serde_json::from_str(&encoded)
             .unwrap_or_else(|error| panic!("{name} re-encodes as JSON: {error}"));
 

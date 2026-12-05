@@ -13,7 +13,7 @@ sealed interface Negotiation {
     }
 }
 
-/** Version-major negotiation for `hello`. Detection only; closing is #4's job. */
+/** Version-major negotiation for `hello`. A mismatch carries an explicit close decision. */
 object ProtocolVersion {
     /** The protocol major version this build speaks. */
     const val CURRENT: Int = PROTO_VERSION

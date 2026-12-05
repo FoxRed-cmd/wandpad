@@ -13,31 +13,44 @@ use serde::{Deserialize, Serialize};
 /// The protocol major version this build speaks.
 pub const PROTO_VERSION: u16 = 1;
 
-/// Every message type in protocol 1, in the order used by
-/// `protocol/messages.json`.
-pub const MESSAGE_TYPES: &[&str] = &[
-    "auth",
-    "auth_fail",
-    "auth_ok",
-    "busy",
-    "button",
-    "bye",
-    "challenge",
-    "error",
-    "evicted",
-    "hello",
-    "hello_ok",
-    "key",
-    "media",
-    "move",
-    "pair",
-    "pair_result",
-    "ping",
-    "pong",
-    "scroll",
-    "takeover",
-    "text",
-];
+/// Define the wire message enum, its type-name list and its type lookup from a
+/// single declaration. Adding a message means adding one line to the invocation
+/// below; the enum variant, `MESSAGE_TYPES` and `type_name` all follow.
+macro_rules! message_enum {
+    ($($variant:ident($payload:ty) => $name:literal),* $(,)?) => {
+        /// Every message type in protocol 1, in the order used by
+        /// `protocol/messages.json`.
+        pub const MESSAGE_TYPES: &[&str] = &[$($name),*];
+
+        /// One protocol 1 wire message.
+        #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+        #[serde(tag = "t")]
+        pub enum Message {
+            $(
+                #[serde(rename = $name)]
+                $variant($payload),
+            )*
+        }
+
+        impl Message {
+            /// The wire `t` value for this message.
+            pub fn type_name(&self) -> &'static str {
+                match self {
+                    $(Self::$variant(_) => $name,)*
+                }
+            }
+
+            /// Encode this message as one JSON text frame.
+            ///
+            /// These plain data models can always be serialised; the call
+            /// cannot fail in practice.
+            pub fn encode(&self) -> String {
+                serde_json::to_string(self)
+                    .expect("protocol messages always serialise as JSON")
+            }
+        }
+    };
+}
 
 /// A capability granted to a Pairing (spec section 4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -224,65 +237,28 @@ pub struct Bye {
     pub message: String,
 }
 
-/// One protocol 1 wire message.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "t", rename_all = "snake_case")]
-pub enum Message {
-    Auth(Auth),
-    AuthFail(AuthFail),
-    AuthOk(AuthOk),
-    Busy(Busy),
-    Button(Button),
-    Bye(Bye),
-    Challenge(Challenge),
-    Error(Error),
-    Evicted(Evicted),
-    Hello(Hello),
-    HelloOk(HelloOk),
-    Key(Key),
-    Media(Media),
-    Move(Move),
-    Pair(Pair),
-    PairResult(PairResult),
-    Ping(Ping),
-    Pong(Pong),
-    Scroll(Scroll),
-    Takeover(Takeover),
-    Text(Text),
-}
-
-impl Message {
-    /// The wire `t` value for this message.
-    pub fn type_name(&self) -> &'static str {
-        match self {
-            Self::Auth(_) => "auth",
-            Self::AuthFail(_) => "auth_fail",
-            Self::AuthOk(_) => "auth_ok",
-            Self::Busy(_) => "busy",
-            Self::Button(_) => "button",
-            Self::Bye(_) => "bye",
-            Self::Challenge(_) => "challenge",
-            Self::Error(_) => "error",
-            Self::Evicted(_) => "evicted",
-            Self::Hello(_) => "hello",
-            Self::HelloOk(_) => "hello_ok",
-            Self::Key(_) => "key",
-            Self::Media(_) => "media",
-            Self::Move(_) => "move",
-            Self::Pair(_) => "pair",
-            Self::PairResult(_) => "pair_result",
-            Self::Ping(_) => "ping",
-            Self::Pong(_) => "pong",
-            Self::Scroll(_) => "scroll",
-            Self::Takeover(_) => "takeover",
-            Self::Text(_) => "text",
-        }
-    }
-
-    /// Encode this message as one JSON text frame.
-    pub fn encode(&self) -> Result<String, ProtocolError> {
-        serde_json::to_string(self).map_err(|error| ProtocolError::Serialization(error.to_string()))
-    }
+message_enum! {
+    Auth(Auth) => "auth",
+    AuthFail(AuthFail) => "auth_fail",
+    AuthOk(AuthOk) => "auth_ok",
+    Busy(Busy) => "busy",
+    Button(Button) => "button",
+    Bye(Bye) => "bye",
+    Challenge(Challenge) => "challenge",
+    Error(Error) => "error",
+    Evicted(Evicted) => "evicted",
+    Hello(Hello) => "hello",
+    HelloOk(HelloOk) => "hello_ok",
+    Key(Key) => "key",
+    Media(Media) => "media",
+    Move(Move) => "move",
+    Pair(Pair) => "pair",
+    PairResult(PairResult) => "pair_result",
+    Ping(Ping) => "ping",
+    Pong(Pong) => "pong",
+    Scroll(Scroll) => "scroll",
+    Takeover(Takeover) => "takeover",
+    Text(Text) => "text",
 }
 
 /// Decode one JSON text frame into a typed message.
@@ -339,7 +315,8 @@ impl std::error::Error for VersionMismatch {}
 
 /// Negotiate the protocol major from a peer's `hello`.
 ///
-/// Detection only: closing the connection is the Session loop's job.
+/// A mismatch carries an explicit close decision; the transport sends the
+/// error and closes the connection.
 pub fn negotiate_version(theirs: u16) -> Result<(), VersionMismatch> {
     if theirs == PROTO_VERSION {
         Ok(())
@@ -351,7 +328,7 @@ pub fn negotiate_version(theirs: u16) -> Result<(), VersionMismatch> {
     }
 }
 
-/// A decoding or encoding failure.
+/// A decoding failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProtocolError {
     /// The frame was not the expected JSON envelope or a known message was
@@ -359,9 +336,6 @@ pub enum ProtocolError {
     MalformedEnvelope(String),
     /// The envelope named a message type this build does not implement.
     UnknownMessageType(String),
-    /// A message could not be serialised. This indicates a bug in the models,
-    /// not bad input.
-    Serialization(String),
 }
 
 impl ProtocolError {
@@ -376,10 +350,6 @@ impl ProtocolError {
                 code: "unknown_type".to_owned(),
                 message: format!("unknown message type: {type_name}"),
             },
-            Self::Serialization(reason) => Error {
-                code: "internal".to_owned(),
-                message: format!("serialisation failed: {reason}"),
-            },
         }
     }
 }
@@ -391,9 +361,49 @@ impl fmt::Display for ProtocolError {
             Self::UnknownMessageType(type_name) => {
                 write!(formatter, "unknown message type: {type_name}")
             }
-            Self::Serialization(reason) => write!(formatter, "serialisation failed: {reason}"),
         }
     }
 }
 
 impl std::error::Error for ProtocolError {}
+
+/// What the transport must do after the protocol boundary rejects a frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseDecision {
+    /// Send the accompanying `error` frame, then close the connection.
+    AfterError,
+}
+
+/// A rejected frame as the protocol boundary reports it: the wire `error` to
+/// send and the explicit decision to close the connection afterwards.
+///
+/// The protocol layer only makes the decision; the transport performs the
+/// send and the close.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rejection {
+    /// The wire `error` frame to send to the peer.
+    pub error: Error,
+    /// The transport must send [`Rejection::error`] and then close.
+    pub close: CloseDecision,
+}
+
+impl From<ProtocolError> for Rejection {
+    fn from(failure: ProtocolError) -> Self {
+        Self {
+            error: failure.to_error_message(),
+            close: CloseDecision::AfterError,
+        }
+    }
+}
+
+impl From<VersionMismatch> for Rejection {
+    fn from(mismatch: VersionMismatch) -> Self {
+        Self {
+            error: Error {
+                code: "version_mismatch".to_owned(),
+                message: mismatch.reason(),
+            },
+            close: CloseDecision::AfterError,
+        }
+    }
+}

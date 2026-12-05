@@ -9,9 +9,16 @@ every fixture through the typed models — so a fixture cannot be silently
 dropped, renamed or given a field one side cannot parse.
 
 Both sides ignore unknown fields, so adding a field is backward compatible.
-An unknown message type is reported as a typed error and can be answered with
-the wire `error` message; it never panics. `hello.json` is the source of truth
-for the protocol major: `proto: 1`. A different major is a negotiation failure
-whose reason tells the user to update Wandpad.
+`hello.json` is the source of truth for the protocol major: `proto: 1`.
+
+`nonce` belongs to `challenge` only. `hello_ok` carries the host name, version
+and `text_full`; `challenge` adds the `nonce` the Client signs. The spec table
+groups those payloads, but the fixtures and typed models are the precise shape.
+
+A rejected frame is handled at the protocol boundary, not by the parser. An
+unknown message type or malformed envelope yields a typed decode error; a
+different major yields a version mismatch. The protocol layer turns either into
+the wire `error` message plus an explicit "close the connection" decision. The
+transport (ticket #4) sends the error and performs the close. Nothing panics.
 
 One fixture per `t` value. These are examples, not test vectors for every field.
