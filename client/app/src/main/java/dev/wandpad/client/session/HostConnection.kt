@@ -127,6 +127,9 @@ class HostConnection(
             version = hello.version,
             textFull = hello.textFull,
             rttMs = rttMs,
+            // An older Host sends no capabilities. Treat that as mouse-only:
+            // never emit a key the Host may reject while still scrolling.
+            capabilities = hello.capabilities?.toSet() ?: emptySet(),
         )
     }
 

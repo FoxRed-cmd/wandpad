@@ -1,8 +1,10 @@
 package dev.wandpad.client.session
 
 import dev.wandpad.client.pad.PadCommand
+import dev.wandpad.client.pad.PadGesture
 import dev.wandpad.client.protocol.Button
 import dev.wandpad.client.protocol.Hello
+import dev.wandpad.client.protocol.Key
 import dev.wandpad.client.protocol.Message
 import dev.wandpad.client.protocol.MouseButton
 import dev.wandpad.client.protocol.Move
@@ -51,6 +53,17 @@ class SessionMessagesTest {
         assertEquals(0.5, json.getValue("dx").jsonPrimitive.double, 0.0001)
         assertEquals(-2.0, json.getValue("dy").jsonPrimitive.double, 0.0001)
         assertEquals("true", json.getValue("finish").jsonPrimitive.content)
+    }
+
+    @Test
+    fun aPadKeyBecomesAProtocolKeyTransition() {
+        val message = PadCommand.Key(PadGesture.KEY_LEFTCTRL, down = true).toMessage()
+
+        assertTrue(message is Key)
+        val json = fields(message)
+        assertEquals("key", json.getValue("t").jsonPrimitive.content)
+        assertEquals("29", json.getValue("code").jsonPrimitive.content)
+        assertEquals("true", json.getValue("down").jsonPrimitive.content)
     }
 
     @Test

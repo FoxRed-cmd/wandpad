@@ -16,7 +16,9 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -30,27 +32,34 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import dev.wandpad.client.pad.PadCommand
+import dev.wandpad.client.pad.PadPreferences
+import dev.wandpad.client.pad.PadSettings
 import dev.wandpad.client.pad.PadView
+import dev.wandpad.client.protocol.Capability
 import dev.wandpad.client.session.HostAddress
 import dev.wandpad.client.session.HostSettings
 import dev.wandpad.client.session.SessionService
 import dev.wandpad.client.session.SessionState
+import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
     private var sessionBinder by mutableStateOf<SessionService.LocalBinder?>(null)
@@ -148,6 +157,9 @@ fun SessionScreen(
     }
     var address by rememberSaveable { mutableStateOf(initialAddress) }
     var invalidAddress by rememberSaveable { mutableStateOf(false) }
+    val context = LocalContext.current
+    val padSettings = remember(context) { PadSettings.from(context) }
+    var padPreferences by remember { mutableStateOf(padSettings.load()) }
 
     Column(
         modifier = modifier
@@ -157,10 +169,16 @@ fun SessionScreen(
         StatusRow(state)
         when (state) {
             is SessionState.Connected -> PadSurface(
+                preferences = padPreferences,
+                keyboardAvailable = Capability.KEYBOARD in state.capabilities,
+                onPreferencesChange = { updated ->
+                    padPreferences = updated
+                    padSettings.save(updated)
+                },
+                onCommand = { binder?.send(it) },
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
-                onCommand = { binder?.send(it) },
             )
 
             is SessionState.Connecting -> Centered {
@@ -267,21 +285,110 @@ private fun StatusRow(state: SessionState) {
 
 @Composable
 private fun PadSurface(
+    preferences: PadPreferences,
+    keyboardAvailable: Boolean,
+    onPreferencesChange: (PadPreferences) -> Unit,
     onCommand: (PadCommand) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    Box(
-        modifier = modifier
-            .clip(RoundedCornerShape(24.dp))
-            .background(MaterialTheme.colorScheme.surfaceVariant),
+    Column(modifier = modifier) {
+        PadControls(preferences = preferences, onPreferencesChange = onPreferencesChange)
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(24.dp))
+                .background(MaterialTheme.colorScheme.surfaceVariant),
+        ) {
+            AndroidView(
+                factory = { context ->
+                    PadView(context).also { view ->
+                        view.updatePreferences(preferences)
+                        view.pinchEnabled = keyboardAvailable
+                        view.onCommand = onCommand
+                    }
+                },
+                update = { view ->
+                    view.updatePreferences(preferences)
+                    view.pinchEnabled = keyboardAvailable
+                    view.onCommand = onCommand
+                },
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+    }
+}
+
+@Composable
+private fun PadControls(
+    preferences: PadPreferences,
+    onPreferencesChange: (PadPreferences) -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
     ) {
-        AndroidView(
-            factory = { context ->
-                PadView(context).also { view -> view.onCommand = onCommand }
-            },
-            update = { view -> view.onCommand = onCommand },
-            modifier = Modifier.fillMaxSize(),
+        TextButton(
+            onClick = { onPreferencesChange(preferences.withSensitivityDelta(-1)) },
+            contentPadding = PaddingValues(horizontal = 4.dp),
+        ) {
+            Text(stringResource(R.string.pad_sensitivity_decrease))
+        }
+        Text(
+            text = stringResource(
+                R.string.pad_sensitivity,
+                (preferences.sensitivity * 100).roundToInt(),
+            ),
+            style = MaterialTheme.typography.bodySmall,
         )
+        TextButton(
+            onClick = { onPreferencesChange(preferences.withSensitivityDelta(1)) },
+            contentPadding = PaddingValues(horizontal = 4.dp),
+        ) {
+            Text(stringResource(R.string.pad_sensitivity_increase))
+        }
+        Spacer(Modifier.weight(1f))
+        TextButton(
+            onClick = {
+                onPreferencesChange(
+                    preferences.copy(hapticsEnabled = !preferences.hapticsEnabled),
+                )
+            },
+            contentPadding = PaddingValues(horizontal = 4.dp),
+        ) {
+            Text(
+                stringResource(
+                    if (preferences.hapticsEnabled) {
+                        R.string.pad_haptics_on
+                    } else {
+                        R.string.pad_haptics_off
+                    },
+                ),
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
+        TextButton(
+            onClick = {
+                onPreferencesChange(
+                    preferences.copy(inertiaEnabled = !preferences.inertiaEnabled),
+                )
+            },
+            contentPadding = PaddingValues(horizontal = 4.dp),
+        ) {
+            Text(
+                stringResource(
+                    if (preferences.inertiaEnabled) {
+                        R.string.pad_inertia_on
+                    } else {
+                        R.string.pad_inertia_off
+                    },
+                ),
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
     }
 }
 

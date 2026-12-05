@@ -77,6 +77,11 @@ data class HelloOk(
     @SerialName("host_name") val hostName: String,
     val version: String,
     @SerialName("text_full") val textFull: Boolean,
+    /**
+     * What the Host's chosen input backend can inject. Absent from older
+     * Hosts; the Client then assumes mouse-only, which disables pinch.
+     */
+    val capabilities: List<Capability>? = null,
 ) : Message() {
     override val type: String get() = serializer().descriptor.serialName
 }
