@@ -1,8 +1,10 @@
-//! The native Host window: status, Pair placeholder, Clients, Settings, About.
+//! The native Host window: status, Pair (QR + code + Allow/Deny), Clients,
+//! Settings, About.
 //!
-//! The window is deliberately a shell. Pairing, tray, the real Input backends
-//! and autostart wiring arrive in later slices; this module owns the surface
-//! and the close-hides / Quit-stops behaviour from `docs/spec.md` §3 and §8.
+//! The window is deliberately a shell around the real Host modules. This
+//! module owns the surface and the close-hides / Quit-stops behaviour from
+//! `docs/spec.md` §3 and §8. The QR is painted directly as egui rectangles, so
+//! there is no local web surface and no image file to leak.
 //!
 //! Rendering is not unit-tested (egui is immediate mode); the pure window
 //! model, the shared show/quit state machine and the bundled font's Cyrillic
@@ -11,13 +13,14 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 
 use crate::config::Config;
+use crate::input::Capabilities;
 use crate::net::DisconnectHandle;
-use crate::proto::Capability;
+use crate::pairing::{self, PairingManager};
 use crate::single_instance::Control;
 use crate::status::{StatusHandle, session_summary};
 
@@ -39,16 +42,6 @@ fn full_text_label(text_full: bool) -> &'static str {
         "unavailable — only layout-mapped keycodes can be typed"
     }
 }
-
-/// A Pairing's display model. Empty until Pairing (#8) populates it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PairedClient {
-    /// The name the Client chose while pairing.
-    pub name: String,
-    /// The granted capabilities.
-    pub capabilities: Vec<Capability>,
-}
-
 /// The pure part of the window: visible vs. quit.
 ///
 /// Closing the window hides it; only Quit asks the process to stop. Keeping
@@ -110,6 +103,10 @@ pub struct Startup {
     pub status: StatusHandle,
     pub disconnects: DisconnectHandle,
     pub control: Arc<Control>,
+    /// Pairing offers, persisted Pairings and the live request.
+    pub pairing: Arc<PairingManager>,
+    /// What the chosen input backend can inject; the default grant.
+    pub capabilities: Capabilities,
     /// The `--port` value for this run, if it differs from the saved config.
     pub port_override: Option<u16>,
 }
@@ -169,6 +166,43 @@ fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
+/// Paint a QR code as black/white modules; no image file or web surface.
+fn draw_qr(ui: &mut egui::Ui, data: &str) -> bool {
+    let Ok(code) = qrcode::QrCode::new(data.as_bytes()) else {
+        ui.colored_label(
+            egui::Color32::LIGHT_RED,
+            "The pairing URL is too long for a QR code.",
+        );
+        return false;
+    };
+    let colors = code.to_colors();
+    let width = code.width();
+    let side = (ui.available_width() - 8.0).clamp(160.0, 300.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 0.0, egui::Color32::WHITE);
+
+    // The QR specification asks for a four-module quiet zone.
+    let quiet = 4usize;
+    let total = (width + quiet * 2) as f32;
+    let unit = side / total;
+    for (index, color) in colors.iter().enumerate() {
+        if *color != qrcode::Color::Dark {
+            continue;
+        }
+        let row = index / width;
+        let column = index % width;
+        let min =
+            rect.min + egui::vec2((column + quiet) as f32 * unit, (row + quiet) as f32 * unit);
+        painter.rect_filled(
+            egui::Rect::from_min_size(min, egui::vec2(unit, unit)),
+            0.0,
+            egui::Color32::BLACK,
+        );
+    }
+    true
+}
+
 struct UiShell {
     config: Config,
     /// The last settings successfully written, used to detect real changes.
@@ -183,7 +217,9 @@ struct UiShell {
     about_open: bool,
     focus_pending: bool,
     settings_error: Option<String>,
-    clients: Vec<PairedClient>,
+    pairing_error: Option<String>,
+    pairing: Arc<PairingManager>,
+    capabilities: Capabilities,
     port_override: Option<u16>,
 }
 
@@ -202,7 +238,9 @@ impl UiShell {
             about_open: false,
             focus_pending: false,
             settings_error: None,
-            clients: Vec::new(),
+            pairing_error: None,
+            pairing: startup.pairing,
+            capabilities: startup.capabilities,
             port_override: startup.port_override,
         }
     }
@@ -324,27 +362,123 @@ impl UiShell {
     fn pair_page(&mut self, ui: &mut egui::Ui) {
         ui.heading("Pair");
         ui.add_space(4.0);
-        ui.label("Pairing is not available in this build yet.");
-        ui.label("This page will show the QR code, the 6-digit code and Allow/Deny in #8.");
+        let now = Instant::now();
+
+        if let Some(pending) = self.pairing.pending() {
+            ui.group(|ui| {
+                ui.strong(format!("{} wants to pair", pending.client_name));
+                ui.label(format!("Request from {}", pending.remote));
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Allow").clicked() {
+                        let capabilities = pairing::from_input_capabilities(self.capabilities);
+                        match self.pairing.approve(&pending.id, capabilities, now) {
+                            Ok(_) => self.pairing_error = None,
+                            Err(error) => self.pairing_error = Some(error.to_string()),
+                        }
+                    }
+                    if ui.button("Deny").clicked() {
+                        self.pairing
+                            .deny(&pending.id, "the Host denied the pairing request");
+                        self.pairing_error = None;
+                    }
+                });
+                ui.label(
+                    "Only allow a phone you are holding. Approval stores this Client's secret.",
+                );
+            });
+            if let Some(error) = &self.pairing_error {
+                ui.colored_label(egui::Color32::LIGHT_RED, error);
+            }
+            ui.add_space(8.0);
+            ui.label("An offer expires after 120 seconds.");
+            return;
+        }
+
+        if let Some(offer) = self.pairing.current_pairing(now) {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    draw_qr(ui, &offer.uri);
+                });
+                ui.vertical(|ui| {
+                    ui.label("Scan this code with the Wandpad Client.");
+                    ui.add_space(8.0);
+                    ui.label("Or enter manually:");
+                    ui.monospace(format!("{}:{}", offer.host, offer.port));
+                    ui.add_space(4.0);
+                    ui.monospace(egui::RichText::new(offer.code_display()).size(28.0));
+                    let remaining = offer.remaining_secs(now);
+                    ui.label(format!("Expires in {remaining} s"));
+                    ui.add_space(8.0);
+                    if ui.button("New code").clicked() {
+                        self.pairing.start_pairing(now);
+                        self.pairing_error = None;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.pairing.cancel_pairing();
+                    }
+                });
+            });
+            if let Some(error) = &self.pairing_error {
+                ui.colored_label(egui::Color32::LIGHT_RED, error);
+            }
+            return;
+        }
+
+        let advertisement = self.pairing.advertisement();
+        ui.label(format!(
+            "Manual path: connect to {}:{} on the Client.",
+            advertisement.host, advertisement.port
+        ));
+        ui.add_space(8.0);
+        ui.label("Create a one-time code, then scan it with the Client.");
+        ui.add_space(8.0);
+        if ui.button("Create 6-digit code").clicked() {
+            self.pairing.start_pairing(now);
+            self.pairing_error = None;
+        }
+        ui.add_space(12.0);
+        ui.label(
+            "The QR carries the Host address, port, fingerprint and a one-time token. \
+             The 6-digit code is for the manual path when the camera is unavailable.",
+        );
     }
 
     fn clients_page(&mut self, ui: &mut egui::Ui) {
         ui.heading("Paired Clients");
         ui.add_space(4.0);
-        if self.clients.is_empty() {
+        let pairings = self.pairing.pairings();
+        if pairings.is_empty() {
             ui.label("No paired Clients yet.");
             ui.label("A Client appears here after it is paired from the Pair page.");
             return;
         }
-        for client in &self.clients {
+        for client in pairings {
             ui.group(|ui| {
-                ui.strong(&client.name);
+                ui.strong(&client.client_name);
+                ui.label(egui::RichText::new(&client.pairing_id).monospace().small());
                 ui.horizontal(|ui| {
                     for capability in &client.capabilities {
                         ui.small(capability.label());
                     }
                 });
+                if ui.button("Revoke").clicked() {
+                    match self.pairing.revoke(&client.pairing_id) {
+                        Ok(true) => {
+                            // The revocation broadcast ends only this Pairing's
+                            // live Session with its own close reason.
+                            self.pairing_error = None;
+                        }
+                        Ok(false) => {
+                            self.pairing_error = Some("the pairing was already gone".to_owned());
+                        }
+                        Err(error) => self.pairing_error = Some(error.to_string()),
+                    }
+                }
             });
+        }
+        if let Some(error) = &self.pairing_error {
+            ui.colored_label(egui::Color32::LIGHT_RED, error);
         }
     }
 
@@ -599,13 +733,11 @@ mod tests {
     }
 
     #[test]
-    fn paired_client_model_keeps_capabilities() {
-        let client = PairedClient {
-            name: "Phone".to_owned(),
-            capabilities: vec![Capability::Mouse, Capability::Keyboard],
-        };
+    fn capabilities_have_short_labels_for_the_clients_list() {
+        use crate::proto::Capability;
 
-        assert_eq!(client.capabilities[0].label(), "mouse");
-        assert_eq!(client.capabilities[1].label(), "keyboard");
+        assert_eq!(Capability::Mouse.label(), "mouse");
+        assert_eq!(Capability::Keyboard.label(), "keyboard");
+        assert_eq!(Capability::Media.label(), "media");
     }
 }

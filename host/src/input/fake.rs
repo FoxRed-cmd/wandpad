@@ -44,6 +44,15 @@ impl FakeBackend {
         }
     }
 
+    /// A recording backend that reports exactly `capabilities`.
+    pub fn with_capabilities(capabilities: Capabilities) -> Self {
+        Self {
+            commands: Some(Mutex::new(Vec::new())),
+            capabilities,
+            gate: Gate::default(),
+        }
+    }
+
     /// A snapshot of the ordered Command stream.
     pub fn commands(&self) -> Vec<Command> {
         self.commands

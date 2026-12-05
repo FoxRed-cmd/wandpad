@@ -8,28 +8,30 @@
 use std::error::Error as StdError;
 use std::future::Future;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::Router;
-use axum::extract::State;
 use axum::extract::ws::{CloseFrame, Message as WsMessage, WebSocket, WebSocketUpgrade};
+use axum::extract::{ConnectInfo, State};
 use axum::response::Response;
 use axum::routing::any;
-use axum::serve::Listener;
+use axum::serve::{Listener, ListenerExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, broadcast};
-use tokio::task::JoinSet;
-use tokio::time::{MissedTickBehavior, timeout};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast};
+use tokio::task::{JoinHandle, JoinSet};
+use tokio::time::{MissedTickBehavior, sleep_until, timeout};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 use tungstenite::error::Error as TungsteniteError;
 
+use crate::auth::{AuthStep, ConnectionAuth};
 use crate::config::DEFAULT_PORT;
 use crate::identity::HostIdentity;
 use crate::input::{self, InputBackend};
 use crate::latency::LatencyRecorder;
+use crate::pairing::{PairDecision, PairingManager};
 use crate::proto::{self, error_code};
 use crate::session::{CommandQueueHandle, Session, SessionConfig, Step};
 use crate::status::StatusHandle;
@@ -45,6 +47,9 @@ struct AppState {
     config: SessionConfig,
     status: StatusHandle,
     disconnect: broadcast::Sender<()>,
+    pairing: Arc<PairingManager>,
+    /// One Session at a time; takeover is a later slice.
+    session_slots: Arc<Semaphore>,
 }
 
 /// Asks every live Session to end, releasing held input through the normal
@@ -69,6 +74,7 @@ pub struct Server {
     config: SessionConfig,
     status: StatusHandle,
     disconnect: broadcast::Sender<()>,
+    pairing: Arc<PairingManager>,
 }
 
 impl Server {
@@ -78,9 +84,10 @@ impl Server {
         backend: Arc<dyn InputBackend>,
         config: SessionConfig,
         identity: HostIdentity,
+        pairing: Arc<PairingManager>,
     ) -> io::Result<Self> {
         let status = StatusHandle::new(DEFAULT_PORT, config.text_full);
-        Self::bind_with_status(address, backend, config, status, identity).await
+        Self::bind_with_status(address, backend, config, status, identity, pairing).await
     }
 
     /// Bind the TLS WebSocket endpoint and publish its state through `status`.
@@ -90,16 +97,17 @@ impl Server {
         mut config: SessionConfig,
         status: StatusHandle,
         identity: HostIdentity,
+        pairing: Arc<PairingManager>,
     ) -> io::Result<Self> {
+        // The Client needs to know what this backend can inject before it
+        // chooses gestures (a mouse-only Host must not receive a pinch key).
+        config.capabilities = backend.capabilities();
         let acceptor = TlsAcceptor::from(
             identity
                 .server_config()
                 .map_err(|error| io::Error::other(error.to_string()))?,
         );
         status.set_identity_fingerprint(identity.fingerprint());
-        // The Client needs to know what this backend can inject before it
-        // chooses gestures (a mouse-only Host must not receive a pinch key).
-        config.capabilities = backend.capabilities();
         let listener = TcpListener::bind(address).await?;
         let address = listener.local_addr()?;
         status.set_listening(address.port());
@@ -111,6 +119,7 @@ impl Server {
             config,
             status,
             disconnect,
+            pairing,
         })
     }
 
@@ -137,18 +146,26 @@ impl Server {
             config: self.config,
             status: self.status,
             disconnect: self.disconnect,
+            pairing: self.pairing,
+            session_slots: Arc::new(Semaphore::new(1)),
         };
         let app = Router::new().route("/", any(ws_handler)).with_state(state);
+        // `tap_io` is the axum-supported way for a custom Listener to feed the
+        // peer address into `ConnectInfo`; the closure itself does nothing.
         let listener = TlsListener {
             inner: self.listener,
             acceptor: self.acceptor,
             permits: Arc::new(Semaphore::new(MAX_IN_FLIGHT_HANDSHAKES)),
             pending: JoinSet::new(),
-        };
+        }
+        .tap_io(|_| {});
 
-        let result = axum::serve(listener, app)
-            .with_graceful_shutdown(shutdown)
-            .await;
+        let result = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(shutdown)
+        .await;
         status.set_stopped();
         result
     }
@@ -246,7 +263,11 @@ impl Listener for TlsListener {
     }
 }
 
-async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {
+async fn ws_handler(
+    ws: WebSocketUpgrade,
+    State(state): State<AppState>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+) -> Response {
     // Two tiers. A message above `message_limit` is read in full and then
     // rejected with a readable `error`; that is why the per-frame ceiling is
     // higher, so a single oversize frame never fails before the payload has
@@ -262,7 +283,7 @@ async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> Resp
 
     ws.max_message_size(message_limit)
         .max_frame_size(frame_limit)
-        .on_upgrade(move |socket| handle_socket(socket, state))
+        .on_upgrade(move |socket| handle_socket(socket, state, remote.ip()))
 }
 
 /// How a Session ends, decided by the reader loop and acted on after held
@@ -292,19 +313,24 @@ impl Drop for ActiveSession {
     }
 }
 
-async fn handle_socket(mut socket: WebSocket, state: AppState) {
-    // A TCP/WebSocket connection is not yet a Session: only a valid `hello`
-    // starts one, so unauthenticated sockets never show up in status.
-    let mut active: Option<ActiveSession> = None;
-    let mut session = Session::new(state.config.clone(), Instant::now());
-    let commands = session.commands();
+async fn handle_socket(mut socket: WebSocket, state: AppState, remote: IpAddr) {
+    // A TCP/WebSocket connection is not a Session until a stored pairing
+    // secret has been proved. `hello` only gets a fresh challenge.
+    let mut auth = ConnectionAuth::new(
+        state.config.clone(),
+        Arc::clone(&state.pairing),
+        remote,
+        Instant::now(),
+    );
+    let mut session: Option<Session> = None;
+    let mut active_session: Option<ActiveSession> = None;
+    let mut slot: Option<OwnedSemaphorePermit> = None;
+    let mut pairing_id: Option<String> = None;
+    let mut commands: Option<CommandQueueHandle> = None;
+    let mut worker: Option<JoinHandle<()>> = None;
     let latency = Arc::new(LatencyRecorder::new());
-    let worker = tokio::spawn(inject_commands(
-        commands.clone(),
-        state.backend.clone(),
-        latency.clone(),
-    ));
     let mut disconnect = state.disconnect.subscribe();
+    let mut revocations = state.pairing.subscribe_revocations();
 
     let mut heartbeat = tokio::time::interval(state.config.heartbeat_interval);
     heartbeat.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -314,16 +340,119 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
             incoming = socket.recv() => {
                 match incoming {
                     Some(Ok(WsMessage::Text(text))) => {
-                        let step = session.on_text(text.as_str(), Instant::now());
-                        if active.is_none() && session.is_active() {
-                            active = Some(ActiveSession::new(state.status.clone()));
+                        if let Some(open) = session.as_mut() {
+                            let step = open.on_text(text.as_str(), Instant::now());
+                            if let Some(terminal) = handle_step(&mut socket, step).await {
+                                break 'session Some(terminal);
+                            }
+                            continue;
                         }
-                        if let Some(terminal) = handle_step(&mut socket, step).await {
-                            break 'session Some(terminal);
+
+                        match auth.on_text(text.as_str(), Instant::now()) {
+                            AuthStep::Continue => {}
+                            AuthStep::Greeting {
+                                hello_ok,
+                                challenge,
+                            } => {
+                                // Informational first, then the proof challenge.
+                                send_message(&mut socket, hello_ok).await;
+                                send_message(&mut socket, challenge).await;
+                            }
+                            AuthStep::Reject(rejection) => {
+                                if let Some(terminal) =
+                                    handle_step(&mut socket, Step::Reject(rejection)).await
+                                {
+                                    break 'session Some(terminal);
+                                }
+                            }
+                            AuthStep::Finish(message) => {
+                                send_message(&mut socket, message).await;
+                                break 'session Some(Terminal {
+                                    code: CLOSE_NORMAL,
+                                    reason: "pairing request ended",
+                                });
+                            }
+                            AuthStep::Authenticated {
+                                pairing_id: id,
+                                granted,
+                                reply,
+                            } => {
+                                // One Session per Host. A second paired Client
+                                // is told the Host is busy (takeover is #9).
+                                let permit = match state.session_slots.clone().try_acquire_owned() {
+                                    Ok(permit) => permit,
+                                    Err(_) => {
+                                        send_message(
+                                            &mut socket,
+                                            proto::Message::Busy(proto::Busy {
+                                                reason: "the Host already has an active Session"
+                                                    .to_owned(),
+                                            }),
+                                        )
+                                        .await;
+                                        break 'session Some(Terminal {
+                                            code: CLOSE_NORMAL,
+                                            reason: "busy",
+                                        });
+                                    }
+                                };
+                                slot = Some(permit);
+                                send_message(&mut socket, reply).await;
+                                let now = Instant::now();
+                                let open =
+                                    Session::authenticated(state.config.clone(), now, granted);
+                                let queue = open.commands();
+                                worker = Some(tokio::spawn(inject_commands(
+                                    queue.clone(),
+                                    state.backend.clone(),
+                                    Arc::clone(&latency),
+                                )));
+                                commands = Some(queue);
+                                session = Some(open);
+                                pairing_id = Some(id);
+                                active_session = Some(ActiveSession::new(state.status.clone()));
+                            }
+                            AuthStep::AwaitPairing { id, expires_at } => {
+                                let decision = await_pairing_decision(
+                                    &mut socket,
+                                    &state.pairing,
+                                    &id,
+                                    expires_at,
+                                    &mut disconnect,
+                                )
+                                .await;
+                                match decision {
+                                    Some(decision) => {
+                                        let step = auth.decision_step(decision);
+                                        if let AuthStep::Finish(message) = step {
+                                            send_message(&mut socket, message).await;
+                                        }
+                                        break 'session Some(Terminal {
+                                            code: CLOSE_NORMAL,
+                                            reason: "pairing request ended",
+                                        });
+                                    }
+                                    None => {
+                                        // The waiting Client vanished or the Host
+                                        // is shutting down; do not leave a ghost
+                                        // request in the window. The offer stays
+                                        // valid so a reconnect can retry it.
+                                        state.pairing.client_left(&id);
+                                        break 'session None;
+                                    }
+                                }
+                            }
                         }
                     }
                     Some(Ok(WsMessage::Binary(_))) => {
-                        let step = session.on_binary();
+                        let step = if let Some(open) = session.as_mut() {
+                            open.on_binary()
+                        } else {
+                            match auth.on_binary() {
+                                AuthStep::Reject(rejection) => Step::Reject(rejection),
+                                _ => Step::Continue,
+                            }
+                        };
                         if let Some(terminal) = handle_step(&mut socket, step).await {
                             break 'session Some(terminal);
                         }
@@ -351,25 +480,25 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
                 }
             }
             _ = heartbeat.tick() => {
-                if session.timed_out(Instant::now()) {
-                    let terminal = if session.is_active() {
-                        Terminal {
+                let now = Instant::now();
+                if let Some(open) = session.as_ref() {
+                    if open.timed_out(now) {
+                        break 'session Some(Terminal {
                             code: CLOSE_NORMAL,
                             reason: "heartbeat timeout",
-                        }
-                    } else {
-                        let _ = send_error(
-                            &mut socket,
-                            error_code::HANDSHAKE_TIMEOUT,
-                            "no hello arrived before the handshake deadline",
-                        )
-                        .await;
-                        Terminal {
-                            code: CLOSE_PROTOCOL_ERROR,
-                            reason: "handshake timeout",
-                        }
-                    };
-                    break 'session Some(terminal);
+                        });
+                    }
+                } else if auth.timed_out(now) {
+                    let _ = send_error(
+                        &mut socket,
+                        error_code::HANDSHAKE_TIMEOUT,
+                        "no hello or auth arrived before the handshake deadline",
+                    )
+                    .await;
+                    break 'session Some(Terminal {
+                        code: CLOSE_PROTOCOL_ERROR,
+                        reason: "handshake timeout",
+                    });
                 }
             }
             signal = disconnect.recv() => {
@@ -382,23 +511,88 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
                 // The Server was dropped; shutdown handles the sockets.
                 break 'session None;
             }
+            revoked = revocations.recv() => {
+                match revoked {
+                    Ok(id) if pairing_id.as_deref() == Some(id.as_str()) => {
+                        break 'session Some(Terminal {
+                            code: CLOSE_NORMAL,
+                            reason: "pairing revoked",
+                        });
+                    }
+                    Ok(_) => {}
+                    // The manager is gone; the Server is shutting down.
+                    Err(_) => break 'session None,
+                }
+            }
         }
     };
 
     // Whatever ended the Session, never leave a key or button held down.
     // Releases go through the same queue so they stay ordered after every
     // Command the Client already sent.
-    for command in session.release_all() {
-        commands.push(command);
+    if let Some(open) = session.as_mut()
+        && let Some(queue) = &commands
+    {
+        for command in open.release_all() {
+            queue.push(command);
+        }
     }
-    commands.close();
-    let _ = worker.await;
-    log_latency(&latency);
+    if let Some(queue) = commands.take() {
+        queue.close();
+    }
+    if let Some(worker) = worker.take() {
+        let _ = worker.await;
+        log_latency(&latency);
+    }
+    drop(slot);
+    // Held until the Session has fully torn down so the status count stays
+    // accurate through the release/injection path.
+    drop(active_session);
 
     if let Some(terminal) = terminal {
         let _ = socket
             .send(close_message(terminal.code, terminal.reason))
             .await;
+    }
+}
+
+/// Send one protocol message, best effort.
+async fn send_message(socket: &mut WebSocket, message: proto::Message) {
+    let _ = socket.send(WsMessage::Text(message.encode().into())).await;
+}
+
+/// Wait for the Host window's decision or the offer's expiry.
+async fn await_pairing_decision(
+    socket: &mut WebSocket,
+    pairing: &PairingManager,
+    pending_id: &str,
+    expires_at: Instant,
+    disconnect: &mut broadcast::Receiver<()>,
+) -> Option<PairDecision> {
+    loop {
+        tokio::select! {
+            decision = pairing.wait_for_decision(pending_id) => return Some(decision),
+            _ = sleep_until(tokio::time::Instant::from_std(expires_at)) => {
+                pairing.expire_pending(pending_id, "the pairing offer expired");
+                return Some(PairDecision::Denied("the pairing offer expired".to_owned()));
+            }
+            signal = disconnect.recv() => {
+                if signal.is_ok() {
+                    pairing.expire_pending(pending_id, "the Host cancelled the pairing request");
+                    return Some(PairDecision::Denied(
+                        "the Host cancelled the pairing request".to_owned(),
+                    ));
+                }
+                return None;
+            }
+            incoming = socket.recv() => {
+                match incoming {
+                    Some(Ok(WsMessage::Close(_))) | None | Some(Err(_)) => return None,
+                    // The Client is expected to wait for pair_result.
+                    Some(Ok(_)) => continue,
+                }
+            }
+        }
     }
 }
 
@@ -522,12 +716,14 @@ pub async fn serve_forever(
     port: u16,
     backend: Arc<dyn InputBackend>,
     identity: HostIdentity,
+    pairing: Arc<PairingManager>,
 ) -> io::Result<()> {
     let server = Server::bind(
         ("0.0.0.0", port),
         backend,
         SessionConfig::default(),
         identity,
+        pairing,
     )
     .await?;
     let address = server.local_addr()?;
@@ -587,7 +783,8 @@ mod tests {
     }
 
     fn queue_with(command: Command) -> CommandQueueHandle {
-        let session = Session::new(SessionConfig::default(), Instant::now());
+        let session =
+            Session::authenticated(SessionConfig::default(), Instant::now(), Capabilities::ALL);
         let queue = session.commands();
         queue.push(command);
         queue.close();

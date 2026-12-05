@@ -44,8 +44,8 @@ Host modules: `net`, `pairing`, `proto`, `input` (trait + `windows`, `x11`, `uin
 
 - The Host generates a self-signed ECDSA P-256 certificate on first run; the SHA-256 fingerprint is its identity.
 - The Client pins the fingerprint from the QR at pairing time and refuses a different certificate later ("host identity changed").
-- Pairing flow: Host window → **Pair** → QR (`wandpad://pair?...` with IP, port, fingerprint, one-time token, name) + 6-digit code, valid 120 s. Client scans, connects over TLS, verifies the fingerprint, sends `pair{token,name}`. Host window shows the client name and asks Allow/Deny. On Allow the Host issues a random 32-byte pairing secret; both sides store it (Host config 0600, Client Android Keystore).
-- Reconnect: Host sends a nonce, Client answers `HMAC-SHA256(secret, nonce)`; TLS already authenticates the Host. Failed auth is rate-limited.
+- Pairing flow: Host window → **Pair** → QR (`wandpad://pair?...` with IP, port, fingerprint, one-time token, name) + 6-digit code, valid 120 s. Client scans, connects over TLS, verifies the fingerprint, sends `pair{token,name}`. Host window shows the client name and asks Allow/Deny. On Allow the Host issues a random 32-byte pairing secret; both sides store it (Host `pairings.toml` 0600, Client Android Keystore-wrapped).
+- Reconnect: Host sends a nonce, Client answers `HMAC-SHA256(secret, nonce)`; TLS already authenticates the Host. Failed auth is rate-limited. A 6-digit code/token accepts at most five wrong attempts per offer; the fifth expires the offer, and a new offer resets the budget, so the 20-bit code is not brute-forceable and there is no permanent lockout.
 - Manual pairing (no camera): same flow with IP + 6-digit code, but the Client cannot verify the fingerprint before first connect — TOFU plus Host-side approval, documented as lower assurance.
 - Capabilities per Pairing: mouse, keyboard, media. The Host enforces them and closes the Session on violation. Clipboard is a future Capability.
 - One Session per Host. A second paired Client gets `busy`; takeover requires confirmation in the Host window; the evicted Client is told why.
@@ -59,12 +59,13 @@ Threat model: attacker on the LAN, malicious app or stolen phone. Not: physical 
 
 ## 5. Protocol
 
-TLS 1.3 WebSocket, one connection, JSON text frames. Envelope: `{"t":"<type>", ...}`. `hello` carries `proto: 1`; a major mismatch closes with a human-readable "update Wandpad". Motion may be coalesced per frame; buttons, keys and text are never dropped; if the send queue grows, drop the oldest motion first.
+TLS 1.3 WebSocket, one connection, JSON text frames. Envelope: `{"t":"<type>", ...}`. `hello` carries `proto: 1`; a major mismatch closes with a human-readable "update Wandpad". The Host answers `hello` with an informational `hello_ok` (host name, version, `text_full`, backend capabilities) and then a fresh `challenge{nonce}`; neither is authentication, and only `auth_ok` starts a Session. The `auth_ok`/`pair_result` capabilities are intersected with what the chosen backend can inject. Motion may be coalesced per frame; buttons, keys and text are never dropped; if the send queue grows, drop the oldest motion first.
 
 | Direction | Type | Payload |
 | --- | --- | --- |
 | C→H | `hello` | `proto`, client name, version, platform |
-| H→C | `hello_ok` / `challenge` | host name, version, `nonce`, `text_full`, backend capabilities (`hello_ok`) |
+| H→C | `hello_ok` | host name, version, `text_full`, backend capabilities (informational) |
+| H→C | `challenge` | host name, version, `nonce`, `text_full` |
 | C→H | `pair` | `token`, client name |
 | H→C | `pair_result` | `ok`, `pairing_id`, `secret`, capabilities, or `reason` |
 | C→H | `auth` | `pairing_id`, `mac` |

@@ -34,6 +34,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -50,20 +51,28 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
 import dev.wandpad.client.pad.PadCommand
 import dev.wandpad.client.pad.PadPreferences
 import dev.wandpad.client.pad.PadSettings
 import dev.wandpad.client.pad.PadView
 import dev.wandpad.client.protocol.Capability
-import dev.wandpad.client.session.Fingerprint
+import dev.wandpad.client.session.AndroidKeystoreSecretStore
+import dev.wandpad.client.session.DataStorePairingStorage
 import dev.wandpad.client.session.HostAddress
-import dev.wandpad.client.session.HostSettings
+import dev.wandpad.client.session.PairingCode
+import dev.wandpad.client.session.PairingLink
+import dev.wandpad.client.session.PairingLinkResult
+import dev.wandpad.client.session.PairingRequest
+import dev.wandpad.client.session.PairingStore
 import dev.wandpad.client.session.SessionService
 import dev.wandpad.client.session.SessionState
 import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
     private var sessionBinder by mutableStateOf<SessionService.LocalBinder?>(null)
+    private var pairingMessage by mutableStateOf<String?>(null)
     private var binding = false
 
     private val serviceConnection = object : ServiceConnection {
@@ -80,21 +89,51 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.RequestPermission(),
     ) { /* The Session works either way; the notification is just less visible. */ }
 
+    private val cameraPermission = registerForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            launchScanner()
+        } else {
+            pairingMessage = getString(R.string.pair_camera_denied)
+        }
+    }
+
+    private val scanner = registerForActivityResult(ScanContract()) { result ->
+        val contents = result.contents
+        if (contents.isNullOrBlank()) {
+            // The user backed out of the scanner; the manual path stays.
+            return@registerForActivityResult
+        }
+        when (val parsed = PairingLink.parse(contents)) {
+            is PairingLinkResult.Ok -> startPairing(parsed.offer.toRequest())
+            is PairingLinkResult.Invalid -> pairingMessage = parsed.reason
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         requestNotificationPermission()
-        val initialHost = HostSettings.load(this)
-        val initialAddress = initialHost.text
-        val initialFingerprint = HostSettings.loadFingerprint(this, initialHost)?.display ?: ""
         setContent {
+            val store = remember {
+                PairingStore(
+                    DataStorePairingStorage(applicationContext),
+                    AndroidKeystoreSecretStore(applicationContext),
+                )
+            }
+            var hasStoredPairing by remember { mutableStateOf(false) }
+            LaunchedEffect(Unit) {
+                hasStoredPairing = runCatching { store.current() != null }.getOrDefault(false)
+            }
             MaterialTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
                     SessionScreen(
                         binder = sessionBinder,
-                        initialAddress = initialAddress,
-                        initialFingerprint = initialFingerprint,
-                        fingerprintFor = ::storedFingerprint,
-                        onConnect = ::connect,
+                        hasPairing = hasStoredPairing,
+                        pairingMessage = pairingMessage,
+                        onScan = ::scan,
+                        onManualPair = ::manualPair,
+                        onReconnect = ::startSession,
                     )
                 }
             }
@@ -129,24 +168,49 @@ class MainActivity : ComponentActivity() {
         startForegroundService(Intent(this, SessionService::class.java))
     }
 
-    /** Save a valid address and use the pinned identity, then ask the service to connect. */
-    private fun connect(address: String, fingerprint: String): Boolean {
-        val parsedAddress = HostAddress.parse(address) ?: return false
-        val parsedFingerprint = Fingerprint.parse(fingerprint) ?: return false
-        HostSettings.save(this, parsedAddress)
-        // A first pin or an explicitly changed field is a user action; the
-        // prefilled value for an unchanged address only verifies the stored pin.
-        HostSettings.saveFingerprintIfChanged(this, parsedAddress, parsedFingerprint)
-        startSession()
+    private fun scan() {
+        if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            launchScanner()
+        } else {
+            cameraPermission.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    private fun launchScanner() {
+        val options = ScanOptions()
+            .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+            .setPrompt(getString(R.string.pair_scan_prompt))
+            .setBeepEnabled(false)
+            .setOrientationLocked(true)
+        scanner.launch(options)
+    }
+
+    /**
+     * The manual path has no fingerprint yet: it is TOFU plus Host approval.
+     * The UI shows that warning and the Client pins the identity only after a
+     * successful pair_result.
+     */
+    private fun manualPair(address: String, code: String): Boolean {
+        val parsedAddress = HostAddress.parse(address)
+        if (parsedAddress == null) {
+            return false
+        }
+        val normalisedCode = PairingCode.normalize(code) ?: return false
+        startPairing(
+            PairingRequest(
+                address = parsedAddress,
+                token = normalisedCode,
+                fingerprint = null,
+                hostName = parsedAddress.host,
+            ),
+        )
         return true
     }
 
-    /** The stored pin for [address], shown when the address field changes. */
-    private fun storedFingerprint(address: String): String =
-        HostAddress.parse(address)
-            ?.let { HostSettings.loadFingerprint(this, it) }
-            ?.display
-            ?: ""
+    private fun startPairing(request: PairingRequest) {
+        pairingMessage = null
+        startForegroundService(SessionService.pairIntent(this, request))
+    }
 
     private fun requestNotificationPermission() {
         if (
@@ -162,10 +226,11 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun SessionScreen(
     binder: SessionService.LocalBinder?,
-    initialAddress: String,
-    initialFingerprint: String,
-    fingerprintFor: (String) -> String,
-    onConnect: (String, String) -> Boolean,
+    hasPairing: Boolean,
+    pairingMessage: String?,
+    onScan: () -> Unit,
+    onManualPair: (String, String) -> Boolean,
+    onReconnect: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val state = if (binder == null) {
@@ -173,21 +238,16 @@ fun SessionScreen(
     } else {
         binder.sessionState.collectAsState().value
     }
-    var address by rememberSaveable { mutableStateOf(initialAddress) }
-    var fingerprint by rememberSaveable { mutableStateOf(initialFingerprint) }
-    var invalidAddress by rememberSaveable { mutableStateOf(false) }
-    var invalidFingerprint by rememberSaveable { mutableStateOf(false) }
+    var hasPaired by rememberSaveable { mutableStateOf(hasPairing) }
+    LaunchedEffect(state, hasPairing) {
+        if (hasPairing || state is SessionState.Connected) {
+            hasPaired = true
+        }
+    }
+
     val context = LocalContext.current
     val padSettings = remember(context) { PadSettings.from(context) }
     var padPreferences by remember { mutableStateOf(padSettings.load()) }
-
-    val attemptConnect = {
-        invalidAddress = HostAddress.parse(address) == null
-        invalidFingerprint = Fingerprint.parse(fingerprint) == null
-        if (!invalidAddress && !invalidFingerprint) {
-            onConnect(address, fingerprint)
-        }
-    }
 
     Column(
         modifier = modifier
@@ -210,23 +270,6 @@ fun SessionScreen(
             )
 
             is SessionState.Connecting -> Centered {
-                ConnectionForm(
-                    address = address,
-                    fingerprint = fingerprint,
-                    invalidAddress = invalidAddress,
-                    invalidFingerprint = invalidFingerprint,
-                    onAddressChange = {
-                        address = it
-                        fingerprint = fingerprintFor(it)
-                        invalidAddress = false
-                        invalidFingerprint = false
-                    },
-                    onFingerprintChange = {
-                        fingerprint = it
-                        invalidFingerprint = false
-                    },
-                    onConnect = attemptConnect,
-                )
                 CircularProgressIndicator()
                 Text(
                     text = stringResource(R.string.session_connecting),
@@ -240,22 +283,15 @@ fun SessionScreen(
                     style = MaterialTheme.typography.bodyLarge,
                     textAlign = TextAlign.Center,
                 )
-                ConnectionForm(
-                    address = address,
-                    fingerprint = fingerprint,
-                    invalidAddress = invalidAddress,
-                    invalidFingerprint = invalidFingerprint,
-                    onAddressChange = {
-                        address = it
-                        fingerprint = fingerprintFor(it)
-                        invalidAddress = false
-                        invalidFingerprint = false
-                    },
-                    onFingerprintChange = {
-                        fingerprint = it
-                        invalidFingerprint = false
-                    },
-                    onConnect = attemptConnect,
+                if (hasPaired) {
+                    Button(onClick = onReconnect) {
+                        Text(stringResource(R.string.session_reconnect))
+                    }
+                }
+                PairingForm(
+                    message = pairingMessage,
+                    onScan = onScan,
+                    onManualPair = onManualPair,
                 )
             }
         }
@@ -263,18 +299,45 @@ fun SessionScreen(
 }
 
 @Composable
-private fun ConnectionForm(
-    address: String,
-    fingerprint: String,
-    invalidAddress: Boolean,
-    invalidFingerprint: Boolean,
-    onAddressChange: (String) -> Unit,
-    onFingerprintChange: (String) -> Unit,
-    onConnect: () -> Unit,
+private fun PairingForm(
+    message: String?,
+    onScan: () -> Unit,
+    onManualPair: (String, String) -> Boolean,
 ) {
+    var address by rememberSaveable { mutableStateOf(HostAddress.DEFAULT.text) }
+    var code by rememberSaveable { mutableStateOf("") }
+    var invalidAddress by rememberSaveable { mutableStateOf(false) }
+    var invalidCode by rememberSaveable { mutableStateOf(false) }
+
+    val attemptPair = {
+        invalidAddress = HostAddress.parse(address) == null
+        invalidCode = PairingCode.normalize(code) == null
+        if (!invalidAddress && !invalidCode) {
+            onManualPair(address, code)
+        }
+    }
+
+    if (message != null) {
+        Text(
+            text = message,
+            color = MaterialTheme.colorScheme.error,
+            style = MaterialTheme.typography.bodyMedium,
+            textAlign = TextAlign.Center,
+        )
+    }
+    Button(onClick = onScan, modifier = Modifier.fillMaxWidth()) {
+        Text(stringResource(R.string.pair_scan))
+    }
+    Text(
+        text = stringResource(R.string.pair_or_manual),
+        style = MaterialTheme.typography.bodySmall,
+    )
     OutlinedTextField(
         value = address,
-        onValueChange = onAddressChange,
+        onValueChange = {
+            address = it
+            invalidAddress = false
+        },
         modifier = Modifier.fillMaxWidth(),
         label = { Text(stringResource(R.string.session_host_address)) },
         singleLine = true,
@@ -286,31 +349,35 @@ private fun ConnectionForm(
         },
     )
     OutlinedTextField(
-        value = fingerprint,
-        onValueChange = onFingerprintChange,
+        value = code,
+        onValueChange = {
+            // Group exactly six digits for reading; partial input is untouched.
+            code = PairingCode.format(it)
+            invalidCode = false
+        },
         modifier = Modifier.fillMaxWidth(),
-        label = { Text(stringResource(R.string.session_host_fingerprint)) },
+        label = { Text(stringResource(R.string.pair_code)) },
         singleLine = true,
-        isError = invalidFingerprint,
+        isError = invalidCode,
         supportingText = {
             Text(
                 stringResource(
-                    if (invalidFingerprint) {
-                        R.string.session_host_fingerprint_invalid
+                    if (invalidCode) {
+                        R.string.pair_code_invalid
                     } else {
-                        R.string.session_host_fingerprint_hint
+                        R.string.pair_code_hint
                     },
                 ),
             )
         },
     )
     Text(
-        text = stringResource(R.string.session_hint),
+        text = stringResource(R.string.pair_manual_warning),
         style = MaterialTheme.typography.bodySmall,
         textAlign = TextAlign.Center,
     )
-    Button(onClick = onConnect) {
-        Text(stringResource(R.string.session_connect))
+    Button(onClick = attemptPair, modifier = Modifier.fillMaxWidth()) {
+        Text(stringResource(R.string.pair_pair))
     }
 }
 
@@ -477,10 +544,11 @@ private fun SessionScreenPreview() {
     MaterialTheme {
         SessionScreen(
             binder = null,
-            initialAddress = HostAddress.DEFAULT.text,
-            initialFingerprint = "",
-            fingerprintFor = { "" },
-            onConnect = { _, _ -> true },
+            hasPairing = false,
+            pairingMessage = null,
+            onScan = {},
+            onManualPair = { _, _ -> true },
+            onReconnect = {},
         )
     }
 }
