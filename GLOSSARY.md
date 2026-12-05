@@ -32,6 +32,10 @@ _Avoid_: Touchpad, trackpad
 A category of **Commands** a **Pairing** is allowed to send: mouse, keyboard, media. Clipboard is a separate future **Capability**.
 _Avoid_: Permission (reserved for Android OS permissions)
 
+**Host identity** / **Fingerprint**:
+The SHA-256 digest of the Host's self-signed certificate's SubjectPublicKeyInfo, shown as colon-separated uppercase hex. The **Client** pins it and refuses any other certificate.
+_Avoid_: Thumbprint, key hash, checksum.
+
 **Input backend**:
 The **Host** component that realizes **Commands** as operating-system input for one platform.
 _Avoid_: Injector, driver, emulator

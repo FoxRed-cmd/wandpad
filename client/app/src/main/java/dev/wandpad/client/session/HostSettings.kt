@@ -19,4 +19,15 @@ object HostSettings {
             .putString(KEY_HOST_ADDRESS, address.text)
             .apply()
     }
+
+    /** The identity pinned for [address], or null when it is not pinned yet. */
+    fun loadFingerprint(context: Context, address: HostAddress): Fingerprint? =
+        pinned(context).fingerprint(address)
+
+    /** Pin [fingerprint] for [address]; a deliberate re-pin replaces the old one. */
+    fun saveFingerprint(context: Context, address: HostAddress, fingerprint: Fingerprint) {
+        pinned(context).pin(address, fingerprint)
+    }
+
+    private fun pinned(context: Context) = PinnedHosts(SharedPreferencesPinStorage(context))
 }

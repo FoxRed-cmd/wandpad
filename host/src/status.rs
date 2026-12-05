@@ -18,12 +18,15 @@ pub struct HostStatus {
     /// Whether the Host can type arbitrary Unicode (placeholder until the
     /// portal/back-end slices land).
     pub text_full: bool,
+    /// The stable Host identity the Client pins, rendered as colon-separated
+    /// uppercase hex. `None` before the identity is loaded.
+    pub identity_fingerprint: Option<String>,
 }
 
 impl HostStatus {
     /// The one-line state printed by `wandpad status`.
     pub fn summary(&self) -> String {
-        format!(
+        let mut summary = format!(
             "running on port {}; {}; full text {}",
             self.port,
             session_summary(self.active_sessions),
@@ -32,7 +35,12 @@ impl HostStatus {
             } else {
                 "unavailable"
             }
-        )
+        );
+        if let Some(fingerprint) = &self.identity_fingerprint {
+            use std::fmt::Write as _;
+            let _ = write!(summary, "; host identity {fingerprint}");
+        }
+        summary
     }
 }
 
@@ -60,8 +68,14 @@ impl StatusHandle {
                 listening: false,
                 active_sessions: 0,
                 text_full,
+                identity_fingerprint: None,
             })),
         }
+    }
+
+    /// Record the stable Host identity shown to the user and pinned by Clients.
+    pub fn set_identity_fingerprint(&self, fingerprint: impl Into<String>) {
+        self.lock().identity_fingerprint = Some(fingerprint.into());
     }
 
     /// Record that the listener bound successfully.
@@ -118,6 +132,7 @@ mod tests {
                 listening: false,
                 active_sessions: 0,
                 text_full: false,
+                identity_fingerprint: None,
             }
         );
     }
@@ -135,11 +150,23 @@ mod tests {
                 listening: true,
                 active_sessions: 1,
                 text_full: false,
+                identity_fingerprint: None,
             }
         );
         assert_eq!(
             status.summary(),
             "running on port 18000; 1 active Session; full text unavailable"
+        );
+    }
+
+    #[test]
+    fn the_identity_fingerprint_is_part_of_the_status_summary() {
+        let status = StatusHandle::new(17321, false);
+        status.set_identity_fingerprint("AA:BB:CC");
+
+        assert_eq!(
+            status.summary(),
+            "running on port 17321; no active Session; full text unavailable; host identity AA:BB:CC"
         );
     }
 

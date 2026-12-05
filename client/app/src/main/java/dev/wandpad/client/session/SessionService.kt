@@ -46,6 +46,7 @@ class SessionService : Service() {
     private val lifecycle = SessionLifecycle()
     private var connection: HostConnection? = null
     private var hostAddress: HostAddress = HostAddress.DEFAULT
+    private var hostFingerprint: Fingerprint? = null
     private var wifiLock: WifiManager.WifiLock? = null
 
     /** Main-confined: every mutation happens in [onStartCommand], [publish] or [stopSession]. */
@@ -70,8 +71,20 @@ class SessionService : Service() {
         acquireWifiLock()
 
         val address = HostSettings.load(this)
+        val fingerprint = HostSettings.loadFingerprint(this, address)
+        if (fingerprint == null) {
+            // No TOFU and no plaintext fallback: until a fingerprint is
+            // entered there is no identity to verify.
+            _state.value = SessionState.Disconnected(
+                getString(R.string.session_identity_missing),
+            )
+            lifecycle.disconnect()
+            stopSession()
+            return START_NOT_STICKY
+        }
+
         val shouldConnect = lifecycle.start()
-        val rebuilt = ensureConnection(address)
+        val rebuilt = ensureConnection(address, fingerprint)
         if (shouldConnect || rebuilt) {
             connection?.connect()
         }
@@ -153,20 +166,27 @@ class SessionService : Service() {
      * Returns true when a new [HostConnection] was built and must be
      * connected.
      */
-    private fun ensureConnection(address: HostAddress): Boolean {
+    private fun ensureConnection(address: HostAddress, fingerprint: Fingerprint): Boolean {
         val current = connection
-        if (current != null && !current.isClosed && address == hostAddress) {
+        if (
+            current != null &&
+            !current.isClosed &&
+            address == hostAddress &&
+            fingerprint == hostFingerprint
+        ) {
             return false
         }
         current?.close()
         hostAddress = address
+        hostFingerprint = fingerprint
         val version = packageManager.getPackageInfo(packageName, 0).versionName ?: "0.1.0"
         connection = HostConnection(
             scope = scope,
             clientName = Build.MODEL?.ifBlank { "Android" } ?: "Android",
             clientVersion = version,
+            address = address,
+            fingerprint = fingerprint,
             onState = ::publish,
-            url = address.url,
         )
         return true
     }

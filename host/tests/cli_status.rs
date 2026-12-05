@@ -2,19 +2,23 @@
 
 use std::process::Command;
 
-use wandpad::single_instance::{Control, IpcServer, socket_name};
+use wandpad::single_instance::{Control, IpcServer, SOCKET_NAME_ENV, socket_name};
 use wandpad::status::StatusHandle;
 
 #[test]
 fn status_reports_the_running_host_and_then_not_running() {
+    // Isolate the test from a real Host that may be running for this user.
+    let name = format!("{}-test-{}", socket_name(), std::process::id());
     let status = StatusHandle::new(17321, false);
     status.set_listening(17321);
     status.session_started();
-    let server = IpcServer::start(&socket_name(), status.clone(), Control::new())
-        .expect("start a fake running Host");
+    status.set_identity_fingerprint("AA:BB:CC");
+    let server =
+        IpcServer::start(&name, status.clone(), Control::new()).expect("start a fake running Host");
 
     let output = Command::new(env!("CARGO_BIN_EXE_wandpad"))
         .arg("status")
+        .env(SOCKET_NAME_ENV, &name)
         .output()
         .expect("run wandpad status");
 
@@ -28,6 +32,7 @@ fn status_reports_the_running_host_and_then_not_running() {
 
     let output = Command::new(env!("CARGO_BIN_EXE_wandpad"))
         .arg("status")
+        .env(SOCKET_NAME_ENV, &name)
         .output()
         .expect("run wandpad status without a Host");
 
