@@ -47,6 +47,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import dev.wandpad.client.pad.PadCommand
 import dev.wandpad.client.pad.PadView
+import dev.wandpad.client.session.Fingerprint
 import dev.wandpad.client.session.HostAddress
 import dev.wandpad.client.session.HostSettings
 import dev.wandpad.client.session.SessionService
@@ -73,13 +74,16 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         requestNotificationPermission()
-        val initialAddress = HostSettings.load(this).text
+        val initialHost = HostSettings.load(this)
+        val initialAddress = initialHost.text
+        val initialFingerprint = HostSettings.loadFingerprint(this, initialHost)?.display ?: ""
         setContent {
             MaterialTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
                     SessionScreen(
                         binder = sessionBinder,
                         initialAddress = initialAddress,
+                        initialFingerprint = initialFingerprint,
                         onConnect = ::connect,
                     )
                 }
@@ -115,10 +119,12 @@ class MainActivity : ComponentActivity() {
         startForegroundService(Intent(this, SessionService::class.java))
     }
 
-    /** Save a valid address and ask the service to (re)connect to it. */
-    private fun connect(address: String): Boolean {
-        val parsed = HostAddress.parse(address) ?: return false
-        HostSettings.save(this, parsed)
+    /** Save a valid address and pinned identity, then ask the service to connect. */
+    private fun connect(address: String, fingerprint: String): Boolean {
+        val parsedAddress = HostAddress.parse(address) ?: return false
+        val parsedFingerprint = Fingerprint.parse(fingerprint) ?: return false
+        HostSettings.save(this, parsedAddress)
+        HostSettings.saveFingerprint(this, parsedAddress, parsedFingerprint)
         startSession()
         return true
     }
@@ -138,7 +144,8 @@ class MainActivity : ComponentActivity() {
 fun SessionScreen(
     binder: SessionService.LocalBinder?,
     initialAddress: String,
-    onConnect: (String) -> Boolean,
+    initialFingerprint: String,
+    onConnect: (String, String) -> Boolean,
     modifier: Modifier = Modifier,
 ) {
     val state = if (binder == null) {
@@ -147,7 +154,17 @@ fun SessionScreen(
         binder.sessionState.collectAsState().value
     }
     var address by rememberSaveable { mutableStateOf(initialAddress) }
+    var fingerprint by rememberSaveable { mutableStateOf(initialFingerprint) }
     var invalidAddress by rememberSaveable { mutableStateOf(false) }
+    var invalidFingerprint by rememberSaveable { mutableStateOf(false) }
+
+    val attemptConnect = {
+        invalidAddress = HostAddress.parse(address) == null
+        invalidFingerprint = Fingerprint.parse(fingerprint) == null
+        if (!invalidAddress && !invalidFingerprint) {
+            onConnect(address, fingerprint)
+        }
+    }
 
     Column(
         modifier = modifier
@@ -164,22 +181,26 @@ fun SessionScreen(
             )
 
             is SessionState.Connecting -> Centered {
-                HostAddressField(
-                    value = address,
-                    isError = invalidAddress,
-                    onValueChange = {
+                ConnectionForm(
+                    address = address,
+                    fingerprint = fingerprint,
+                    invalidAddress = invalidAddress,
+                    invalidFingerprint = invalidFingerprint,
+                    onAddressChange = {
                         address = it
                         invalidAddress = false
                     },
+                    onFingerprintChange = {
+                        fingerprint = it
+                        invalidFingerprint = false
+                    },
+                    onConnect = attemptConnect,
                 )
                 CircularProgressIndicator()
                 Text(
                     text = stringResource(R.string.session_connecting),
                     style = MaterialTheme.typography.bodyLarge,
                 )
-                Button(onClick = { invalidAddress = !onConnect(address) }) {
-                    Text(stringResource(R.string.session_connect))
-                }
             }
 
             is SessionState.Disconnected -> Centered {
@@ -188,46 +209,76 @@ fun SessionScreen(
                     style = MaterialTheme.typography.bodyLarge,
                     textAlign = TextAlign.Center,
                 )
-                HostAddressField(
-                    value = address,
-                    isError = invalidAddress,
-                    onValueChange = {
+                ConnectionForm(
+                    address = address,
+                    fingerprint = fingerprint,
+                    invalidAddress = invalidAddress,
+                    invalidFingerprint = invalidFingerprint,
+                    onAddressChange = {
                         address = it
                         invalidAddress = false
                     },
+                    onFingerprintChange = {
+                        fingerprint = it
+                        invalidFingerprint = false
+                    },
+                    onConnect = attemptConnect,
                 )
-                Text(
-                    text = stringResource(R.string.session_hint),
-                    style = MaterialTheme.typography.bodySmall,
-                    textAlign = TextAlign.Center,
-                )
-                Button(onClick = { invalidAddress = !onConnect(address) }) {
-                    Text(stringResource(R.string.session_connect))
-                }
             }
         }
     }
 }
 
 @Composable
-private fun HostAddressField(
-    value: String,
-    isError: Boolean,
-    onValueChange: (String) -> Unit,
+private fun ConnectionForm(
+    address: String,
+    fingerprint: String,
+    invalidAddress: Boolean,
+    invalidFingerprint: Boolean,
+    onAddressChange: (String) -> Unit,
+    onFingerprintChange: (String) -> Unit,
+    onConnect: () -> Unit,
 ) {
     OutlinedTextField(
-        value = value,
-        onValueChange = onValueChange,
+        value = address,
+        onValueChange = onAddressChange,
         modifier = Modifier.fillMaxWidth(),
         label = { Text(stringResource(R.string.session_host_address)) },
         singleLine = true,
-        isError = isError,
-        supportingText = if (isError) {
+        isError = invalidAddress,
+        supportingText = if (invalidAddress) {
             { Text(stringResource(R.string.session_host_address_invalid)) }
         } else {
             null
         },
     )
+    OutlinedTextField(
+        value = fingerprint,
+        onValueChange = onFingerprintChange,
+        modifier = Modifier.fillMaxWidth(),
+        label = { Text(stringResource(R.string.session_host_fingerprint)) },
+        singleLine = true,
+        isError = invalidFingerprint,
+        supportingText = {
+            Text(
+                stringResource(
+                    if (invalidFingerprint) {
+                        R.string.session_host_fingerprint_invalid
+                    } else {
+                        R.string.session_host_fingerprint_hint
+                    },
+                ),
+            )
+        },
+    )
+    Text(
+        text = stringResource(R.string.session_hint),
+        style = MaterialTheme.typography.bodySmall,
+        textAlign = TextAlign.Center,
+    )
+    Button(onClick = onConnect) {
+        Text(stringResource(R.string.session_connect))
+    }
 }
 
 @Composable
@@ -305,7 +356,8 @@ private fun SessionScreenPreview() {
         SessionScreen(
             binder = null,
             initialAddress = HostAddress.DEFAULT.text,
-            onConnect = { true },
+            initialFingerprint = "",
+            onConnect = { _, _ -> true },
         )
     }
 }

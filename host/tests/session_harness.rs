@@ -1,5 +1,6 @@
-//! End-to-end Session tests: a real WebSocket client against an in-process
-//! Host with the fake Input backend. Linux and Windows CI run the same code.
+//! End-to-end Session tests: a real TLS WebSocket client against an
+//! in-process Host with the fake Input backend. Linux and Windows CI run the
+//! same code.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,8 +9,6 @@ use futures_util::{SinkExt, StreamExt};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
-use tokio_tungstenite::MaybeTlsStream;
-use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use wandpad::input::Command;
 use wandpad::input::FakeBackend;
@@ -18,30 +17,43 @@ use wandpad::proto::{self, MediaAction, Message, MouseButton};
 use wandpad::session::SessionConfig;
 use wandpad::status::StatusHandle;
 
+use crate::common::{TempDir, Ws, generate_identity};
+
+mod common;
+
 const HELLO: &str = include_str!("../../protocol/fixtures/hello.json");
 const STEP: Duration = Duration::from_millis(5);
 /// Generous: Windows CI can be slow to schedule the Host and the client.
 const DEADLINE: Duration = Duration::from_secs(10);
 
-type Ws = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
-
 struct TestHost {
     url: String,
+    client_config: Arc<rustls::ClientConfig>,
     backend: Arc<FakeBackend>,
     disconnects: DisconnectHandle,
     status: StatusHandle,
     shutdown: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<()>>,
+    _directory: TempDir,
 }
 
 impl TestHost {
     async fn start(config: SessionConfig) -> Self {
+        let directory = TempDir::new("session-harness");
+        let identity = generate_identity(directory.path());
+        let certificate = identity.certificate().clone();
+        let client_config = common::client_config(certificate);
         let backend = Arc::new(FakeBackend::new());
         let status = StatusHandle::new(0, config.text_full);
-        let server =
-            Server::bind_with_status(("127.0.0.1", 0), backend.clone(), config, status.clone())
-                .await
-                .expect("bind the test Host");
+        let server = Server::bind_with_status(
+            ("127.0.0.1", 0),
+            backend.clone(),
+            config,
+            status.clone(),
+            identity,
+        )
+        .await
+        .expect("bind the test Host");
         let address = server.local_addr().expect("read the bound address");
         assert!(
             status.snapshot().listening,
@@ -51,6 +63,10 @@ impl TestHost {
             status.snapshot().port,
             address.port(),
             "status reports the actually bound port"
+        );
+        assert!(
+            status.snapshot().identity_fingerprint.is_some(),
+            "the running Host publishes its identity"
         );
         let disconnects = server.disconnect_handle();
         let (shutdown, stopped) = oneshot::channel();
@@ -64,20 +80,21 @@ impl TestHost {
         });
 
         Self {
-            url: format!("ws://{address}/"),
+            url: format!("wss://{address}/"),
+            client_config,
             backend,
             disconnects,
             status,
             shutdown: Some(shutdown),
             task: Some(task),
+            _directory: directory,
         }
     }
 
     async fn connect(&self) -> Ws {
-        let (socket, _) = tokio_tungstenite::connect_async(&self.url)
+        common::connect(&self.url, self.client_config.clone())
             .await
-            .expect("connect to the test Host");
-        socket
+            .expect("connect to the test Host")
     }
 
     async fn stop(mut self) {

@@ -12,15 +12,13 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
-    <!-- M0 speaks plain ws:// to the address saved on the connect screen
-         (loopback through adb reverse by default). TLS arrives with pairing;
-         cleartext is disabled again then. -->
+    <!-- The Session is pinned TLS 1.3 (wss://); there is no cleartext path.
+         The default address is loopback through adb reverse. -->
     <application
         android:icon="@drawable/ic_launcher"
         android:label="@string/app_name"
         android:supportsRtl="true"
-        android:theme="@style/Theme.Wandpad"
-        android:usesCleartextTraffic="true">
+        android:theme="@style/Theme.Wandpad">
         <activity
             android:name=".MainActivity"
             android:exported="true">

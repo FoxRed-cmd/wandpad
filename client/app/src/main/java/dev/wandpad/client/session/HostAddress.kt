@@ -2,8 +2,8 @@ package dev.wandpad.client.session
 
 /** The Host endpoint the M0 Client connects to. */
 data class HostAddress(val host: String, val port: Int) {
-    /** The plaintext WebSocket URL for this endpoint. */
-    val url: String get() = "ws://$host:$port/"
+    /** The TLS WebSocket URL for this endpoint. */
+    val url: String get() = "wss://$host:$port/"
 
     /** The durable `host:port` form shown in the connect field. */
     val text: String get() = "$host:$port"

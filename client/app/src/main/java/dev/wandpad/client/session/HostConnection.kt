@@ -15,28 +15,31 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 
 /**
- * One plaintext WebSocket Session with the Host.
+ * One pinned TLS WebSocket Session with the Host.
  *
- * M0 deliberately has no TLS or Pairing: it connects to the address the user
- * saved on the connect screen, sends `hello`, waits for `hello_ok` and then
- * forwards Pad Commands. A heartbeat `ping` every second keeps the Host's
- * Session alive; `pong` also supplies the RTT shown in the UI.
+ * The Client trusts exactly the fingerprint saved for the address: a matching
+ * certificate connects, any other certificate aborts with a distinct "host
+ * identity changed" error, and plaintext is never attempted. After the
+ * handshake it sends `hello`, waits for `hello_ok` and then forwards Pad
+ * Commands. A heartbeat `ping` every second keeps the Host's Session alive;
+ * `pong` also supplies the RTT shown in the UI.
  */
 class HostConnection(
     private val scope: CoroutineScope,
     private val clientName: String,
     private val clientVersion: String,
+    private val address: HostAddress,
+    private val fingerprint: Fingerprint,
     private val onState: (SessionState) -> Unit,
-    val url: String = HostAddress.DEFAULT.url,
 ) {
-    private val http = OkHttpClient()
+    val url: String = address.url
+    private val http = pinnedClient(fingerprint, address.host)
     private var socket: WebSocket? = null
     private var heartbeat: Job? = null
     private var pingId = 0L
@@ -210,7 +213,13 @@ class HostConnection(
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
             if (webSocket === socket && (connected || connecting)) {
-                disconnect(t.message ?: "connection failed")
+                disconnect(
+                    if (t.isHostIdentityChanged()) {
+                        HOST_IDENTITY_CHANGED_MESSAGE
+                    } else {
+                        t.message ?: "connection failed"
+                    },
+                )
             }
         }
     }
