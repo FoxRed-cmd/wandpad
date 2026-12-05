@@ -134,7 +134,9 @@ class PadGestureTest {
 
     @Test
     fun aScrollGestureEndsWithFinish() {
-        val pad = PadGesture()
+        // Inertia is a separate continuation; with it off the M0 contract is
+        // unchanged: pointer-up finishes the scroll.
+        val pad = PadGesture(inertiaEnabled = false)
 
         pad.downOne(0)
         pad.secondFinger(5)
@@ -218,7 +220,8 @@ class PadGestureTest {
         val pad = PadGesture()
 
         assertEquals(click(MouseButton.LEFT), pad.tap(0))
-        assertEquals(click(MouseButton.LEFT), pad.tap(200))
+        // Outside the 320 ms double-tap window this is a fresh single tap.
+        assertEquals(click(MouseButton.LEFT), pad.tap(600))
     }
 
     @Test
@@ -300,7 +303,7 @@ class PadGestureTest {
 
     @Test
     fun scrollIsMeasuredInWheelNotches() {
-        val pad = PadGesture(pixelsPerNotch = 40f)
+        val pad = PadGesture(PadThresholds(notchDp = 40f))
 
         pad.downOne(0)
         pad.secondFinger(5)

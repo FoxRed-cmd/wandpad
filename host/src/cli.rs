@@ -9,6 +9,7 @@ use crate::identity::HostIdentity;
 use crate::input::{BackendChoice, BackendKind, InputBackend, choose};
 use crate::net::Server;
 use crate::session::SessionConfig;
+use crate::setup;
 use crate::single_instance::{
     self, Control, InstanceLock, IpcServer, REQUEST_SHOW, REQUEST_STATUS,
 };
@@ -37,6 +38,12 @@ pub struct Cli {
 pub enum Command {
     /// Print the running Host's state, or "not running".
     Status,
+    /// Grant this user access to /dev/uinput for Wayland input.
+    Setup {
+        /// Print the privileged steps without changing the system.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 /// Parse the command line and run the Host.
@@ -45,6 +52,7 @@ pub fn run() -> ExitCode {
 
     match cli.command {
         Some(Command::Status) => status(),
+        Some(Command::Setup { dry_run }) => setup::run(dry_run),
         None => host(cli.port, cli.input),
     }
 }
@@ -59,7 +67,8 @@ fn status() -> ExitCode {
 
 /// Start the Host, or ask the one that already owns this user's lock to show.
 fn host(port_override: Option<u16>, input: BackendChoice) -> ExitCode {
-    let selection = match choose(input) {
+    let (config, warning) = load_config();
+    let selection = match choose(input, &config.host_layout) {
         Ok(selection) => selection,
         Err(error) => {
             eprintln!("wandpad: {error}");
@@ -85,7 +94,6 @@ fn host(port_override: Option<u16>, input: BackendChoice) -> ExitCode {
         }
     };
 
-    let (config, warning) = load_config();
     let port = effective_port(&config, port_override);
     let identity = match HostIdentity::load_or_generate(&config::config_dir()) {
         Ok(identity) => identity,
@@ -159,6 +167,7 @@ fn describe(kind: BackendKind) -> &'static str {
         BackendKind::Fake => "fake (Commands are recorded, not injected)",
         BackendKind::X11 => "X11 XTest",
         BackendKind::Windows => "Windows SendInput",
+        BackendKind::Uinput => "Wayland uinput (pointer, keyboard, media)",
     }
 }
 
@@ -285,6 +294,21 @@ mod tests {
     }
 
     #[test]
+    fn setup_is_a_subcommand_with_a_dry_run_flag() {
+        let cli = Cli::try_parse_from(["wandpad", "setup"]).expect("setup parses");
+        assert!(matches!(
+            cli.command,
+            Some(Command::Setup { dry_run: false })
+        ));
+
+        let cli = Cli::try_parse_from(["wandpad", "setup", "--dry-run"]).expect("dry-run parses");
+        assert!(matches!(
+            cli.command,
+            Some(Command::Setup { dry_run: true })
+        ));
+    }
+
+    #[test]
     fn a_port_override_is_used_for_the_run_but_not_saved() {
         let config = Config::default();
 
@@ -302,6 +326,7 @@ mod tests {
             ("fake", BackendChoice::Fake),
             ("x11", BackendChoice::X11),
             ("windows", BackendChoice::Windows),
+            ("uinput", BackendChoice::Uinput),
             ("auto", BackendChoice::Auto),
         ] {
             let cli =

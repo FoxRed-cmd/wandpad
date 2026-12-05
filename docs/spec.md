@@ -64,7 +64,7 @@ TLS 1.3 WebSocket, one connection, JSON text frames. Envelope: `{"t":"<type>", .
 | Direction | Type | Payload |
 | --- | --- | --- |
 | C→H | `hello` | `proto`, client name, version, platform |
-| H→C | `hello_ok` / `challenge` | host name, version, `nonce`, `text_full` |
+| H→C | `hello_ok` / `challenge` | host name, version, `nonce`, `text_full`, backend capabilities (`hello_ok`) |
 | C→H | `pair` | `token`, client name |
 | H→C | `pair_result` | `ok`, `pairing_id`, `secret`, capabilities, or `reason` |
 | C→H | `auth` | `pairing_id`, `mac` |
@@ -98,7 +98,7 @@ Port: default TCP 17321, configurable; the QR carries the real port.
 | Wayland | `/dev/uinput` (`evdev`) | separate virtual keyboard, relative pointer and consumer-control devices; one code path for GNOME, KDE and wlroots |
 | Tests | `fake` | records Commands |
 
-Wayland permissions: installer/`wandpad setup` creates a dedicated `uinput` group, installs `KERNEL=="uinput", MODE="0660", GROUP="uinput", OPTIONS+="static_node=uinput"`, loads the module and adds the user, all through pkexec. Not the `input` group, which would also grant read access to every keyboard. The Host detects EACCES and shows the exact fix; a re-login is required once.
+Wayland permissions: installer/`wandpad setup` creates a dedicated `uinput` group, installs `KERNEL=="uinput", MODE="0660", GROUP="uinput", OPTIONS+="static_node=uinput"`, loads the module and adds the user, all through pkexec. Not the `input` group, which would also grant read access to every keyboard. The Host detects EACCES and shows the exact fix; a re-login is required once. Setup, verification and the manual desktop matrix are in [`docs/wayland.md`](wayland.md).
 
 Text is the only place where Wayland needs more than uinput (ADR-0002):
 

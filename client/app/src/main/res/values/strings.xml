@@ -19,4 +19,11 @@
     <string name="session_notification_connecting">Connecting…</string>
     <string name="session_notification_connected">Connected to %1$s</string>
     <string name="pad_content_description">Touch pad</string>
+    <string name="pad_sensitivity">Sensitivity %1$d%%</string>
+    <string name="pad_sensitivity_decrease">−</string>
+    <string name="pad_sensitivity_increase">+</string>
+    <string name="pad_haptics_on">Haptics on</string>
+    <string name="pad_haptics_off">Haptics off</string>
+    <string name="pad_inertia_on">Inertia on</string>
+    <string name="pad_inertia_off">Inertia off</string>
 </resources>

@@ -87,7 +87,7 @@ impl Server {
     pub async fn bind_with_status(
         address: impl tokio::net::ToSocketAddrs,
         backend: Arc<dyn InputBackend>,
-        config: SessionConfig,
+        mut config: SessionConfig,
         status: StatusHandle,
         identity: HostIdentity,
     ) -> io::Result<Self> {
@@ -97,6 +97,9 @@ impl Server {
                 .map_err(|error| io::Error::other(error.to_string()))?,
         );
         status.set_identity_fingerprint(identity.fingerprint());
+        // The Client needs to know what this backend can inject before it
+        // chooses gestures (a mouse-only Host must not receive a pinch key).
+        config.capabilities = backend.capabilities();
         let listener = TcpListener::bind(address).await?;
         let address = listener.local_addr()?;
         status.set_listening(address.port());
@@ -464,18 +467,29 @@ async fn inject_commands(
         if had_work {
             let backend = backend.clone();
             let latency = latency.clone();
-            let _ = tokio::task::spawn_blocking(move || {
+            let injected = tokio::task::spawn_blocking(move || {
                 for timed in &batch {
                     // Only a realized Command is a real command-to-inject
                     // sample. A backend that refuses the Command (for example
                     // a mouse-only M0 backend receiving `key`) never injected
                     // anything, so it must not improve the percentiles.
-                    if input::apply(backend.as_ref(), &timed.command).is_ok() {
-                        latency.record(timed.received.elapsed());
+                    match input::apply(backend.as_ref(), &timed.command) {
+                        Ok(()) => latency.record(timed.received.elapsed()),
+                        Err(error) => {
+                            // The Session stays open, but this Command did not
+                            // reach the desktop. A runtime EACCES already
+                            // contains the setup/re-login remediation from the
+                            // backend, so surface it verbatim instead of
+                            // discarding it.
+                            eprintln!("wandpad: input injection failed: {error}");
+                        }
                     }
                 }
             })
             .await;
+            if let Err(error) = injected {
+                eprintln!("wandpad: the input injection worker stopped unexpectedly: {error}");
+            }
         }
         if commands.is_closed() && !had_work {
             break;
