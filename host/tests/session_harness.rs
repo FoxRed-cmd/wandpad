@@ -745,6 +745,37 @@ async fn disconnect_mid_hold_releases_keys_and_buttons() {
 }
 
 #[tokio::test]
+async fn a_disconnect_releases_a_whole_modifier_chord() {
+    let host = TestHost::start(config()).await;
+    let mut socket = host.connect().await;
+    hello(&mut socket).await;
+
+    // Ctrl+Shift+C, all held as ordinary keys. None may survive the socket.
+    for frame in [
+        r#"{"t":"key","code":29,"down":true}"#,
+        r#"{"t":"key","code":42,"down":true}"#,
+        r#"{"t":"key","code":46,"down":true}"#,
+    ] {
+        send(&mut socket, frame).await;
+    }
+    host.wait_for_commands(3).await;
+
+    drop(socket);
+
+    let commands = host.wait_for_commands(6).await;
+    let released = releases(&commands[3..]);
+    assert_eq!(released.len(), 3, "released: {released:?}");
+    for code in [29, 42, 46] {
+        assert!(
+            released.contains(&Command::Key { code, down: false }),
+            "key {code} was not released: {released:?}"
+        );
+    }
+
+    host.stop().await;
+}
+
+#[tokio::test]
 async fn the_host_disconnect_button_ends_the_session_and_releases_input() {
     let host = TestHost::start(config()).await;
     let mut socket = host.connect().await;

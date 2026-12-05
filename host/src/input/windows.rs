@@ -9,13 +9,16 @@ use std::mem::size_of;
 use std::sync::Mutex;
 
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-    MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
-    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput,
+    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_HWHEEL,
+    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT,
+    SendInput, VIRTUAL_KEY,
 };
 
 use crate::proto::{MediaAction, MouseButton};
 
+use super::keymap;
 use super::wheel::windows_scroll;
 use super::{
     Capabilities, InputBackend, InputError, InputResult, MAX_NOTCHES, take_whole, unsupported,
@@ -67,11 +70,47 @@ impl WindowsBackend {
         };
         self.send(&[input])
     }
+
+    /// One keyboard transition. Scan-code injection is the default so the
+    /// active Windows layout translates the physical key; media keys use
+    /// their virtual-key code instead.
+    fn keyboard(
+        &self,
+        vk: u16,
+        scan: u16,
+        extended: bool,
+        scan_code: bool,
+        down: bool,
+    ) -> InputResult {
+        let mut flags = KEYBD_EVENT_FLAGS(0);
+        if scan_code {
+            flags |= KEYEVENTF_SCANCODE;
+        }
+        if extended {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        if !down {
+            flags |= KEYEVENTF_KEYUP;
+        }
+        let input = INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(vk),
+                    wScan: scan,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        self.send(&[input])
+    }
 }
 
 impl InputBackend for WindowsBackend {
     fn capabilities(&self) -> Capabilities {
-        Capabilities::MOUSE_ONLY
+        Capabilities::ALL
     }
 
     fn move_pointer(&self, dx: f64, dy: f64) -> InputResult {
@@ -120,15 +159,18 @@ impl InputBackend for WindowsBackend {
         Ok(())
     }
 
-    fn key(&self, _code: u32, _down: bool) -> InputResult {
-        Err(unsupported("Windows", "keyboard"))
+    fn key(&self, code: u32, down: bool) -> InputResult {
+        let mapped = keymap::windows_key(code).map_err(InputError::new)?;
+        self.keyboard(0, mapped.scan, mapped.extended, true, down)
     }
 
     fn text(&self, _text: &str) -> InputResult {
         Err(unsupported("Windows", "text"))
     }
 
-    fn media(&self, _action: MediaAction) -> InputResult {
-        Err(unsupported("Windows", "media"))
+    fn media(&self, action: MediaAction) -> InputResult {
+        let mapped = keymap::windows_media_key(action);
+        self.keyboard(mapped.vk, 0, mapped.extended, false, true)?;
+        self.keyboard(mapped.vk, 0, mapped.extended, false, false)
     }
 }

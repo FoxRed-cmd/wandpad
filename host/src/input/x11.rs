@@ -5,15 +5,17 @@
 //! XTest only reaches X11/XWayland clients; native Wayland injection is the
 //! uinput backend (#13).
 
+use std::collections::HashMap;
 use std::sync::Mutex;
 
 use x11rb::connection::{Connection, RequestConnection};
-use x11rb::protocol::xproto;
+use x11rb::protocol::xproto::{self, ConnectionExt as _};
 use x11rb::protocol::xtest::{self, ConnectionExt as _};
 use x11rb::rust_connection::RustConnection;
 
 use crate::proto::{MediaAction, MouseButton};
 
+use super::keymap;
 use super::wheel::x11_scroll;
 use super::{
     Capabilities, InputBackend, InputError, InputResult, MAX_NOTCHES, take_whole, unsupported,
@@ -29,6 +31,8 @@ pub struct X11Backend {
     root: xproto::Window,
     motion: Mutex<[f64; 2]>,
     scroll: Mutex<[f64; 2]>,
+    /// XF86 keysym → keycode for the media Commands the current keymap maps.
+    media: HashMap<u32, u8>,
 }
 
 impl X11Backend {
@@ -49,11 +53,47 @@ impl X11Backend {
         }
         let root = connection.setup().roots[screen_num].root;
 
+        // Media keys are ordinary X keycodes, but the keymap decides which
+        // one carries each XF86 keysym. Resolve them once; an action the
+        // layout does not map fails with a clear error in `media`.
+        let setup = connection.setup();
+        let first_keycode = setup.min_keycode;
+        let keycode_count = setup.max_keycode.saturating_sub(first_keycode) + 1;
+        let mapping = connection
+            .get_keyboard_mapping(first_keycode, keycode_count)
+            .map_err(|error| {
+                InputError::new(format!("cannot read the X11 keyboard mapping: {error}"))
+            })?
+            .reply()
+            .map_err(|error| {
+                InputError::new(format!("cannot read the X11 keyboard mapping: {error}"))
+            })?;
+        let mut media = HashMap::new();
+        for action in [
+            MediaAction::PlayPause,
+            MediaAction::Next,
+            MediaAction::Prev,
+            MediaAction::VolumeUp,
+            MediaAction::VolumeDown,
+            MediaAction::Mute,
+        ] {
+            let keysym = keymap::x11_media_keysym(action);
+            if let Some(keycode) = keymap::find_keysym_keycode(
+                &mapping.keysyms,
+                mapping.keysyms_per_keycode,
+                first_keycode,
+                keysym,
+            ) {
+                media.insert(keysym, keycode);
+            }
+        }
+
         Ok(Self {
             connection,
             root,
             motion: Mutex::new([0.0; 2]),
             scroll: Mutex::new([0.0; 2]),
+            media,
         })
     }
 
@@ -77,7 +117,7 @@ impl X11Backend {
 
 impl InputBackend for X11Backend {
     fn capabilities(&self) -> Capabilities {
-        Capabilities::MOUSE_ONLY
+        Capabilities::ALL
     }
 
     fn move_pointer(&self, dx: f64, dy: f64) -> InputResult {
@@ -123,16 +163,30 @@ impl InputBackend for X11Backend {
         Ok(())
     }
 
-    fn key(&self, _code: u32, _down: bool) -> InputResult {
-        Err(unsupported("X11", "keyboard"))
+    fn key(&self, code: u32, down: bool) -> InputResult {
+        let keycode = keymap::x11_keycode(code).map_err(InputError::new)?;
+        let type_ = if down {
+            xproto::KEY_PRESS_EVENT
+        } else {
+            xproto::KEY_RELEASE_EVENT
+        };
+        self.fake(type_, keycode, 0, 0)
     }
 
     fn text(&self, _text: &str) -> InputResult {
         Err(unsupported("X11", "text"))
     }
 
-    fn media(&self, _action: MediaAction) -> InputResult {
-        Err(unsupported("X11", "media"))
+    fn media(&self, action: MediaAction) -> InputResult {
+        let keysym = keymap::x11_media_keysym(action);
+        let Some(&keycode) = self.media.get(&keysym) else {
+            return Err(InputError::new(format!(
+                "the X11 keymap maps no keycode to the {action:?} media keysym; \
+                 add the XF86 keysym to the layout or use another backend"
+            )));
+        };
+        self.fake(xproto::KEY_PRESS_EVENT, keycode, 0, 0)?;
+        self.fake(xproto::KEY_RELEASE_EVENT, keycode, 0, 0)
     }
 }
 
@@ -150,5 +204,16 @@ mod tests {
         assert!(backend.capabilities().mouse);
         backend.move_pointer(4.0, 0.0).expect("move right");
         backend.move_pointer(-4.0, 0.0).expect("move back");
+    }
+
+    /// Manual smoke against a live display. Shift alone changes no window's
+    /// content; it is pressed and released in order, so it cannot stay stuck.
+    #[test]
+    #[ignore = "needs a live X11 display and presses Shift"]
+    fn presses_and_releases_a_harmless_modifier() {
+        let backend = X11Backend::new().expect("connect to the X11 display");
+        assert!(backend.capabilities().keyboard);
+        backend.key(42, true).expect("press LeftShift");
+        backend.key(42, false).expect("release LeftShift");
     }
 }

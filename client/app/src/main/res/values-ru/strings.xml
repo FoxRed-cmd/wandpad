@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Wandpad</string>
+    <string name="session_title">Сессия</string>
+    <string name="session_connecting">Подключение к Host…</string>
+    <string name="session_connected">Подключено к %1$s</string>
+    <string name="session_disconnected">Нет подключения</string>
+    <string name="session_connect">Подключить</string>
+    <string name="session_host_address">Адрес Host</string>
+    <string name="session_host_address_invalid">Укажите host:port, например 127.0.0.1:17321</string>
+    <string name="session_hint">Запустите Host, затем выполните:\nadb reverse tcp:17321 tcp:17321\nили введите LAN-адрес Host выше.</string>
+    <string name="session_rtt">%1$d мс</string>
+    <string name="session_channel">Сессия</string>
+    <string name="session_action_disconnect">Отключить</string>
+    <string name="session_notification_connecting">Подключение…</string>
+    <string name="session_notification_connected">Подключено к %1$s</string>
+    <string name="pad_content_description">Сенсорная панель</string>
+    <string name="pad_sensitivity">Чувствительность %1$d%%</string>
+    <string name="pad_sensitivity_decrease">−</string>
+    <string name="pad_sensitivity_increase">+</string>
+    <string name="pad_haptics_on">Вибрация вкл.</string>
+    <string name="pad_haptics_off">Вибрация выкл.</string>
+    <string name="pad_inertia_on">Инерция вкл.</string>
+    <string name="pad_inertia_off">Инерция выкл.</string>
+    <string name="keyboard_tab_pad">Панель</string>
+    <string name="keyboard_tab_keyboard">Клавиатура</string>
+    <string name="keyboard_hint">Кратко: следующая клавиша · Удержание: фиксация</string>
+    <string name="keyboard_ctrl">Ctrl</string>
+    <string name="keyboard_alt">Alt</string>
+    <string name="keyboard_shift">Shift</string>
+    <string name="keyboard_win">Win</string>
+</resources>

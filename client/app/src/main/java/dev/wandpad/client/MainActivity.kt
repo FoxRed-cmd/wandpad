@@ -34,10 +34,13 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -46,10 +49,18 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import dev.wandpad.client.keyboard.KeyboardController
+import dev.wandpad.client.keyboard.KeyboardLocale
+import dev.wandpad.client.keyboard.KeyboardPanel
+import dev.wandpad.client.keyboard.KeyboardSettings
 import dev.wandpad.client.pad.PadCommand
 import dev.wandpad.client.pad.PadPreferences
 import dev.wandpad.client.pad.PadSettings
@@ -143,6 +154,36 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+private enum class SessionMode {
+    PAD,
+    KEYBOARD,
+}
+
+@Composable
+private fun SessionModeToggle(
+    mode: SessionMode,
+    onModeChange: (SessionMode) -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        for ((value, label) in listOf(
+            SessionMode.PAD to R.string.keyboard_tab_pad,
+            SessionMode.KEYBOARD to R.string.keyboard_tab_keyboard,
+        )) {
+            TextButton(onClick = { onModeChange(value) }) {
+                Text(
+                    text = stringResource(label),
+                    fontWeight = if (mode == value) FontWeight.Bold else FontWeight.Normal,
+                )
+            }
+        }
+    }
+}
+
 @Composable
 fun SessionScreen(
     binder: SessionService.LocalBinder?,
@@ -157,9 +198,43 @@ fun SessionScreen(
     }
     var address by rememberSaveable { mutableStateOf(initialAddress) }
     var invalidAddress by rememberSaveable { mutableStateOf(false) }
+    var mode by rememberSaveable { mutableStateOf(SessionMode.PAD) }
     val context = LocalContext.current
     val padSettings = remember(context) { PadSettings.from(context) }
     var padPreferences by remember { mutableStateOf(padSettings.load()) }
+    val keyboardSettings = remember(context) { KeyboardSettings.from(context) }
+    var keyboardLocale by remember { mutableStateOf(keyboardSettings.loadLocale()) }
+
+    // The callback reads the latest binder so a reconnection does not leave the
+    // controller attached to a dead service.
+    val currentBinder by rememberUpdatedState(binder)
+    val keyboardController = remember {
+        KeyboardController { transitions ->
+            val target = currentBinder
+            transitions.forEach { target?.send(PadCommand.Key(it.code, it.down)) }
+        }
+    }
+
+    // Backgrounding, rotation and a lost Session all release every key. The
+    // Host also releases on disconnect; this is the defensive Client half.
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) {
+                keyboardController.releaseAll()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            keyboardController.releaseAll()
+        }
+    }
+    LaunchedEffect(state) {
+        if (state !is SessionState.Connected) {
+            keyboardController.releaseAll()
+        }
+    }
 
     Column(
         modifier = modifier
@@ -168,18 +243,49 @@ fun SessionScreen(
     ) {
         StatusRow(state)
         when (state) {
-            is SessionState.Connected -> PadSurface(
-                preferences = padPreferences,
-                keyboardAvailable = Capability.KEYBOARD in state.capabilities,
-                onPreferencesChange = { updated ->
-                    padPreferences = updated
-                    padSettings.save(updated)
-                },
-                onCommand = { binder?.send(it) },
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
-            )
+            is SessionState.Connected -> {
+                val keyboardAvailable = Capability.KEYBOARD in state.capabilities
+                if (keyboardAvailable) {
+                    SessionModeToggle(
+                        mode = mode,
+                        onModeChange = { next ->
+                            if (next == SessionMode.PAD) {
+                                // Keep a locked modifier down for Shift+click,
+                                // but do not leave a held letter behind.
+                                keyboardController.releaseTemporary()
+                            }
+                            mode = next
+                        },
+                    )
+                }
+                if (keyboardAvailable && mode == SessionMode.KEYBOARD) {
+                    KeyboardPanel(
+                        locale = keyboardLocale,
+                        onLocaleChange = { locale ->
+                            keyboardLocale = locale
+                            keyboardSettings.saveLocale(locale)
+                        },
+                        controller = keyboardController,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth(),
+                    )
+                } else {
+                    PadSurface(
+                        preferences = padPreferences,
+                        keyboardAvailable = keyboardAvailable,
+                        onPreferencesChange = { updated ->
+                            padPreferences = updated
+                            padSettings.save(updated)
+                        },
+                        onCommand = { binder?.send(it) },
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
+                    )
+                }
+            }
 
             is SessionState.Connecting -> Centered {
                 HostAddressField(
