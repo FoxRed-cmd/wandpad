@@ -13,9 +13,10 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use wandpad::input::Command;
 use wandpad::input::FakeBackend;
-use wandpad::net::Server;
+use wandpad::net::{DisconnectHandle, Server};
 use wandpad::proto::{self, MediaAction, Message, MouseButton};
 use wandpad::session::SessionConfig;
+use wandpad::status::StatusHandle;
 
 const HELLO: &str = include_str!("../../protocol/fixtures/hello.json");
 const STEP: Duration = Duration::from_millis(5);
@@ -27,6 +28,8 @@ type Ws = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 struct TestHost {
     url: String,
     backend: Arc<FakeBackend>,
+    disconnects: DisconnectHandle,
+    status: StatusHandle,
     shutdown: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<()>>,
 }
@@ -34,10 +37,22 @@ struct TestHost {
 impl TestHost {
     async fn start(config: SessionConfig) -> Self {
         let backend = Arc::new(FakeBackend::new());
-        let server = Server::bind(("127.0.0.1", 0), backend.clone(), config)
-            .await
-            .expect("bind the test Host");
+        let status = StatusHandle::new(0, config.text_full);
+        let server =
+            Server::bind_with_status(("127.0.0.1", 0), backend.clone(), config, status.clone())
+                .await
+                .expect("bind the test Host");
         let address = server.local_addr().expect("read the bound address");
+        assert!(
+            status.snapshot().listening,
+            "binding the listener makes it listening"
+        );
+        assert_eq!(
+            status.snapshot().port,
+            address.port(),
+            "status reports the actually bound port"
+        );
+        let disconnects = server.disconnect_handle();
         let (shutdown, stopped) = oneshot::channel();
         let task = tokio::spawn(async move {
             server
@@ -51,6 +66,8 @@ impl TestHost {
         Self {
             url: format!("ws://{address}/"),
             backend,
+            disconnects,
+            status,
             shutdown: Some(shutdown),
             task: Some(task),
         }
@@ -73,6 +90,10 @@ impl TestHost {
                 .expect("the server stops cleanly")
                 .expect("the server task does not panic");
         }
+        assert!(
+            !self.status.snapshot().listening,
+            "a stopped server no longer reports a running listener"
+        );
     }
 
     async fn wait_for_commands(&self, expected: usize) -> Vec<Command> {
@@ -218,6 +239,36 @@ async fn hello_is_answered_with_hello_ok() {
     assert!(hello_ok.text_full);
 
     drop(socket);
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn a_socket_is_only_counted_as_a_session_after_hello() {
+    let host = TestHost::start(config()).await;
+    let mut socket = host.connect().await;
+
+    // The WebSocket is open, but no handshake has happened yet.
+    assert_eq!(host.status.snapshot().active_sessions, 0);
+
+    hello(&mut socket).await;
+    assert_eq!(
+        host.status.snapshot().active_sessions,
+        1,
+        "a valid hello starts the Session"
+    );
+
+    drop(socket);
+    timeout(DEADLINE, async {
+        loop {
+            if host.status.snapshot().active_sessions == 0 {
+                return;
+            }
+            sleep(STEP).await;
+        }
+    })
+    .await
+    .expect("the Session count drops when the socket closes");
+
     host.stop().await;
 }
 
@@ -690,5 +741,31 @@ async fn disconnect_mid_hold_releases_keys_and_buttons() {
         down: false
     }));
 
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn the_host_disconnect_button_ends_the_session_and_releases_input() {
+    let host = TestHost::start(config()).await;
+    let mut socket = host.connect().await;
+    hello(&mut socket).await;
+
+    send(&mut socket, r#"{"t":"key","code":30,"down":true}"#).await;
+    host.wait_for_commands(1).await;
+
+    host.disconnects.disconnect_all();
+
+    assert_eq!(expect_close(&mut socket).await, Some(1000));
+    let commands = host.wait_for_commands(2).await;
+    assert_eq!(
+        commands.last(),
+        Some(&Command::Key {
+            code: 30,
+            down: false
+        }),
+        "held input is released before the Session ends"
+    );
+
+    drop(socket);
     host.stop().await;
 }

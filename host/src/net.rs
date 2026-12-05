@@ -17,15 +17,15 @@ use axum::extract::ws::{CloseFrame, Message as WsMessage, WebSocket, WebSocketUp
 use axum::response::Response;
 use axum::routing::any;
 use tokio::net::TcpListener;
+use tokio::sync::broadcast;
 use tokio::time::MissedTickBehavior;
 use tungstenite::error::Error as TungsteniteError;
 
+use crate::config::DEFAULT_PORT;
 use crate::input::{self, FakeBackend, InputBackend};
 use crate::proto::{self, error_code};
 use crate::session::{CommandQueueHandle, Session, SessionConfig, Step};
-
-/// The default TCP port from `docs/spec.md` section 5.
-pub const DEFAULT_PORT: u16 = 17321;
+use crate::status::StatusHandle;
 
 /// RFC 6455 normal closure.
 const CLOSE_NORMAL: u16 = 1000;
@@ -36,6 +36,22 @@ const CLOSE_PROTOCOL_ERROR: u16 = 1002;
 struct AppState {
     backend: Arc<dyn InputBackend>,
     config: SessionConfig,
+    status: StatusHandle,
+    disconnect: broadcast::Sender<()>,
+}
+
+/// Asks every live Session to end, releasing held input through the normal
+/// Session teardown path.
+#[derive(Debug, Clone)]
+pub struct DisconnectHandle {
+    signal: broadcast::Sender<()>,
+}
+
+impl DisconnectHandle {
+    /// End every active Session.
+    pub fn disconnect_all(&self) {
+        let _ = self.signal.send(());
+    }
 }
 
 /// A bound Host, ready to serve one or more Sessions.
@@ -43,6 +59,8 @@ pub struct Server {
     listener: TcpListener,
     backend: Arc<dyn InputBackend>,
     config: SessionConfig,
+    status: StatusHandle,
+    disconnect: broadcast::Sender<()>,
 }
 
 impl Server {
@@ -52,12 +70,35 @@ impl Server {
         backend: Arc<dyn InputBackend>,
         config: SessionConfig,
     ) -> io::Result<Self> {
+        let status = StatusHandle::new(DEFAULT_PORT, config.text_full);
+        Self::bind_with_status(address, backend, config, status).await
+    }
+
+    /// Bind the WebSocket endpoint and publish its state through `status`.
+    pub async fn bind_with_status(
+        address: impl tokio::net::ToSocketAddrs,
+        backend: Arc<dyn InputBackend>,
+        config: SessionConfig,
+        status: StatusHandle,
+    ) -> io::Result<Self> {
         let listener = TcpListener::bind(address).await?;
+        let address = listener.local_addr()?;
+        status.set_listening(address.port());
+        let (disconnect, _) = broadcast::channel(16);
         Ok(Self {
             listener,
             backend,
             config,
+            status,
+            disconnect,
         })
+    }
+
+    /// A cloneable handle that can end every live Session.
+    pub fn disconnect_handle(&self) -> DisconnectHandle {
+        DisconnectHandle {
+            signal: self.disconnect.clone(),
+        }
     }
 
     /// The address the endpoint is actually bound to (useful with port 0).
@@ -70,15 +111,20 @@ impl Server {
     where
         F: Future<Output = ()> + Send + 'static,
     {
+        let status = self.status.clone();
         let state = AppState {
             backend: self.backend,
             config: self.config,
+            status: self.status,
+            disconnect: self.disconnect,
         };
         let app = Router::new().route("/", any(ws_handler)).with_state(state);
 
-        axum::serve(self.listener, app)
+        let result = axum::serve(self.listener, app)
             .with_graceful_shutdown(shutdown)
-            .await
+            .await;
+        status.set_stopped();
+        result
     }
 }
 
@@ -109,10 +155,33 @@ struct Terminal {
     reason: &'static str,
 }
 
+/// Keeps the shared Session count accurate for the whole connection lifetime,
+/// including early returns and panics.
+struct ActiveSession {
+    status: StatusHandle,
+}
+
+impl ActiveSession {
+    fn new(status: StatusHandle) -> Self {
+        status.session_started();
+        Self { status }
+    }
+}
+
+impl Drop for ActiveSession {
+    fn drop(&mut self) {
+        self.status.session_ended();
+    }
+}
+
 async fn handle_socket(mut socket: WebSocket, state: AppState) {
+    // A TCP/WebSocket connection is not yet a Session: only a valid `hello`
+    // starts one, so unauthenticated sockets never show up in status.
+    let mut active: Option<ActiveSession> = None;
     let mut session = Session::new(state.config.clone(), Instant::now());
     let commands = session.commands();
     let worker = tokio::spawn(inject_commands(commands.clone(), state.backend.clone()));
+    let mut disconnect = state.disconnect.subscribe();
 
     let mut heartbeat = tokio::time::interval(state.config.heartbeat_interval);
     heartbeat.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -123,6 +192,9 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
                 match incoming {
                     Some(Ok(WsMessage::Text(text))) => {
                         let step = session.on_text(text.as_str(), Instant::now());
+                        if active.is_none() && session.is_active() {
+                            active = Some(ActiveSession::new(state.status.clone()));
+                        }
                         if let Some(terminal) = handle_step(&mut socket, step).await {
                             break 'session Some(terminal);
                         }
@@ -176,6 +248,16 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
                     };
                     break 'session Some(terminal);
                 }
+            }
+            signal = disconnect.recv() => {
+                if signal.is_ok() {
+                    break 'session Some(Terminal {
+                        code: CLOSE_NORMAL,
+                        reason: "disconnected by the Host",
+                    });
+                }
+                // The Server was dropped; shutdown handles the sockets.
+                break 'session None;
             }
         }
     };
