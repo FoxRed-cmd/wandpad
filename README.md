@@ -4,11 +4,11 @@ Turn an Android phone into a wireless touchpad, keyboard and media remote for a 
 
 Host runs on Windows and Linux; Client is a native Android app. Pair once by scanning a QR from the Host window, then reconnect automatically. Control stays on the LAN: no cloud, no account, no telemetry.
 
-**Status:** walking skeleton. The CLI, the Client shell, the shared protocol fixtures and CI exist; networking, input and the real UI arrive in later slices.
+**Status:** early v1. The Host has a plaintext WebSocket Session and X11, Windows and Wayland/uinput input backends; the Client has the Pad and foreground-service shell. TLS, Pairing, the full text path and the paired-Client UI arrive in later slices.
 
-The full design is in [docs/spec.md](docs/spec.md), vocabulary in [GLOSSARY.md](GLOSSARY.md), decisions in [docs/adr/](docs/adr/).
+The full design is in [docs/spec.md](docs/spec.md), vocabulary in [GLOSSARY.md](GLOSSARY.md), decisions in [docs/adr/](docs/adr/). On Linux Wayland, run [`wandpad setup`](docs/wayland.md) once, then log out and back in.
 
-Planned platform support: Windows 10/11; Linux Wayland (GNOME, KDE, wlroots) and X11; Android 8.0+.
+Platform support: Windows 10/11; Linux Wayland (GNOME, KDE, wlroots) and X11; Android 8.0+. Wayland permissions and the manual check matrix are in [docs/wayland.md](docs/wayland.md).
 
 ## Repository layout
 
