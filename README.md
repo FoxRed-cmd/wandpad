@@ -58,4 +58,4 @@ The unit tests read the shared fixtures from `protocol/fixtures`; Gradle passes 
 
 ## License
 
-MIT OR Apache-2.0.
+MIT.

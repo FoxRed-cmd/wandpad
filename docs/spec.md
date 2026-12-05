@@ -20,7 +20,7 @@ Primary scenario: the couch. Media control, cursor, scroll, typing a title into 
 | Transport | TLS 1.3 WebSocket, JSON text frames; UDP deferred |
 | Discovery | QR from the Host window, manual IP, saved Hosts; mDNS deferred |
 | Client deps | OkHttp, kotlinx.serialization, DataStore, Android Keystore, CameraX + ZXing (no Play Services) |
-| License | MIT OR Apache-2.0; no GPL/AGPL code, ideas only |
+| License | MIT; no GPL/AGPL code, ideas only |
 
 ## 3. Architecture
 
@@ -158,7 +158,7 @@ host/        Rust crate: src/{net,pairing,proto,input,text,ui,config,cli}
 client/      Android Gradle project
 protocol/    fixtures (JSON) used by both sides' tests
 docs/        spec.md, adr/, protocol notes as they grow
-GLOSSARY.md  LICENSE-MIT  LICENSE-APACHE  README.md
+GLOSSARY.md  LICENSE-MIT  README.md
 ```
 
 CI: `cargo fmt --check`, clippy `-D warnings`, tests on Linux and Windows; `./gradlew assembleDebug test lint` with JDK 21; protocol fixtures validated on both sides. Release workflow builds Linux (glibc baseline) and Windows binaries, `.deb`, `.rpm`, AppImage, NSIS and the APK. Host and Client share one `vX.Y.Z` tag; wire protocol stays `proto: 1`.
