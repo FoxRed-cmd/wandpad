@@ -1,5 +1,7 @@
 package dev.wandpad.client.session
 
+import dev.wandpad.client.protocol.Capability
+
 /** What the UI needs to know about the one Session this Client has. */
 sealed interface SessionState {
     data object Connecting : SessionState
@@ -9,6 +11,8 @@ sealed interface SessionState {
         val version: String,
         val textFull: Boolean,
         val rttMs: Long? = null,
+        /** Capabilities of the Host's backend, from `hello_ok`. */
+        val capabilities: Set<Capability> = emptySet(),
     ) : SessionState
 
     data class Disconnected(val message: String) : SessionState

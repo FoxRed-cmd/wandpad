@@ -64,7 +64,7 @@ TLS 1.3 WebSocket, one connection, JSON text frames. Envelope: `{"t":"<type>", .
 | Direction | Type | Payload |
 | --- | --- | --- |
 | C→H | `hello` | `proto`, client name, version, platform |
-| H→C | `hello_ok` / `challenge` | host name, version, `nonce`, `text_full` |
+| H→C | `hello_ok` / `challenge` | host name, version, `nonce`, `text_full`, backend capabilities (`hello_ok`) |
 | C→H | `pair` | `token`, client name |
 | H→C | `pair_result` | `ok`, `pairing_id`, `secret`, capabilities, or `reason` |
 | C→H | `auth` | `pairing_id`, `mac` |

@@ -2,5 +2,6 @@
   "t": "hello_ok",
   "host_name": "desk",
   "version": "0.1.0",
-  "text_full": true
+  "text_full": true,
+  "capabilities": ["mouse", "keyboard", "media"]
 }

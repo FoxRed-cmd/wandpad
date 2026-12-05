@@ -79,9 +79,12 @@ impl Server {
     pub async fn bind_with_status(
         address: impl tokio::net::ToSocketAddrs,
         backend: Arc<dyn InputBackend>,
-        config: SessionConfig,
+        mut config: SessionConfig,
         status: StatusHandle,
     ) -> io::Result<Self> {
+        // The Client needs to know what this backend can inject before it
+        // chooses gestures (a mouse-only Host must not receive a pinch key).
+        config.capabilities = backend.capabilities();
         let listener = TcpListener::bind(address).await?;
         let address = listener.local_addr()?;
         status.set_listening(address.port());

@@ -50,6 +50,16 @@ class ProtocolContractTest {
     }
 
     @Test
+    fun helloOkCarriesTheHostCapabilitiesThatGatePinch() {
+        val helloOk = Protocol.decode(File(fixtures, "hello_ok.json").readText()) as HelloOk
+
+        assertEquals(
+            setOf(Capability.MOUSE, Capability.KEYBOARD, Capability.MEDIA),
+            helloOk.capabilities?.toSet(),
+        )
+    }
+
+    @Test
     fun helloNegotiatesProtocolVersionOne() {
         val hello = Protocol.decode(File(fixtures, "hello.json").readText()) as Hello
 
