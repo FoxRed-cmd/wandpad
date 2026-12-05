@@ -1,7 +1,12 @@
 package dev.wandpad.client.session
 
 import dev.wandpad.client.pad.PadCommand
+import dev.wandpad.client.protocol.Auth
+import dev.wandpad.client.protocol.AuthFail
+import dev.wandpad.client.protocol.AuthOk
+import dev.wandpad.client.protocol.Busy
 import dev.wandpad.client.protocol.Bye
+import dev.wandpad.client.protocol.Challenge
 import dev.wandpad.client.protocol.ErrorMessage
 import dev.wandpad.client.protocol.Evicted
 import dev.wandpad.client.protocol.HelloOk
@@ -26,15 +31,17 @@ import okhttp3.WebSocketListener
  * The Client trusts exactly the fingerprint saved for the address: a matching
  * certificate connects, any other certificate aborts with a distinct "host
  * identity changed" error, and plaintext is never attempted. After the
- * handshake it sends `hello`, waits for `hello_ok` and then forwards Pad
- * Commands. A heartbeat `ping` every second keeps the Host's Session alive;
- * `pong` also supplies the RTT shown in the UI.
+ * handshake it sends `hello`, answers the Host's `challenge` with
+ * `HMAC-SHA256(secret, nonce)` and only then forwards Pad Commands. A
+ * heartbeat `ping` every second keeps the Host's Session alive; `pong` also
+ * supplies the RTT shown in the UI.
  */
 class HostConnection(
     private val scope: CoroutineScope,
     private val clientName: String,
     private val clientVersion: String,
     private val pinned: PinnedHost,
+    private val pairing: PairingCredentials,
     private val onState: (SessionState) -> Unit,
 ) {
     val url: String = pinned.address.url
@@ -56,7 +63,16 @@ class HostConnection(
     private var connected = false
 
     @Volatile
-    private var host: HelloOk? = null
+    private var hostName: String = pairing.metadata.hostName
+
+    @Volatile
+    private var hostVersion: String = ""
+
+    @Volatile
+    private var textFull: Boolean = false
+
+    @Volatile
+    private var capabilities: Set<dev.wandpad.client.protocol.Capability> = emptySet()
 
     @Volatile
     private var lastPongMs = 0L
@@ -97,7 +113,7 @@ class HostConnection(
         heartbeat = null
         socket?.close(CODE_NORMAL, "client closed")
         socket = null
-        host = null
+        capabilities = emptySet()
         http.dispatcher.executorService.shutdown()
         http.connectionPool.evictAll()
     }
@@ -122,32 +138,47 @@ class HostConnection(
         }
     }
 
-    private fun connectedState(rttMs: Long? = null): SessionState.Connected? {
-        val hello = host ?: return null
-        return SessionState.Connected(
-            hostName = hello.hostName,
-            version = hello.version,
-            textFull = hello.textFull,
+    private fun connectedState(rttMs: Long? = null): SessionState.Connected =
+        SessionState.Connected(
+            hostName = hostName,
+            version = hostVersion,
+            textFull = textFull,
             rttMs = rttMs,
-            // An older Host sends no capabilities. Treat that as mouse-only:
-            // never emit a key the Host may reject while still scrolling.
-            capabilities = hello.capabilities?.toSet() ?: emptySet(),
+            capabilities = capabilities,
+        )
+
+    private fun onChallenge(challenge: Challenge) {
+        if (connected) {
+            return
+        }
+        hostName = challenge.hostName
+        hostVersion = challenge.version
+        textFull = challenge.textFull
+        socket?.send(
+            Protocol.encode(
+                Auth(
+                    pairingId = pairing.metadata.pairingId,
+                    mac = PairingProof.mac(pairing.secret, challenge.nonce),
+                ),
+            ),
         )
     }
 
-    private fun onHelloOk(hello: HelloOk) {
-        host = hello
+    private fun onAuthOk(ok: AuthOk) {
+        hostName = ok.hostName
+        textFull = ok.textFull
+        capabilities = ok.capabilities.toSet()
         connected = true
         connecting = false
         lastPongMs = System.currentTimeMillis()
-        onState(connectedState() ?: return)
+        onState(connectedState())
         startHeartbeat()
     }
 
     private fun onPong(pong: Pong) {
         lastPongMs = System.currentTimeMillis()
         val rtt = (lastPongMs - pong.ts).coerceAtLeast(0L)
-        connectedState(rtt)?.let(onState)
+        onState(connectedState(rtt))
     }
 
     private fun disconnect(message: String) {
@@ -181,8 +212,26 @@ class HostConnection(
             }
 
             when (message) {
-                is HelloOk -> onHelloOk(message)
+                is Challenge -> onChallenge(message)
+                is AuthOk -> onAuthOk(message)
+                is AuthFail -> {
+                    disconnect("Authentication failed: ${message.reason}")
+                    webSocket.close(CODE_NORMAL, "auth failed")
+                }
+
+                is Busy -> {
+                    disconnect(message.reason)
+                    webSocket.close(CODE_NORMAL, "busy")
+                }
+
                 is Pong -> onPong(message)
+
+                is HelloOk -> {
+                    // A Host that accepts hello without a challenge would be
+                    // silently trusted; never fall back to that.
+                    disconnect("The Host did not require authentication. Update Wandpad.")
+                    webSocket.close(CODE_PROTOCOL_ERROR, "authentication missing")
+                }
 
                 is ErrorMessage -> {
                     disconnect(message.message)

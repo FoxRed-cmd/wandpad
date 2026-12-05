@@ -1,4 +1,4 @@
-//! Shared helpers for the TLS integration tests.
+//! Shared helpers for the TLS and pairing integration tests.
 //!
 //! Each test file compiles its own copy of this module, so unused helpers are
 //! expected in files that only need some of them.
@@ -9,9 +9,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use futures_util::{SinkExt, StreamExt};
+use hmac::{Hmac, Mac};
 use rustls::pki_types::CertificateDer;
+use sha2::Sha256;
 use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -19,9 +22,12 @@ use tokio::time::{sleep, timeout};
 use tokio_tungstenite::MaybeTlsStream;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Error as WsError;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
 use wandpad::identity::HostIdentity;
 use wandpad::input::{Command, FakeBackend};
 use wandpad::net::{DisconnectHandle, Server};
+use wandpad::pairing::{HostAdvertisement, PairSubmission, PairingManager};
+use wandpad::proto::{self, Capability, Message};
 use wandpad::session::SessionConfig;
 use wandpad::status::StatusHandle;
 
@@ -57,6 +63,95 @@ impl Drop for TempDir {
 
 pub fn generate_identity(directory: &Path) -> HostIdentity {
     HostIdentity::load_or_generate(directory).expect("generate a test Host identity")
+}
+
+/// An advertisement for a test Host; the QR is never scanned in tests.
+pub fn advertisement(port: u16) -> HostAdvertisement {
+    HostAdvertisement {
+        host: "127.0.0.1".to_owned(),
+        port,
+        fingerprint: "AA:BB".to_owned(),
+        name: "desk".to_owned(),
+    }
+}
+
+/// A pairing store in `directory`, empty until a test pairs.
+pub fn pairing_manager(directory: &Path) -> Arc<PairingManager> {
+    Arc::new(
+        PairingManager::load(directory.join("pairings.toml"), advertisement(17321))
+            .expect("load the test pairing store"),
+    )
+}
+
+/// Create one approved pairing and return `(pairing_id, secret_hex)`.
+pub fn issue_pairing(manager: &PairingManager) -> (String, String) {
+    let now = Instant::now();
+    let offer = manager.start_pairing(now);
+    let PairSubmission::Pending { id, .. } = manager.submit_pair(
+        &offer.code,
+        "test-client",
+        "127.0.0.1".parse().unwrap(),
+        now,
+    ) else {
+        panic!("the test code was accepted");
+    };
+    let result = manager
+        .approve(
+            &id,
+            vec![Capability::Mouse, Capability::Keyboard, Capability::Media],
+            now,
+        )
+        .expect("approve the test pairing");
+    (
+        result.pairing_id.expect("pairing id"),
+        result.secret.expect("pairing secret"),
+    )
+}
+
+pub fn mac_hex(secret_hex: &str, nonce: &str) -> String {
+    let secret = hex::decode(secret_hex).expect("hex secret");
+    let mut mac = Hmac::<Sha256>::new_from_slice(&secret).expect("HMAC key");
+    mac.update(nonce.as_bytes());
+    hex::encode(mac.finalize().into_bytes())
+}
+
+/// Send `hello`, read the `challenge`, answer `auth`, expect `auth_ok`.
+pub async fn authenticate(socket: &mut Ws, pairing_id: &str, secret_hex: &str) {
+    const HELLO: &str = include_str!("../../../protocol/fixtures/hello.json");
+    socket
+        .send(WsMessage::Text(HELLO.to_owned().into()))
+        .await
+        .expect("send hello");
+    let frame = socket
+        .next()
+        .await
+        .expect("a challenge")
+        .expect("a valid frame");
+    let WsMessage::Text(text) = frame else {
+        panic!("expected a text challenge, got {frame:?}");
+    };
+    let Message::Challenge(challenge) = proto::decode(&text).expect("decode the challenge") else {
+        panic!("expected a challenge, got {text}");
+    };
+    let mac = mac_hex(secret_hex, &challenge.nonce);
+    socket
+        .send(WsMessage::Text(
+            format!(r#"{{"t":"auth","pairing_id":"{pairing_id}","mac":"{mac}"}}"#).into(),
+        ))
+        .await
+        .expect("send auth");
+    let frame = socket
+        .next()
+        .await
+        .expect("auth_ok")
+        .expect("a valid frame");
+    let WsMessage::Text(text) = frame else {
+        panic!("expected auth_ok, got {frame:?}");
+    };
+    assert!(
+        matches!(proto::decode(&text), Ok(Message::AuthOk(_))),
+        "expected auth_ok, got {text}"
+    );
 }
 
 /// A TLS 1.3 client configuration that trusts exactly `certificate`.
@@ -150,6 +245,7 @@ impl RunningHost {
             config,
             status.clone(),
             identity,
+            Arc::new(PairingManager::in_memory(advertisement(0))),
         )
         .await
         .expect("bind the test Host");

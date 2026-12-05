@@ -45,8 +45,17 @@ class SessionService : Service() {
 
     private val lifecycle = SessionLifecycle()
     private var connection: HostConnection? = null
+    private var pairingConnection: PairingConnection? = null
     private var pinnedHost: PinnedHost? = null
+    private var hostPairing: PairingCredentials? = null
     private var wifiLock: WifiManager.WifiLock? = null
+
+    private val pairingStore by lazy {
+        PairingStore(
+            SharedPreferencesPairingStorage(this),
+            AndroidKeystoreSecretStore(this),
+        )
+    }
 
     /** Main-confined: every mutation happens in [onStartCommand], [publish] or [stopSession]. */
     private var stopping = false
@@ -67,27 +76,41 @@ class SessionService : Service() {
         // never gets here, which is why MainActivity starts on every onStart.
         stopping = false
 
-        val address = HostSettings.load(this)
-        val fingerprint = HostSettings.loadFingerprint(this, address)
-        if (fingerprint == null) {
-            // No TOFU and no plaintext fallback: until a fingerprint is
-            // entered there is no identity to verify. Check before starting
-            // the foreground notification, so a first launch does not flash
-            // it only to stop again.
+        if (intent?.action == ACTION_PAIR) {
+            startForegroundWithType(
+                buildNotification(getString(R.string.session_notification_connecting)),
+            )
+            acquireWifiLock()
+            startPairing(intent)
+            return START_NOT_STICKY
+        }
+
+        val credentials = runCatching { pairingStore.current() }.getOrElse { error ->
             _state.value = SessionState.Disconnected(
-                getString(R.string.session_identity_missing),
+                getString(R.string.pair_pair_store_failed, error.message ?: "Keystore error"),
+            )
+            lifecycle.disconnect()
+            stopSession()
+            return START_NOT_STICKY
+        }
+        if (credentials == null) {
+            // No pairing, no secret and no plaintext fallback. Check before the
+            // foreground notification so a first launch does not flash it.
+            _state.value = SessionState.Disconnected(
+                getString(R.string.pair_required),
             )
             lifecycle.disconnect()
             stopSession()
             return START_NOT_STICKY
         }
 
-        startForegroundWithType(buildNotification(getString(R.string.session_notification_connecting)))
+        startForegroundWithType(
+            buildNotification(getString(R.string.session_notification_connecting)),
+        )
         acquireWifiLock()
 
-        val pinned = PinnedHost(address, fingerprint)
         val shouldConnect = lifecycle.start()
-        val rebuilt = ensureConnection(pinned)
+        val rebuilt = ensureConnection(credentials)
         if (shouldConnect || rebuilt) {
             connection?.connect()
         }
@@ -98,6 +121,7 @@ class SessionService : Service() {
 
     override fun onDestroy() {
         lifecycle.destroyed()
+        pairingConnection?.cancel()
         connection?.close()
         releaseWifiLock()
         scope.cancel()
@@ -142,6 +166,8 @@ class SessionService : Service() {
 
     /** User asked to end the Session from the notification or the UI. */
     fun disconnect() {
+        pairingConnection?.cancel()
+        pairingConnection = null
         connection?.close()
         _state.value = SessionState.Disconnected(getString(R.string.session_disconnected))
         lifecycle.disconnect()
@@ -163,26 +189,113 @@ class SessionService : Service() {
     }
 
     /**
-     * Return the connection for [pinned], replacing the old one when the
-     * address or pinned identity changed or the old connection was closed.
+     * Run one QR/manual pairing exchange. The secret and the fingerprint pin
+     * are stored only after the Host reports a successful `pair_result`.
+     */
+    private fun startPairing(intent: Intent) {
+        val host = intent.getStringExtra(EXTRA_HOST) ?: return pairingFailed("The Host address is missing.")
+        val port = intent.getIntExtra(EXTRA_PORT, 0)
+        val token = intent.getStringExtra(EXTRA_TOKEN) ?: return pairingFailed("The pairing code is missing.")
+        val hostName = intent.getStringExtra(EXTRA_HOST_NAME) ?: "Wandpad Host"
+        val address = HostAddress.parse("$host:$port")
+            ?: return pairingFailed("The Host address is invalid.")
+        val fingerprint = intent.getStringExtra(EXTRA_FINGERPRINT)?.let {
+            Fingerprint.parse(it) ?: return pairingFailed("The Host fingerprint is invalid.")
+        }
+
+        connection?.close()
+        connection = null
+        hostPairing = null
+        pairingConnection?.cancel()
+        _state.value = SessionState.Connecting
+        updateNotification(getString(R.string.pair_pairing))
+
+        val version = packageManager.getPackageInfo(packageName, 0).versionName ?: "0.1.0"
+        val attempt = PairingConnection(
+            scope = scope,
+            clientName = Build.MODEL?.ifBlank { "Android" } ?: "Android",
+            clientVersion = version,
+            request = PairingRequest(
+                address = address,
+                token = token,
+                fingerprint = fingerprint,
+                hostName = hostName,
+            ),
+            onOutcome = { outcome -> scope.launch { onPairingOutcome(outcome) } },
+        )
+        pairingConnection = attempt
+        attempt.connect()
+    }
+
+    private fun onPairingOutcome(outcome: PairingOutcome) {
+        pairingConnection = null
+        if (stopping) {
+            return
+        }
+        when (outcome) {
+            is PairingOutcome.Failed -> pairingFailed(outcome.reason)
+            is PairingOutcome.Paired -> {
+                try {
+                    pairingStore.save(outcome.credentials.metadata, outcome.credentials.secret)
+                } catch (error: Exception) {
+                    pairingFailed(
+                        getString(R.string.pair_pair_store_failed, error.message ?: "Keystore error"),
+                    )
+                    return
+                }
+                // Pairing is done; authenticate the new credential now.
+                lifecycle.destroyed()
+                lifecycle.start()
+                _state.value = SessionState.Connecting
+                updateNotification(getString(R.string.session_notification_connecting))
+                if (ensureConnection(outcome.credentials)) {
+                    connection?.connect()
+                }
+            }
+        }
+    }
+
+    private fun pairingFailed(message: String) {
+        _state.value = SessionState.Disconnected(message)
+        lifecycle.disconnect()
+        stopSession()
+    }
+
+    /**
+     * Return the connection for the stored Pairing, replacing the old one when
+     * the address, identity or secret changed, or the old connection closed.
      *
      * Returns true when a new [HostConnection] was built and must be
      * connected.
      */
-    private fun ensureConnection(pinned: PinnedHost): Boolean {
+    private fun ensureConnection(credentials: PairingCredentials): Boolean {
+        val address = credentials.metadata.address
+        val fingerprint = credentials.metadata.fingerprint ?: run {
+            pairingFailed(getString(R.string.session_identity_missing))
+            return false
+        }
+        val pinned = PinnedHost(address, fingerprint)
         val current = connection
-        if (current != null && !current.isClosed && pinned == pinnedHost) {
+        if (
+            current != null &&
+            !current.isClosed &&
+            pinned == pinnedHost &&
+            credentials == hostPairing
+        ) {
             return false
         }
         current?.close()
         pinnedHost = pinned
+        hostPairing = credentials
         val version = packageManager.getPackageInfo(packageName, 0).versionName ?: "0.1.0"
         connection = HostConnection(
             scope = scope,
             clientName = Build.MODEL?.ifBlank { "Android" } ?: "Android",
             clientVersion = version,
             pinned = pinned,
-            onState = ::publish,        )
+            pairing = credentials,
+            onState = ::publish,
+        )
         return true
     }
 
@@ -284,6 +397,24 @@ class SessionService : Service() {
 
     companion object {
         const val ACTION_DISCONNECT = "dev.wandpad.client.action.DISCONNECT"
+        const val ACTION_PAIR = "dev.wandpad.client.action.PAIR"
+        const val EXTRA_HOST = "dev.wandpad.client.extra.HOST"
+        const val EXTRA_PORT = "dev.wandpad.client.extra.PORT"
+        const val EXTRA_TOKEN = "dev.wandpad.client.extra.TOKEN"
+        const val EXTRA_FINGERPRINT = "dev.wandpad.client.extra.FINGERPRINT"
+        const val EXTRA_HOST_NAME = "dev.wandpad.client.extra.HOST_NAME"
+
+        /** Build the intent the Activity uses to start a pairing attempt. */
+        fun pairIntent(context: Context, request: PairingRequest): Intent =
+            Intent(context, SessionService::class.java).apply {
+                action = ACTION_PAIR
+                putExtra(EXTRA_HOST, request.address.host)
+                putExtra(EXTRA_PORT, request.address.port)
+                putExtra(EXTRA_TOKEN, request.token)
+                putExtra(EXTRA_HOST_NAME, request.hostName)
+                request.fingerprint?.let { putExtra(EXTRA_FINGERPRINT, it.hex) }
+            }
+
         private const val CHANNEL_ID = "session"
         private const val NOTIFICATION_ID = 1
     }

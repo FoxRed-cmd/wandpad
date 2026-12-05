@@ -1,8 +1,10 @@
-//! Session state: handshake, routing, heartbeat, backpressure and release-all.
+//! Session state: routing, heartbeat, backpressure, capability gating and
+//! release-all.
 //!
 //! This module is transport-free on purpose: [`Session::on_text`] takes one
 //! wire frame and returns what the connection must do next. The WebSocket
-//! server in [`crate::net`] owns the socket, timers and real time.
+//! server in [`crate::net`] owns the socket, timers and real time; the
+//! `hello`/`challenge`/`auth` handshake lives in [`crate::auth`].
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,18 +14,18 @@ use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
 use crate::input::{Capabilities, Command};
-use crate::proto::{self, CloseDecision, Error, HelloOk, Message, MouseButton, Pong, Rejection};
+use crate::proto::{self, CloseDecision, Error, Message, MouseButton, Pong, Rejection};
 
 /// Tunables for one Session.
 #[derive(Debug, Clone)]
 pub struct SessionConfig {
-    /// Name advertised in `hello_ok`.
+    /// Name advertised in `challenge`/`auth_ok`.
     pub host_name: String,
-    /// Host version advertised in `hello_ok`.
+    /// Host version advertised in `challenge`.
     pub version: String,
     /// Whether the Host can type arbitrary Unicode.
     pub text_full: bool,
-    /// What the chosen input backend can inject, advertised in `hello_ok`.
+    /// What the chosen input backend can inject.
     pub capabilities: Capabilities,
     /// How often the connection checks for silence.
     pub heartbeat_interval: Duration,
@@ -64,12 +66,6 @@ pub enum Step {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Phase {
-    AwaitingHello,
-    Active,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Held {
     Key(u32),
     Button(MouseButton),
@@ -79,21 +75,22 @@ enum Held {
 #[derive(Debug)]
 pub struct Session {
     config: SessionConfig,
-    phase: Phase,
     queue: CommandQueueHandle,
     held: Vec<Held>,
     last_seen: Instant,
+    granted: Capabilities,
 }
 
 impl Session {
-    pub fn new(config: SessionConfig, now: Instant) -> Self {
+    /// A Session that already proved a pairing secret and may send `granted`.
+    pub fn authenticated(config: SessionConfig, now: Instant, granted: Capabilities) -> Self {
         let queue = CommandQueueHandle::new(config.motion_capacity);
         Self {
             config,
-            phase: Phase::AwaitingHello,
             queue,
             held: Vec::new(),
             last_seen: now,
+            granted,
         }
     }
 
@@ -120,25 +117,13 @@ impl Session {
             Err(error) => return Step::Reject(Rejection::from(error)),
         };
 
-        if self.phase == Phase::AwaitingHello {
-            let Message::Hello(hello) = message else {
-                return Step::Reject(rejection(
-                    proto::error_code::EXPECTED_HELLO,
-                    "the first frame must be a hello",
-                ));
-            };
-            if let Err(mismatch) = proto::negotiate_version(hello.proto) {
-                return Step::Reject(Rejection::from(mismatch));
-            }
-            self.phase = Phase::Active;
-            // The handshake deadline starts when the Session really starts.
-            self.last_seen = now;
-            return Step::Reply(Message::HelloOk(HelloOk {
-                host_name: self.config.host_name.clone(),
-                version: self.config.version.clone(),
-                text_full: self.config.text_full,
-                capabilities: Some(proto_capabilities(self.config.capabilities)),
-            }));
+        if let Some((allowed, capability)) = required_capability(&message, self.granted)
+            && !allowed
+        {
+            return Step::Reject(rejection(
+                proto::error_code::CAPABILITY_DENIED,
+                format!("this Pairing does not include the {capability} Capability"),
+            ));
         }
 
         match message {
@@ -231,8 +216,10 @@ impl Session {
         releases
     }
 
+    /// An authenticated Session is always active; the transport builds it only
+    /// after `auth_ok`.
     pub fn is_active(&self) -> bool {
-        self.phase == Phase::Active
+        true
     }
 
     fn set_held(&mut self, held: Held, down: bool) {
@@ -424,27 +411,22 @@ impl CommandQueueHandle {
     }
 }
 
-/// Advertise the chosen backend's abilities in `hello_ok`.
-fn proto_capabilities(capabilities: Capabilities) -> Vec<proto::Capability> {
-    let mut advertised = Vec::with_capacity(3);
-    if capabilities.mouse {
-        advertised.push(proto::Capability::Mouse);
+/// The Capability a Command message needs, and whether the Pairing has it.
+fn required_capability(message: &Message, granted: Capabilities) -> Option<(bool, &'static str)> {
+    match message {
+        Message::Move(_) | Message::Button(_) | Message::Scroll(_) => {
+            Some((granted.mouse, "mouse"))
+        }
+        Message::Key(_) | Message::Text(_) => Some((granted.keyboard, "keyboard")),
+        Message::Media(_) => Some((granted.media, "media")),
+        _ => None,
     }
-    if capabilities.keyboard {
-        advertised.push(proto::Capability::Keyboard);
-    }
-    if capabilities.media {
-        advertised.push(proto::Capability::Media);
-    }
-    advertised
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::proto::MediaAction;
-
-    const HELLO: &str = include_str!("../../protocol/fixtures/hello.json");
 
     fn config() -> SessionConfig {
         SessionConfig {
@@ -455,32 +437,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn hello_ok_advertises_the_backend_capabilities() {
-        assert_eq!(
-            proto_capabilities(Capabilities::MOUSE_ONLY),
-            vec![proto::Capability::Mouse]
-        );
-        assert!(proto_capabilities(Capabilities::ALL).contains(&proto::Capability::Keyboard));
-        assert!(proto_capabilities(Capabilities::NONE).is_empty());
-    }
-
     fn started() -> (Session, Instant) {
         let now = Instant::now();
-        let mut session = Session::new(config(), now);
-        assert_eq!(
-            session.on_text(HELLO, now),
-            Step::Reply(Message::HelloOk(HelloOk {
-                host_name: "desk".to_owned(),
-                version: "0.1.0".to_owned(),
-                text_full: true,
-                capabilities: Some(vec![
-                    proto::Capability::Mouse,
-                    proto::Capability::Keyboard,
-                    proto::Capability::Media,
-                ]),
-            }))
-        );
+        let session = Session::authenticated(config(), now, Capabilities::ALL);
         (session, now)
     }
 
@@ -500,44 +459,27 @@ mod tests {
     }
 
     #[test]
-    fn the_first_frame_must_be_hello() {
+    fn a_command_outside_the_pairing_capabilities_is_rejected_and_closes() {
         let now = Instant::now();
-        let mut session = Session::new(config(), now);
+        let mut session = Session::authenticated(config(), now, Capabilities::MOUSE_ONLY);
 
-        let Step::Reject(rejection) = session.on_text(r#"{"t":"move","dx":1.0,"dy":2.0}"#, now)
+        let Step::Reject(rejection) = session.on_text(r#"{"t":"key","code":30,"down":true}"#, now)
         else {
-            panic!("a session that does not start with hello is rejected");
+            panic!("a keyboard Command must be rejected");
         };
-        assert_eq!(rejection.error.code, "expected_hello");
-        assert!(!rejection.error.message.is_empty());
+        assert_eq!(rejection.error.code, "capability_denied");
+        assert!(rejection.error.message.contains("keyboard"));
+        assert!(rejection.error.message.contains("Capability"));
     }
 
     #[test]
-    fn malformed_first_frame_is_rejected_with_bad_message() {
-        let now = Instant::now();
-        let mut session = Session::new(config(), now);
+    fn a_malformed_frame_is_rejected_with_bad_message() {
+        let (mut session, now) = started();
 
         let Step::Reject(rejection) = session.on_text("not json", now) else {
-            panic!("malformed first frame is rejected");
+            panic!("malformed frame is rejected");
         };
         assert_eq!(rejection.error.code, "bad_message");
-    }
-
-    #[test]
-    fn a_version_mismatch_asks_the_user_to_update_wandpad() {
-        let now = Instant::now();
-        let mut session = Session::new(config(), now);
-        let hello = HELLO.replace("\"proto\": 1", "\"proto\": 2");
-
-        let Step::Reject(rejection) = session.on_text(&hello, now) else {
-            panic!("a different major version is rejected");
-        };
-        assert_eq!(rejection.error.code, "version_mismatch");
-        assert!(
-            rejection.error.message.contains("update Wandpad"),
-            "error was: {}",
-            rejection.error.message
-        );
     }
 
     #[test]
@@ -611,12 +553,13 @@ mod tests {
     #[test]
     fn an_oversized_frame_is_rejected_before_decoding() {
         let now = Instant::now();
-        let mut session = Session::new(
+        let mut session = Session::authenticated(
             SessionConfig {
                 max_message_bytes: 32,
                 ..config()
             },
             now,
+            Capabilities::ALL,
         );
         let oversized = format!(r#"{{"t":"hello","pad":"{}"}}"#, "x".repeat(100));
 
