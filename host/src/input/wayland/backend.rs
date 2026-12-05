@@ -58,6 +58,15 @@ impl<S: EventSink> UinputBackend<S> {
 }
 
 fn write_error(error: io::Error) -> InputError {
+    if error.kind() == io::ErrorKind::PermissionDenied {
+        // The device existed when the backend started, so this means access
+        // was revoked or changed while the Host was running.
+        return InputError::new(format!(
+            "the virtual input device rejected an event: {error}. \
+             Permissions changed while Wandpad was running; {}",
+            super::REMEDIATION
+        ));
+    }
     InputError::new(format!(
         "the virtual input device rejected an event: {error}"
     ))
@@ -103,7 +112,24 @@ impl<S: EventSink + 'static> InputBackend for UinputBackend<S> {
         let layout = encoding::layout(&self.layout).map_err(InputError::new)?;
         let encoded =
             encoding::text(text, layout).map_err(|error| InputError::new(error.to_string()))?;
-        self.send(encoded)
+        let pressed_shift = encoded.events.iter().any(|event| {
+            event.event_type == encoding::EV_KEY
+                && event.code == encoding::KEY_LEFTSHIFT
+                && event.value == 1
+        });
+        match self.send(encoded) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                // A write can fail after the Shift-down event reached the
+                // device. Release it explicitly so the user's desktop does not
+                // keep Shift held. The original error is what matters; a
+                // failed release is already part of that failure.
+                if pressed_shift {
+                    let _ = self.send(encoding::modifier_release());
+                }
+                Err(error)
+            }
+        }
     }
 
     fn media(&self, action: MediaAction) -> InputResult {
@@ -252,6 +278,78 @@ mod tests {
         backend.move_pointer(0.0, 0.0).unwrap();
         backend.scroll(0.0, 0.0, false).unwrap();
         assert!(sink.batches().is_empty());
+    }
+
+    #[test]
+    fn an_unsupported_key_is_an_error_and_emits_nothing() {
+        let backend = backend();
+        let sink = {
+            let state = backend.state.lock().unwrap();
+            state.sink.clone()
+        };
+
+        for code in [
+            0,
+            u32::from(encoding::KEY_MAX) + 1,
+            u32::from(u16::MAX),
+            u32::from(encoding::BTN_LEFT),
+        ] {
+            let error = backend.key(code, true).expect_err("unsupported key");
+            assert!(error.to_string().contains("not a keyboard key"), "{code}");
+        }
+        assert!(sink.batches().is_empty());
+    }
+
+    #[test]
+    fn a_failed_shifted_text_batch_releases_shift() {
+        let backend = backend();
+        let sink = {
+            let state = backend.state.lock().unwrap();
+            state.sink.clone()
+        };
+        sink.fail_next_with(io::ErrorKind::BrokenPipe);
+
+        assert!(backend.text("A").is_err());
+
+        let batches = sink.batches();
+        assert_eq!(batches.len(), 1, "the release is the only accepted batch");
+        assert_eq!(batches[0].device, Device::Keyboard);
+        assert_eq!(
+            batches[0].events,
+            vec![encoding::EncodedEvent {
+                event_type: encoding::EV_KEY,
+                code: encoding::KEY_LEFTSHIFT,
+                value: 0,
+            }]
+        );
+    }
+
+    #[test]
+    fn an_unshifted_text_failure_has_no_modifier_to_release() {
+        let backend = backend();
+        let sink = {
+            let state = backend.state.lock().unwrap();
+            state.sink.clone()
+        };
+        sink.fail_next_with(io::ErrorKind::BrokenPipe);
+
+        assert!(backend.text("a").is_err());
+        assert!(sink.batches().is_empty(), "nothing was pressed");
+    }
+
+    #[test]
+    fn a_runtime_permission_denial_surfaces_the_setup_remediation() {
+        let backend = backend();
+        let sink = {
+            let state = backend.state.lock().unwrap();
+            state.sink.clone()
+        };
+        sink.fail_next_with(io::ErrorKind::PermissionDenied);
+
+        let error = backend.move_pointer(1.0, 0.0).unwrap_err().to_string();
+        assert!(error.contains("permission denied"), "{error}");
+        assert!(error.contains("wandpad setup"), "{error}");
+        assert!(error.contains("log out"), "{error}");
     }
 
     #[test]

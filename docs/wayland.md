@@ -2,9 +2,10 @@
 
 On Wayland the Host injects pointer motion, buttons, scroll, keys and media
 keys through virtual input devices created with `/dev/uinput`. One code path
-serves GNOME, KDE Plasma and wlroots compositors such as Sway: the devices
-appear to the compositor like any other pointer, keyboard or consumer-control
-device. There is no root daemon, no ydotool dependency and no per-event IPC.
+is intended to serve GNOME, KDE Plasma and wlroots compositors such as Sway:
+the devices should appear to the compositor like any other pointer, keyboard
+or consumer-control device. There is no root daemon, no ydotool dependency and
+no per-event IPC.
 
 The Host uses uinput only for input. Text is a separate problem: full Unicode
 through the RemoteDesktop portal (GNOME/KDE) or the clipboard (wlroots) is
@@ -24,8 +25,12 @@ through the RemoteDesktop portal (GNOME/KDE) or the clipboard (wlroots) is
 | Linux Wayland | unavailable, no display | fake with a warning |
 
 If uinput is unavailable under Wayland the warning contains the exact fix,
-including `wandpad setup` and the one-time re-login. An explicit override is
-never silently downgraded:
+including `wandpad setup` and the one-time re-login. The probe only checks
+that `/dev/uinput` can be opened for writing; it cannot promise that device
+creation will succeed (SELinux policy or a runtime limit can still refuse it).
+If a usable probe is followed by a creation failure, `auto` follows the same
+documented chain: XTest when `$DISPLAY` exists, otherwise fake with a warning.
+An explicit override is never silently downgraded:
 
 ```sh
 wandpad --input uinput    # fail with the EACCES remediation instead of falling back
@@ -43,8 +48,11 @@ wandpad setup --dry-run   # print the privileged steps, change nothing
 wandpad setup             # apply them through pkexec
 ```
 
-The command asks the desktop's polkit agent for administrator approval and
-performs these idempotent steps:
+The command asks the desktop's polkit agent for administrator approval once:
+the privileged steps below run as one quoted `pkexec sh -c` script, not as
+seven separate prompts. The login name comes from the passwd entry behind the
+current uid (not `$USER`) and is validated before it is placed in the plan.
+The idempotent steps are:
 
 1. `modprobe uinput` — load the kernel module.
 2. Create the dedicated system group `uinput` if it does not exist.
@@ -57,12 +65,18 @@ performs these idempotent steps:
 
 4. `udevadm control --reload-rules` and `udevadm trigger --name-match=uinput`.
 5. Set the group and mode on the current `/dev/uinput` node immediately.
-6. `usermod -aG uinput "$USER"`.
+6. `usermod -aG uinput <login-name>` for the invoking uid.
 
 The `uinput` group is deliberately not the `input` group: `input` also grants
 read access to every physical keyboard. No rule is installed for
 `/dev/input/event*`; the Host only writes to `/dev/uinput` and never reads
 physical devices.
+
+> **Security note.** Membership in the `uinput` group lets any process create
+> virtual input devices that the compositor accepts like real hardware. That
+> reaches every session on the machine, including the lock screen, so treat
+> `uinput` as an input-injection privilege: add only accounts that may control
+> this desktop.
 
 Every step is checked before it runs, so running `wandpad setup` again is
 safe. It stops at the first failure and leaves a clear message; completed
@@ -70,10 +84,12 @@ steps are skipped.
 
 ### The one-time re-login
 
-Group membership is applied when a session starts. After the first setup,
-**log out and back in** (or reboot) before starting the Host. A running
-session cannot see the new group. `wandpad setup` does not change the running
-session's permissions behind your back; it only prints this instruction.
+Group membership is applied when a session starts. If setup actually added
+you to the group, **log out and back in** (or reboot) before starting the
+Host; a running session cannot see the new group. The instruction is printed
+only when the `usermod` step changed membership, not on an idempotent re-run.
+After applying the plan, setup re-probes `/dev/uinput` and reports the result
+(writable, missing, or still denied) instead of assuming success.
 
 Verify:
 
@@ -103,10 +119,17 @@ absent is usually the module not loaded or the `static_node` rule missing.
 
 ## Desktops
 
-- **GNOME (Wayland).** Tested on Fedora 44 with GNOME 50: libinput accepts the
-  virtual pointer, keyboard and media devices. No portal grant is needed for
-  motion, buttons, scroll, keys or media. The lock screen uses the same
-  session's libinput stack, so input works while the session is alive.
+The same uinput devices are the intended path on GNOME, KDE Plasma and
+wlroots. Only the pieces below were actually run in this project; the rest is
+expected by design and still needs the manual checks.
+
+- **GNOME (Wayland).** On Fedora 44 with GNOME Shell 50.6 the ignored smoke
+  test created the virtual pointer, keyboard and media devices and two
+  relative writes returned success, then removed the devices. That proves the
+  kernel/uinput accepted the devices and writes; it does **not** prove that
+  libinput or the compositor consumed the events or that a user saw pointer
+  motion. No portal grant is needed by design for motion, buttons, scroll,
+  keys or media.
 - **KDE Plasma (Wayland).** The same uinput devices are the intended path.
   Not yet run by this project on a KDE host; see the manual checklist.
 - **wlroots (Sway, etc.).** The same uinput devices are the intended path.
@@ -118,10 +141,12 @@ absent is usually the module not loaded or the `static_node` rule missing.
 
 ### Lock screen and greeter
 
-Input works at the **lock screen while the user session is alive**, because
-the compositor still runs libinput for that session. It does **not** work at
-the **login greeter** (`gdm`, `sddm`, `greetd` before login): that is a
-different, unauthenticated session and one of the explicit non-goals of v1.
+The intended design is that input reaches the **lock screen while the user
+session is alive**, because the compositor keeps running libinput for that
+session. This has **not been verified** by this project on GNOME, KDE or
+Sway; see the manual checklist. The **login greeter** (`gdm`, `sddm`,
+`greetd` before login) is a different, unauthenticated session and one of the
+explicit non-goals of v1; it is unsupported.
 
 ## Text
 
@@ -174,15 +199,20 @@ Log out and back in after changing membership.
 through this machine's existing `uaccess` ACL:
 
 - `cargo test -p wandpad --lib input::wayland -- --ignored` created the
-  Wandpad pointer, keyboard and media devices, injected a harmless relative
-  move (right then back) and removed the devices — passed.
-- `wandpad setup --dry-run` printed the seven-step plan without invoking
-  `pkexec` or changing anything.
-- `cargo test --workspace` covers the encoding, backend/sink, selection,
-  EACCES and setup-plan tests.
+  Wandpad pointer, keyboard and media devices, checked their sysfs entries,
+  injected a harmless relative move (right then back) that the kernel
+  accepted, dropped the backend and confirmed the sysfs entries were gone —
+  passed.
+- `wandpad setup --dry-run` printed the plan without invoking `pkexec` or
+  changing anything.
+- `cargo test --workspace` covers encoding (including rejected out-of-range
+  key codes), backend/sink failures, fallback selection, EACCES mapping and
+  setup-plan tests.
 
-This is GNOME evidence only. The KDE/Sway/lock-screen rows in the checklist
-above are still open.
+This is evidence that uinput accepted the devices and writes on this GNOME
+machine. It is not evidence that libinput/the compositor consumed them, and
+it says nothing about KDE, Sway or the lock screen. Those checklist rows and
+the lock-screen row above are still open.
 
 ## Implementation notes
 

@@ -47,13 +47,56 @@ impl ElevatedCommand {
     }
 
     /// The command as shown to the user in dry-run and error output.
+    ///
+    /// Arguments are quoted the same way the generated script quotes them, so
+    /// a copy-pasted line means exactly what the plan executes.
     pub fn display(&self) -> String {
-        let mut line = format!("pkexec {} {}", self.program, self.args.join(" "));
+        let mut line = format!("pkexec {}", command_line(self));
         if let Some(input) = &self.stdin {
-            line.push_str(&format!(" <<< {}", input.trim_end().replace('\n', "\\n")));
+            line.push_str(&format!(" <<< {}", shell_quote(input)));
         }
         line
     }
+}
+
+/// Quote one argument for a POSIX shell.
+///
+/// Single quotes make every byte literal; an embedded quote is closed,
+/// escaped and reopened. Nothing from the environment is interpolated into a
+/// generated script except through this function.
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn command_line(command: &ElevatedCommand) -> String {
+    std::iter::once(command.program.as_str())
+        .chain(command.args.iter().map(String::as_str))
+        .map(shell_quote)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Combine commands into one `sh -c` script so the desktop prompts once.
+///
+/// Each step prints a marker to stderr before it runs; the runner uses the
+/// last marker to attribute a failure to the right plan step. `set -e` keeps
+/// the plan's first-failure-stop behaviour.
+fn batch_script(commands: &[ElevatedCommand]) -> String {
+    let mut script = String::from("set -e\n");
+    for (index, command) in commands.iter().enumerate() {
+        script.push_str(&format!("echo __wandpad_step_{}__ >&2\n", index + 1));
+        if let Some(input) = &command.stdin {
+            script.push_str(&format!(
+                "printf '%s' {} | {}\n",
+                shell_quote(input),
+                command_line(command)
+            ));
+        } else {
+            script.push_str(&command_line(command));
+            script.push('\n');
+        }
+    }
+    script
 }
 
 /// A non-privileged condition that makes a step unnecessary.
@@ -141,9 +184,20 @@ pub trait Probe {
     fn user_in_group(&self, user: &str, group: &str) -> bool;
 }
 
-/// Run one privileged command through `pkexec`.
+/// Run privileged commands through `pkexec`.
 pub trait CommandRunner {
     fn run(&self, command: &ElevatedCommand) -> Result<(), String>;
+
+    /// Run a group of commands, returning the index of the first failure.
+    ///
+    /// The default keeps per-command reporting for test runners; the real
+    /// runner overrides it with one `pkexec` invocation and one prompt.
+    fn run_batch(&self, commands: &[ElevatedCommand]) -> Result<(), (usize, String)> {
+        for (index, command) in commands.iter().enumerate() {
+            self.run(command).map_err(|reason| (index, reason))?;
+        }
+        Ok(())
+    }
 }
 
 /// Checks against the real system.
@@ -187,8 +241,8 @@ impl Probe for SystemProbe {
 #[derive(Debug, Default)]
 pub struct SystemRunner;
 
-impl CommandRunner for SystemRunner {
-    fn run(&self, command: &ElevatedCommand) -> Result<(), String> {
+impl SystemRunner {
+    fn invoke(&self, command: &ElevatedCommand) -> Result<std::process::Output, String> {
         let mut child = Command::new("pkexec")
             .arg(&command.program)
             .args(&command.args)
@@ -210,20 +264,81 @@ impl CommandRunner for SystemRunner {
                 .map_err(|error| format!("could not write to pkexec stdin: {error}"))?;
         }
 
-        let output = child
+        child
             .wait_with_output()
-            .map_err(|error| format!("could not wait for pkexec: {error}"))?;
+            .map_err(|error| format!("could not wait for pkexec: {error}"))
+    }
+}
+
+fn failure_detail(status: std::process::ExitStatus, stderr: &str) -> String {
+    let detail = stderr.trim();
+    if detail.is_empty() {
+        format!("pkexec exited with {status}")
+    } else {
+        format!("{status}: {detail}")
+    }
+}
+
+/// The last step marker in a batch script's stderr, 1-based.
+fn last_step_marker(stderr: &str) -> Option<usize> {
+    stderr
+        .lines()
+        .filter_map(|line| {
+            line.strip_prefix("__wandpad_step_")?
+                .strip_suffix("__")?
+                .parse()
+                .ok()
+        })
+        .next_back()
+}
+
+fn without_step_markers(stderr: &str) -> String {
+    stderr
+        .lines()
+        .filter(|line| !line.starts_with("__wandpad_step_"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_owned()
+}
+
+impl CommandRunner for SystemRunner {
+    fn run(&self, command: &ElevatedCommand) -> Result<(), String> {
+        let output = self.invoke(command)?;
+        if output.status.success() {
+            return Ok(());
+        }
+        Err(failure_detail(
+            output.status,
+            &String::from_utf8_lossy(&output.stderr),
+        ))
+    }
+
+    fn run_batch(&self, commands: &[ElevatedCommand]) -> Result<(), (usize, String)> {
+        if commands.is_empty() {
+            return Ok(());
+        }
+        // One `pkexec sh -c` process means one polkit prompt for the whole
+        // plan. The script is built only from quoted plan commands.
+        let batch = ElevatedCommand {
+            program: "sh".to_owned(),
+            args: vec!["-c".to_owned(), batch_script(commands)],
+            stdin: None,
+        };
+        let output = self.invoke(&batch).map_err(|error| (0, error))?;
         if output.status.success() {
             return Ok(());
         }
 
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let detail = stderr.trim();
-        if detail.is_empty() {
-            Err(format!("pkexec exited with {}", output.status))
-        } else {
-            Err(format!("{}: {detail}", output.status))
-        }
+        let failed = last_step_marker(&stderr)
+            .map(|step| step - 1)
+            .unwrap_or(0)
+            .min(commands.len() - 1);
+        Err((
+            failed,
+            failure_detail(output.status, &without_step_markers(&stderr)),
+        ))
     }
 }
 
@@ -285,72 +400,142 @@ pub fn execute(
     runner: &dyn CommandRunner,
     dry_run: bool,
 ) -> Outcome {
-    let mut outcome = Outcome::default();
-    for step in plan {
-        let status = if check_satisfied(&step.check, probe) {
-            StepStatus::Skipped
-        } else if dry_run {
-            StepStatus::WouldRun
-        } else {
-            match runner.run(&step.command) {
-                Ok(()) => StepStatus::Applied,
-                Err(reason) => StepStatus::Failed(reason),
+    let mut statuses: Vec<Option<StepStatus>> = plan
+        .iter()
+        .map(|step| check_satisfied(&step.check, probe).then_some(StepStatus::Skipped))
+        .collect();
+    let runnable: Vec<usize> = statuses
+        .iter()
+        .enumerate()
+        .filter_map(|(index, status)| status.is_none().then_some(index))
+        .collect();
+
+    if dry_run {
+        for &index in &runnable {
+            statuses[index] = Some(StepStatus::WouldRun);
+        }
+    } else if !runnable.is_empty() {
+        let commands: Vec<ElevatedCommand> = runnable
+            .iter()
+            .map(|&index| plan[index].command.clone())
+            .collect();
+        match runner.run_batch(&commands) {
+            Ok(()) => {
+                for &index in &runnable {
+                    statuses[index] = Some(StepStatus::Applied);
+                }
             }
-        };
-        let failed = matches!(status, StepStatus::Failed(_));
-        outcome.steps.push(StepResult {
-            title: step.title.clone(),
-            command: step.command.clone(),
-            status,
-        });
-        if failed {
-            break;
+            Err((failed, reason)) => {
+                let failed = failed.min(runnable.len() - 1);
+                for &index in &runnable[..failed] {
+                    statuses[index] = Some(StepStatus::Applied);
+                }
+                statuses[runnable[failed]] = Some(StepStatus::Failed(reason));
+            }
         }
     }
-    outcome
+
+    Outcome {
+        steps: plan
+            .iter()
+            .zip(statuses)
+            .filter_map(|(step, status)| {
+                status.map(|status| StepResult {
+                    title: step.title.clone(),
+                    command: step.command.clone(),
+                    status,
+                })
+            })
+            .collect(),
+    }
 }
 
+/// A login name safe to pass to `usermod` and embed in a generated script.
+pub(crate) fn validate_user(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && !name.chars().any(char::is_control)
+        && name.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '.')
+        })
+        && name
+            .chars()
+            .next()
+            .is_some_and(|first| first.is_ascii_alphanumeric() || first == '_')
+}
+
+/// Resolve the invoking user from the passwd entry of the current uid.
+///
+/// `$USER`/`$LOGNAME` are inherited strings and can be stale or hostile;
+/// `id -un` asks the system for the name behind the real uid instead.
 fn current_user() -> Option<String> {
-    ["USER", "LOGNAME"]
-        .into_iter()
-        .find_map(|name| std::env::var(name).ok().filter(|value| !value.is_empty()))
+    let output = Command::new("id")
+        .arg("-un")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let name = String::from_utf8(output.stdout).ok()?;
+    let name = name.trim();
+    validate_user(name).then(|| name.to_owned())
 }
 
 /// Run `wandpad setup`.
 pub fn run(dry_run: bool) -> ExitCode {
     if !cfg!(target_os = "linux") {
-        println!("wandpad setup is only available on Linux.");
-        return ExitCode::SUCCESS;
+        return unsupported_platform();
     }
 
     let Some(user) = current_user() else {
-        eprintln!("wandpad: cannot determine the current user; set $USER and retry");
+        eprintln!(
+            "wandpad: cannot determine a safe current user from the passwd entry of your uid"
+        );
         return ExitCode::FAILURE;
     };
 
+    print_intro(dry_run);
+    let plan = plan(&user);
+    let outcome = execute(&plan, &SystemProbe, &SystemRunner, dry_run);
+    print_outcome(&outcome);
+    finish(dry_run, &outcome)
+}
+
+fn unsupported_platform() -> ExitCode {
+    eprintln!(
+        "wandpad setup is only available on Linux; this build targets another platform. \
+         Nothing was changed."
+    );
+    ExitCode::FAILURE
+}
+
+fn print_intro(dry_run: bool) {
     println!(
         "wandpad setup{}: one-time permission setup for /dev/uinput",
         if dry_run { " (dry run)" } else { "" }
     );
     println!(
-        "This uses pkexec, so your desktop asks for administrator approval. \
-         No root daemon is installed or left running."
+        "This uses one pkexec call for the whole plan, so your desktop asks once for \
+         administrator approval. No root daemon is installed or left running."
     );
     if dry_run {
         println!("Dry run: nothing below will be changed.");
     }
     println!();
+}
 
-    let plan = plan(&user);
-    let outcome = execute(&plan, &SystemProbe, &SystemRunner, dry_run);
-
+fn print_outcome(outcome: &Outcome) {
     for (index, step) in outcome.steps.iter().enumerate() {
         println!("{:>2}. {:<44} [{}]", index + 1, step.title, step.status);
         if matches!(step.status, StepStatus::WouldRun) {
             println!("    {}", step.command.display());
         }
     }
+}
 
+fn finish(dry_run: bool, outcome: &Outcome) -> ExitCode {
     if outcome.failed() {
         eprintln!();
         eprintln!(
@@ -368,10 +553,16 @@ pub fn run(dry_run: bool) -> ExitCode {
 
     println!();
     println!("Setup complete.");
-    println!(
-        "Log out and back in (or reboot) so the new `{GROUP}` group membership applies; \
-         an existing session does not see the change."
-    );
+    let changed = membership_changed(outcome);
+    if let Some(notice) = relogin_notice(changed) {
+        println!("{notice}");
+    } else {
+        println!(
+            "The `{GROUP}` group membership was already in place; no re-login is needed for it."
+        );
+    }
+    let access = probe_after_setup();
+    println!("Post-setup check: {}", access_report(&access, changed));
     println!("Verify with:");
     println!("  id -nG | grep -w {GROUP}");
     println!("  ls -l /dev/uinput");
@@ -379,11 +570,62 @@ pub fn run(dry_run: bool) -> ExitCode {
         "Then start the Host normally. On Wayland, `--input auto` chooses uinput and \
          `wandpad status` shows the running state."
     );
-    println!(
-        "The login greeter is not supported, but the lock screen works while your session \
-         is alive. See docs/wayland.md."
-    );
+    println!("The login greeter is not supported. See docs/wayland.md for verified desktops.");
     ExitCode::SUCCESS
+}
+
+/// Whether this run actually added the user to the group.
+fn membership_changed(outcome: &Outcome) -> bool {
+    outcome
+        .steps
+        .iter()
+        .any(|step| step.command.program == "usermod" && step.status == StepStatus::Applied)
+}
+
+fn relogin_notice(membership_changed: bool) -> Option<&'static str> {
+    membership_changed.then_some(
+        "Log out and back in (or reboot) so the new `uinput` group membership applies; \
+         an existing session does not see the change.",
+    )
+}
+
+fn access_report(access: &crate::input::wayland::UinputAccess, membership_changed: bool) -> String {
+    use crate::input::wayland::UinputAccess;
+    match access {
+        UinputAccess::Usable => {
+            "`/dev/uinput` is writable in this process; the Host can create its virtual \
+             devices now."
+                .to_owned()
+        }
+        UinputAccess::Missing => {
+            "`/dev/uinput` is still missing; load the module with `sudo modprobe uinput` \
+             and re-run setup."
+                .to_owned()
+        }
+        UinputAccess::PermissionDenied if membership_changed => {
+            "`/dev/uinput` exists but this process still cannot open it; log out and back \
+             in so the new group membership applies."
+                .to_owned()
+        }
+        UinputAccess::PermissionDenied => {
+            "`/dev/uinput` exists but this process cannot open it; check the permissions \
+             above and run `wandpad setup` again."
+                .to_owned()
+        }
+        UinputAccess::Unavailable(message) => {
+            format!("`/dev/uinput` could not be checked: {message}")
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn probe_after_setup() -> crate::input::wayland::UinputAccess {
+    crate::input::wayland::probe_uinput()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn probe_after_setup() -> crate::input::wayland::UinputAccess {
+    crate::input::wayland::UinputAccess::Missing
 }
 
 #[cfg(test)]
@@ -538,6 +780,116 @@ mod tests {
         assert!(outcome.steps.iter().any(|step| {
             step.status == StepStatus::WouldRun && step.command.display().contains("groupadd")
         }));
+    }
+
+    #[test]
+    fn a_mixed_dry_run_skips_done_steps_and_plans_the_rest() {
+        let probe = FakeProbe {
+            group_exists: true,
+            rule_matches: true,
+            user_in_group: false,
+        };
+        let runner = FakeRunner::default();
+        let outcome = execute(&plan("kirill"), &probe, &runner, true);
+
+        assert!(runner.calls().is_empty(), "dry-run must not execute");
+        let usermod = outcome
+            .steps
+            .iter()
+            .find(|step| step.command.program == "usermod")
+            .expect("membership step");
+        assert_eq!(usermod.status, StepStatus::WouldRun);
+        let groupadd = outcome
+            .steps
+            .iter()
+            .find(|step| step.command.program == "groupadd")
+            .expect("group step");
+        assert_eq!(groupadd.status, StepStatus::Skipped);
+        let tee = outcome
+            .steps
+            .iter()
+            .find(|step| step.command.program == "tee")
+            .expect("rule step");
+        assert_eq!(tee.status, StepStatus::Skipped);
+    }
+
+    #[test]
+    fn the_generated_script_quotes_every_argument() {
+        let commands = vec![
+            ElevatedCommand::new("usermod", &["-aG", "uinput", "o'brien;rm -rf /"]),
+            ElevatedCommand::new("tee", &["/tmp/rule"]).with_stdin("line one\nline 'two'\n"),
+        ];
+        let script = batch_script(&commands);
+
+        assert!(script.starts_with("set -e\n"));
+        assert!(script.contains(r#"'o'\''brien;rm -rf /'"#), "{script}");
+        assert!(
+            script.contains("printf '%s' 'line one\nline '\\''two'\\''\n'"),
+            "{script}"
+        );
+        assert!(
+            !script.contains("o'brien;rm -rf / "),
+            "raw unquoted input must never reach the script: {script}"
+        );
+    }
+
+    #[test]
+    fn only_safe_login_names_are_accepted() {
+        for valid in ["kirill", "_svc", "john.doe", "user-1"] {
+            assert!(validate_user(valid), "{valid} should be valid");
+        }
+        for invalid in ["", "-oops", "two words", "line\nbreak", "evil;rm", "root\n"] {
+            assert!(!validate_user(invalid), "{invalid:?} should be rejected");
+        }
+    }
+
+    #[test]
+    fn a_non_linux_build_reports_failure_instead_of_success() {
+        assert_eq!(unsupported_platform(), ExitCode::FAILURE);
+    }
+
+    #[test]
+    fn the_relogin_notice_only_follows_a_real_membership_change() {
+        let changed = execute(
+            &plan("kirill"),
+            &FakeProbe::default(),
+            &FakeRunner::default(),
+            false,
+        );
+        assert!(membership_changed(&changed));
+        assert!(relogin_notice(true).is_some());
+
+        let already_member = execute(
+            &plan("kirill"),
+            &FakeProbe {
+                group_exists: true,
+                rule_matches: true,
+                user_in_group: true,
+            },
+            &FakeRunner::default(),
+            false,
+        );
+        assert!(!membership_changed(&already_member));
+        assert!(relogin_notice(false).is_none());
+    }
+
+    #[test]
+    fn the_post_setup_probe_is_reported_truthfully() {
+        use crate::input::wayland::UinputAccess;
+
+        assert!(access_report(&UinputAccess::Usable, false).contains("writable"));
+        assert!(access_report(&UinputAccess::Missing, false).contains("modprobe"));
+        assert!(
+            access_report(&UinputAccess::PermissionDenied, true).contains("log out"),
+            "a real membership change explains the re-login"
+        );
+        assert!(
+            !access_report(&UinputAccess::PermissionDenied, false).contains("log out"),
+            "an unchanged membership has no new re-login notice"
+        );
+        assert!(
+            access_report(&UinputAccess::Unavailable("EBUSY".to_owned()), false).contains("EBUSY")
+        );
     }
 
     #[test]

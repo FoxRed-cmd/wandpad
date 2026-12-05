@@ -47,10 +47,29 @@ pub const REL_Y: u16 = 0x01;
 pub const REL_HWHEEL: u16 = 0x06;
 pub const REL_WHEEL: u16 = 0x08;
 
+/// The highest valid Linux key code (`KEY_MAX` in `input-event-codes.h`).
+///
+/// `evdev` 0.13 does not re-export this boundary, so it lives here once for
+/// both the declarable keyboard range and the wire-level validator.
+pub const KEY_MAX: u16 = 0x2ff;
+
+/// The Linux `BTN_*` block. These are pointer/gamepad codes, not keyboard keys.
+const BTN_FIRST: u16 = 0x100;
+const BTN_LAST: u16 = 0x151;
+
 /// Mouse buttons.
 pub const BTN_LEFT: u16 = 0x110;
 pub const BTN_RIGHT: u16 = 0x111;
 pub const BTN_MIDDLE: u16 = 0x112;
+
+/// Whether an evdev code is a keyboard key this backend can declare and emit.
+///
+/// Reserved code 0, codes above `KEY_MAX`, and the `BTN_*` block are rejected:
+/// the kernel silently drops them for a keyboard device, so accepting them
+/// would report success while injecting nothing.
+pub fn is_keyboard_code(code: u16) -> bool {
+    (1..=KEY_MAX).contains(&code) && !(BTN_FIRST..=BTN_LAST).contains(&code)
+}
 
 /// Keyboard key codes used by the layout and media mappings.
 pub const KEY_1: u16 = 2;
@@ -66,40 +85,25 @@ pub const KEY_0: u16 = 11;
 pub const KEY_MINUS: u16 = 12;
 pub const KEY_EQUAL: u16 = 13;
 pub const KEY_TAB: u16 = 15;
-pub const KEY_Q: u16 = 16;
-pub const KEY_W: u16 = 17;
-pub const KEY_E: u16 = 18;
-pub const KEY_R: u16 = 19;
-pub const KEY_T: u16 = 20;
-pub const KEY_Y: u16 = 21;
-pub const KEY_U: u16 = 22;
-pub const KEY_I: u16 = 23;
-pub const KEY_O: u16 = 24;
-pub const KEY_P: u16 = 25;
 pub const KEY_LEFTBRACE: u16 = 26;
 pub const KEY_RIGHTBRACE: u16 = 27;
 pub const KEY_ENTER: u16 = 28;
 pub const KEY_A: u16 = 30;
-pub const KEY_S: u16 = 31;
-pub const KEY_D: u16 = 32;
-pub const KEY_F: u16 = 33;
-pub const KEY_G: u16 = 34;
-pub const KEY_H: u16 = 35;
-pub const KEY_J: u16 = 36;
-pub const KEY_K: u16 = 37;
-pub const KEY_L: u16 = 38;
+
+/// Evdev codes for `a`..=`z`, in alphabetical order.
+///
+/// Linux assigns letter codes by physical key position, not alphabetically,
+/// so a lookup table is the only correct compact mapping (for example
+/// `KEY_A` is 30 but `KEY_B` is 48).
+const LETTER_CODES: [u16; 26] = [
+    KEY_A, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50, 49, 24, 25, 16, 19, 31, 20, 22, 47, 17,
+    45, 21, 44,
+];
 pub const KEY_SEMICOLON: u16 = 39;
 pub const KEY_APOSTROPHE: u16 = 40;
 pub const KEY_GRAVE: u16 = 41;
 pub const KEY_LEFTSHIFT: u16 = 42;
 pub const KEY_BACKSLASH: u16 = 43;
-pub const KEY_Z: u16 = 44;
-pub const KEY_X: u16 = 45;
-pub const KEY_C: u16 = 46;
-pub const KEY_V: u16 = 47;
-pub const KEY_B: u16 = 48;
-pub const KEY_N: u16 = 49;
-pub const KEY_M: u16 = 50;
 pub const KEY_COMMA: u16 = 51;
 pub const KEY_DOT: u16 = 52;
 pub const KEY_SLASH: u16 = 53;
@@ -181,7 +185,21 @@ pub fn wheel(vertical: i32, horizontal: i32) -> Encoded {
 pub fn key_event(code: u32, down: bool) -> Result<Encoded, String> {
     let code = u16::try_from(code)
         .map_err(|_| format!("evdev key code {code} does not fit in 16 bits"))?;
+    if !is_keyboard_code(code) {
+        return Err(format!(
+            "evdev key code {code} is not a keyboard key: use 1..={KEY_MAX}, \
+             excluding the BTN_* pointer range; the virtual keyboard would drop it"
+        ));
+    }
     Ok(Encoded::new(Device::Keyboard, vec![key(code, down)]))
+}
+
+/// Release the modifier a failed `text` batch may have pressed.
+///
+/// The current text mapping only presses `KEY_LEFTSHIFT`, so a failed batch
+/// needs exactly this cleanup to avoid a stuck Shift.
+pub fn modifier_release() -> Encoded {
+    Encoded::new(Device::Keyboard, vec![key(KEY_LEFTSHIFT, false)])
 }
 
 /// A media key press and release.
@@ -238,35 +256,7 @@ impl std::error::Error for Unsupported {}
 fn us_key(ch: char) -> Option<(u16, bool)> {
     let unshifted = match ch {
         'a'..='z' => {
-            let code = match ch {
-                'q' => KEY_Q,
-                'w' => KEY_W,
-                'e' => KEY_E,
-                'r' => KEY_R,
-                't' => KEY_T,
-                'y' => KEY_Y,
-                'u' => KEY_U,
-                'i' => KEY_I,
-                'o' => KEY_O,
-                'p' => KEY_P,
-                'a' => KEY_A,
-                's' => KEY_S,
-                'd' => KEY_D,
-                'f' => KEY_F,
-                'g' => KEY_G,
-                'h' => KEY_H,
-                'j' => KEY_J,
-                'k' => KEY_K,
-                'l' => KEY_L,
-                'z' => KEY_Z,
-                'x' => KEY_X,
-                'c' => KEY_C,
-                'v' => KEY_V,
-                'b' => KEY_B,
-                'n' => KEY_N,
-                'm' => KEY_M,
-                _ => unreachable!("the character is in a-z"),
-            };
+            let code = LETTER_CODES[usize::from(ch as u8 - b'a')];
             return Some((code, false));
         }
         '0' => KEY_0,
@@ -437,7 +427,82 @@ mod tests {
             key_event(30, false).unwrap(),
             Encoded::new(Device::Keyboard, vec![event(EV_KEY, KEY_A, 0)])
         );
+        assert_eq!(
+            key_event(u32::from(KEY_MAX), true)
+                .unwrap()
+                .events
+                .as_slice(),
+            &[event(EV_KEY, KEY_MAX, 1)]
+        );
         assert!(key_event(u32::from(u16::MAX) + 1, true).is_err());
+    }
+
+    #[test]
+    fn out_of_range_and_button_codes_are_rejected_instead_of_succeeding_silently() {
+        for code in [
+            0,
+            u32::from(KEY_MAX) + 1,
+            u32::from(u16::MAX),
+            u32::from(BTN_LEFT),
+        ] {
+            let error = key_event(code, true).expect_err("code must be rejected");
+            assert!(error.contains("not a keyboard key"), "code {code}: {error}");
+        }
+    }
+
+    #[test]
+    fn the_declarable_keyboard_range_matches_the_validator() {
+        assert!(is_keyboard_code(1));
+        assert!(is_keyboard_code(KEY_MAX));
+        assert!(!is_keyboard_code(0));
+        assert!(!is_keyboard_code(BTN_FIRST));
+        assert!(!is_keyboard_code(BTN_LAST));
+        assert!(!is_keyboard_code(KEY_MAX + 1));
+    }
+
+    #[test]
+    fn every_ascii_letter_maps_to_its_evdev_code() {
+        // From linux/input-event-codes.h, alphabetical by character. These
+        // are not contiguous: KEY_A is 30 but KEY_B is 48.
+        let expected = [
+            ('a', 30),
+            ('b', 48),
+            ('c', 46),
+            ('d', 32),
+            ('e', 18),
+            ('f', 33),
+            ('g', 34),
+            ('h', 35),
+            ('i', 23),
+            ('j', 36),
+            ('k', 37),
+            ('l', 38),
+            ('m', 50),
+            ('n', 49),
+            ('o', 24),
+            ('p', 25),
+            ('q', 16),
+            ('r', 19),
+            ('s', 31),
+            ('t', 20),
+            ('u', 22),
+            ('v', 47),
+            ('w', 17),
+            ('x', 45),
+            ('y', 21),
+            ('z', 44),
+        ];
+        assert_eq!(expected.len(), 26);
+        for (letter, key) in expected {
+            let (code, shift) = us_key(letter).expect("a lowercase letter");
+            assert_eq!(code, key, "{letter}");
+            assert!(!shift, "{letter} is unshifted");
+
+            let (upper_code, upper_shift) =
+                us_character(letter.to_ascii_uppercase()).expect("an uppercase letter");
+            assert_eq!(upper_code, code, "{letter}");
+            assert!(upper_shift, "{letter} needs Shift");
+        }
     }
 
     #[test]
@@ -467,10 +532,10 @@ mod tests {
             Encoded::new(
                 Device::Keyboard,
                 vec![
-                    event(EV_KEY, KEY_H, 1),
-                    event(EV_KEY, KEY_H, 0),
-                    event(EV_KEY, KEY_I, 1),
-                    event(EV_KEY, KEY_I, 0),
+                    event(EV_KEY, LETTER_CODES[7], 1),
+                    event(EV_KEY, LETTER_CODES[7], 0),
+                    event(EV_KEY, LETTER_CODES[8], 1),
+                    event(EV_KEY, LETTER_CODES[8], 0),
                 ]
             )
         );

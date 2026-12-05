@@ -27,6 +27,19 @@ const FONT_NAME: &str = "liberation-sans";
 
 const HOST_LAYOUTS: [&str; 7] = ["us", "uk", "de", "fr", "es", "ru", "se"];
 
+/// The shared "Full text" label.
+///
+/// `text_full` is the capability the Host reports over the protocol; the
+/// backend-specific reason belongs in the backend's own docs, not in this
+/// window (X11 and Windows have different limits from uinput).
+fn full_text_label(text_full: bool) -> &'static str {
+    if text_full {
+        "available"
+    } else {
+        "unavailable — only layout-mapped keycodes can be typed"
+    }
+}
+
 /// A Pairing's display model. Empty until Pairing (#8) populates it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PairedClient {
@@ -283,11 +296,7 @@ impl UiShell {
                 ui.end_row();
 
                 ui.label("Full text");
-                ui.label(if status.text_full {
-                    "available"
-                } else {
-                    "unavailable — uinput types layout keycodes; full text arrives with #14/#15"
-                });
+                ui.label(full_text_label(status.text_full));
                 ui.end_row();
             });
     }
@@ -476,6 +485,19 @@ impl eframe::App for UiShell {
 mod tests {
     use super::*;
     use ttf_parser::Face;
+
+    #[test]
+    fn the_full_text_label_stays_backend_neutral() {
+        assert_eq!(full_text_label(true), "available");
+        let unavailable = full_text_label(false);
+        assert!(unavailable.contains("layout-mapped keycodes"));
+        for backend_specific in ["uinput", "#11", "#14", "#15", "Wayland"] {
+            assert!(
+                !unavailable.contains(backend_specific),
+                "shared UI text must not name {backend_specific}: {unavailable}"
+            );
+        }
+    }
 
     #[test]
     fn closing_hides_the_host_without_stopping_it() {

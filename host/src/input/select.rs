@@ -123,25 +123,43 @@ pub fn display_present() -> bool {
     env::var_os("DISPLAY").is_some_and(|display| !display.is_empty())
 }
 
-/// Whether this is a Wayland session.
+/// Classify a session from the values this process inherited.
 ///
-/// `WAYLAND_DISPLAY` is the usual signal. `XDG_SESSION_TYPE=wayland` covers
-/// sessions that start the Host without the socket variable but still use a
-/// Wayland compositor.
-pub fn wayland_present() -> bool {
-    env::var_os("WAYLAND_DISPLAY").is_some_and(|display| !display.is_empty())
-        || env::var("XDG_SESSION_TYPE").is_ok_and(|value| value.eq_ignore_ascii_case("wayland"))
-}
-
-/// The session type visible to this process.
-pub fn session_type() -> SessionType {
-    if wayland_present() {
+/// Kept pure so the detection matrix is testable without mutating the
+/// process environment. `WAYLAND_DISPLAY` is the usual signal;
+/// `XDG_SESSION_TYPE=wayland` covers sessions that start the Host without the
+/// socket variable but still use a Wayland compositor.
+pub(crate) fn session_from(
+    wayland_display: Option<&str>,
+    xdg_session_type: Option<&str>,
+    display: Option<&str>,
+) -> SessionType {
+    if wayland_display.is_some_and(|value| !value.is_empty())
+        || xdg_session_type.is_some_and(|value| value.eq_ignore_ascii_case("wayland"))
+    {
         SessionType::Wayland
-    } else if display_present() {
+    } else if display.is_some_and(|value| !value.is_empty()) {
         SessionType::X11
     } else {
         SessionType::Unknown
     }
+}
+
+/// Whether this is a Wayland session.
+pub fn wayland_present() -> bool {
+    session_type() == SessionType::Wayland
+}
+
+/// The session type visible to this process.
+pub fn session_type() -> SessionType {
+    let wayland_display = env::var("WAYLAND_DISPLAY").ok();
+    let xdg_session_type = env::var("XDG_SESSION_TYPE").ok();
+    let display = env::var("DISPLAY").ok();
+    session_from(
+        wayland_display.as_deref(),
+        xdg_session_type.as_deref(),
+        display.as_deref(),
+    )
 }
 
 /// Resolve a preference to a backend kind, without side effects.
@@ -237,34 +255,91 @@ fn wayland_fallback_warning(access: &UinputAccess, has_display: bool) -> String 
     )
 }
 
+/// Constructs the platform backends; split out so fallback order is testable.
+trait BackendFactory {
+    fn x11(&self) -> Result<Arc<dyn InputBackend>, InputError>;
+    fn windows(&self) -> Result<Arc<dyn InputBackend>, InputError>;
+    fn uinput(&self, layout: &str) -> Result<Arc<dyn InputBackend>, InputError>;
+}
+
+struct SystemFactory;
+
+impl BackendFactory for SystemFactory {
+    fn x11(&self) -> Result<Arc<dyn InputBackend>, InputError> {
+        start_x11()
+    }
+
+    fn windows(&self) -> Result<Arc<dyn InputBackend>, InputError> {
+        start_windows()
+    }
+
+    fn uinput(&self, layout: &str) -> Result<Arc<dyn InputBackend>, InputError> {
+        start_uinput(layout)
+    }
+}
+
 /// Resolve and construct the backend for this machine.
 pub fn choose(choice: BackendChoice, layout: &str) -> Result<Selection, InputError> {
-    let environment = Environment::current();
-    let decision = decide(choice, &environment)?;
+    choose_with(choice, layout, &Environment::current(), &SystemFactory)
+}
+
+fn choose_with(
+    choice: BackendChoice,
+    layout: &str,
+    environment: &Environment,
+    factory: &dyn BackendFactory,
+) -> Result<Selection, InputError> {
+    let decision = decide(choice, environment)?;
     let mut warnings = decision.warnings;
-    let kind = decision.kind;
+    let mut kind = decision.kind;
 
     let backend: Arc<dyn InputBackend> = match kind {
         BackendKind::Fake => Arc::new(FakeBackend::new()),
-        BackendKind::X11 => match start_x11() {
+        BackendKind::X11 => match factory.x11() {
             Ok(backend) => backend,
             Err(error) if choice == BackendChoice::Auto => {
                 warnings.push(format!(
                     "X11 is unavailable ({error}); using the fake backend"
                 ));
+                kind = BackendKind::Fake;
                 Arc::new(FakeBackend::new())
             }
             Err(error) => return Err(error),
         },
-        BackendKind::Windows => start_windows()?,
-        BackendKind::Uinput => match start_uinput(layout) {
+        BackendKind::Windows => factory.windows()?,
+        BackendKind::Uinput => match factory.uinput(layout) {
             Ok(backend) => backend,
             Err(error) if choice == BackendChoice::Auto => {
-                warnings.push(format!(
-                    "uinput could not be started ({error}); \
-                     falling back to the fake backend"
-                ));
-                Arc::new(FakeBackend::new())
+                // The probe only proves the node opens. Device creation can
+                // still fail (SELinux, a policy change, an exhausted limit),
+                // and the documented matrix still prefers XTest when a display
+                // exists.
+                if environment.has_display {
+                    warnings.push(format!(
+                        "uinput could not be started ({error}); falling back to XTest, \
+                         which only reaches X11/XWayland clients"
+                    ));
+                    match factory.x11() {
+                        Ok(backend) => {
+                            kind = BackendKind::X11;
+                            backend
+                        }
+                        Err(x11_error) => {
+                            warnings.push(format!(
+                                "X11 is unavailable too ({x11_error}); using the fake backend"
+                            ));
+                            kind = BackendKind::Fake;
+                            Arc::new(FakeBackend::new())
+                        }
+                    }
+                } else {
+                    warnings.push(format!(
+                        "uinput could not be started ({error}); no $DISPLAY, \
+                         using the fake backend"
+                    ));
+                    kind = BackendKind::Fake;
+                    Arc::new(FakeBackend::new())
+                }
             }
             Err(error) => return Err(error),
         },
@@ -324,7 +399,52 @@ fn probe_uinput() -> UinputAccess {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use super::*;
+
+    #[derive(Default)]
+    struct StubFactory {
+        x11_ok: bool,
+        uinput_ok: bool,
+        windows_ok: bool,
+        calls: Mutex<Vec<&'static str>>,
+    }
+
+    impl StubFactory {
+        fn calls(&self) -> Vec<&'static str> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl BackendFactory for StubFactory {
+        fn x11(&self) -> Result<Arc<dyn InputBackend>, InputError> {
+            self.calls.lock().unwrap().push("x11");
+            if self.x11_ok {
+                Ok(Arc::new(FakeBackend::new()))
+            } else {
+                Err(InputError::new("simulated X11 failure"))
+            }
+        }
+
+        fn windows(&self) -> Result<Arc<dyn InputBackend>, InputError> {
+            self.calls.lock().unwrap().push("windows");
+            if self.windows_ok {
+                Ok(Arc::new(FakeBackend::new()))
+            } else {
+                Err(InputError::new("simulated Windows failure"))
+            }
+        }
+
+        fn uinput(&self, _layout: &str) -> Result<Arc<dyn InputBackend>, InputError> {
+            self.calls.lock().unwrap().push("uinput");
+            if self.uinput_ok {
+                Ok(Arc::new(FakeBackend::new()))
+            } else {
+                Err(InputError::new("simulated uinput create failure"))
+            }
+        }
+    }
 
     fn environment(session: SessionType, has_display: bool, uinput: UinputAccess) -> Environment {
         Environment {
@@ -342,6 +462,32 @@ mod tests {
             has_display: false,
             uinput: UinputAccess::Missing,
         }
+    }
+
+    #[test]
+    fn wayland_detection_accepts_the_socket_or_the_session_type() {
+        assert_eq!(
+            session_from(Some("wayland-0"), None, Some(":0")),
+            SessionType::Wayland
+        );
+        assert_eq!(
+            session_from(None, Some("wayland"), Some(":0")),
+            SessionType::Wayland
+        );
+        assert_eq!(
+            session_from(None, Some("WAYLAND"), None),
+            SessionType::Wayland
+        );
+    }
+
+    #[test]
+    fn empty_wayland_values_fall_through_to_x11_or_unknown() {
+        assert_eq!(
+            session_from(Some(""), Some("x11"), Some(":0")),
+            SessionType::X11
+        );
+        assert_eq!(session_from(Some(""), None, Some(":0")), SessionType::X11);
+        assert_eq!(session_from(None, None, None), SessionType::Unknown);
     }
 
     #[test]
@@ -379,6 +525,80 @@ mod tests {
         assert!(warning.contains("permission denied"), "{warning}");
         assert!(warning.contains("wandpad setup"), "{warning}");
         assert!(warning.contains("X11/XWayland"), "{warning}");
+    }
+
+    #[test]
+    fn a_usable_probe_whose_device_creation_fails_falls_back_to_x11() {
+        let env = environment(SessionType::Wayland, true, UinputAccess::Usable);
+        let factory = StubFactory {
+            x11_ok: true,
+            uinput_ok: false,
+            ..StubFactory::default()
+        };
+
+        let selection =
+            choose_with(BackendChoice::Auto, "us", &env, &factory).expect("choose a backend");
+
+        assert_eq!(selection.kind, BackendKind::X11);
+        assert_eq!(factory.calls(), vec!["uinput", "x11"]);
+        let warning = selection.warnings.join(" ");
+        assert!(warning.contains("could not be started"), "{warning}");
+        assert!(warning.contains("X11/XWayland"), "{warning}");
+    }
+
+    #[test]
+    fn a_usable_probe_whose_device_creation_fails_without_a_display_uses_fake() {
+        let env = environment(SessionType::Wayland, false, UinputAccess::Usable);
+        let factory = StubFactory {
+            x11_ok: true,
+            uinput_ok: false,
+            ..StubFactory::default()
+        };
+
+        let selection =
+            choose_with(BackendChoice::Auto, "us", &env, &factory).expect("choose a backend");
+
+        assert_eq!(selection.kind, BackendKind::Fake);
+        assert_eq!(factory.calls(), vec!["uinput"], "X11 needs a display");
+        let warning = selection.warnings.join(" ");
+        assert!(warning.contains("no $DISPLAY"), "{warning}");
+    }
+
+    #[test]
+    fn a_create_failure_after_a_usable_probe_also_falls_back_when_x11_fails() {
+        let env = environment(SessionType::Wayland, true, UinputAccess::Usable);
+        let factory = StubFactory {
+            x11_ok: false,
+            uinput_ok: false,
+            ..StubFactory::default()
+        };
+
+        let selection =
+            choose_with(BackendChoice::Auto, "us", &env, &factory).expect("choose a backend");
+
+        assert_eq!(selection.kind, BackendKind::Fake);
+        let warning = selection.warnings.join(" ");
+        assert!(warning.contains("X11 is unavailable too"), "{warning}");
+        assert!(warning.contains("simulated X11 failure"), "{warning}");
+    }
+
+    #[test]
+    fn explicit_uinput_still_refuses_to_fall_back_on_create_failure() {
+        let env = environment(SessionType::Wayland, true, UinputAccess::Usable);
+        let factory = StubFactory {
+            x11_ok: true,
+            uinput_ok: false,
+            ..StubFactory::default()
+        };
+
+        let error = choose_with(BackendChoice::Uinput, "us", &env, &factory)
+            .expect_err("an explicit choice never downgrades");
+        assert!(
+            error
+                .to_string()
+                .contains("simulated uinput create failure")
+        );
+        assert_eq!(factory.calls(), vec!["uinput"]);
     }
 
     #[test]

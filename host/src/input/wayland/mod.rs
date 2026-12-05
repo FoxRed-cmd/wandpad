@@ -1,9 +1,11 @@
 //! The Wayland **Input backend** through `/dev/uinput`.
 //!
-//! One code path serves GNOME, KDE and wlroots: the Host creates virtual
-//! pointer, keyboard and consumer-control devices, and libinput in the
-//! compositor sees them like any other input device. This works at the lock
-//! screen while the user session is alive; the login greeter is out of scope.
+//! One code path is intended to serve GNOME, KDE and wlroots: the Host
+//! creates virtual pointer, keyboard and consumer-control devices, and the
+//! compositor's libinput stack treats them like any other input device. The
+//! kernel-level device creation is tested here; compositor consumption, KDE,
+//! Sway and lock-screen behaviour still need the manual checks in
+//! `docs/wayland.md`. The login greeter is out of scope.
 //!
 //! The event encoding in [`encoding`] and the backend logic in [`backend`]
 //! are platform-independent and unit-tested everywhere. The real device
@@ -14,10 +16,6 @@ pub(crate) mod encoding;
 
 #[cfg(target_os = "linux")]
 pub(crate) mod uinput;
-
-pub use backend::UinputBackend;
-
-pub use encoding::{Device as EventDevice, EncodedEvent, Layout as TextLayout};
 
 /// Whether `/dev/uinput` can be opened for writing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,7 +50,7 @@ pub const REMEDIATION: &str = "Run `wandpad setup` (it creates the `uinput` grou
     `sudo groupadd --system uinput`, `sudo usermod -aG uinput \"$USER\"`, then log out.";
 
 #[cfg(target_os = "linux")]
-pub use uinput::{RealUinputBackend, connect as connect_uinput, probe_uinput};
+pub use uinput::{connect as connect_uinput, probe_uinput};
 
 #[cfg(test)]
 mod tests {

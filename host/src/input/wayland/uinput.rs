@@ -131,11 +131,13 @@ fn build_pointer() -> io::Result<VirtualDevice> {
 
 fn keyboard_keys() -> AttributeSet<KeyCode> {
     let mut keys = AttributeSet::<KeyCode>::new();
-    // The wire protocol sends evdev codes, so declare the whole key range
-    // rather than guessing which shortcuts a Client will use. Media keys get
-    // their own device, but including them here does no harm.
-    for code in 1..=0x2ff {
-        keys.insert(KeyCode::new(code));
+    // Declare exactly the range the validator accepts: every keyboard key up
+    // to KEY_MAX, except the BTN_* pointer/gamepad block. The wire protocol
+    // sends evdev codes, so a Client's shortcuts need no per-key list here.
+    for code in 1..=encoding::KEY_MAX {
+        if encoding::is_keyboard_code(code) {
+            keys.insert(KeyCode::new(code));
+        }
     }
     keys
 }
@@ -173,6 +175,35 @@ mod tests {
     use super::*;
     use crate::input::InputBackend;
 
+    /// Names of Wandpad devices currently visible in the kernel's sysfs tree.
+    fn sysfs_wandpad_devices() -> Vec<String> {
+        let mut names = Vec::new();
+        if let Ok(entries) = std::fs::read_dir("/sys/devices/virtual/input") {
+            for entry in entries.flatten() {
+                let name = std::fs::read_to_string(entry.path().join("name"));
+                if let Ok(name) = name {
+                    let name = name.trim();
+                    if name.starts_with("Wandpad ") {
+                        names.push(name.to_owned());
+                    }
+                }
+            }
+        }
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn the_declared_keyboard_keys_are_exactly_the_validated_range() {
+        let keys = keyboard_keys();
+        assert!(keys.iter().any(|key| key == KeyCode::KEY_A));
+        assert!(!keys.iter().any(|key| key == KeyCode::BTN_LEFT));
+        assert!(
+            keys.iter().all(|key| encoding::is_keyboard_code(key.0)),
+            "declaration must match the wire validator"
+        );
+    }
+
     #[test]
     fn the_probe_reports_a_state_without_panicking() {
         // This machine may or may not allow /dev/uinput; either answer is a
@@ -191,13 +222,29 @@ mod tests {
     #[test]
     #[ignore = "creates and removes real virtual devices; run manually with --ignored"]
     fn creates_and_removes_the_virtual_devices_and_moves_the_pointer() {
+        let before = sysfs_wandpad_devices();
         let backend = connect("us").expect("create the virtual uinput devices");
         assert!(backend.capabilities().mouse);
         assert!(backend.capabilities().keyboard);
         assert!(backend.capabilities().media);
+
+        let during = sysfs_wandpad_devices();
+        for expected in ["Wandpad pointer", "Wandpad keyboard", "Wandpad media keys"] {
+            assert!(
+                during.iter().any(|name| name == expected),
+                "sysfs did not show {expected}: {during:?}"
+            );
+        }
+
         // The two relative moves cancel out, leaving the pointer where it was.
         backend.move_pointer(3.0, 0.0).expect("move right");
         backend.move_pointer(-3.0, 0.0).expect("move back");
         drop(backend);
+
+        assert_eq!(
+            sysfs_wandpad_devices(),
+            before,
+            "dropping the backend must remove its devices"
+        );
     }
 }
