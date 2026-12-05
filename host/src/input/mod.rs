@@ -1,9 +1,10 @@
 //! The **Input backend** seam: Commands in, operating-system input out.
 //!
 //! A Session turns wire messages into [`Command`]s and hands them to one
-//! backend. The M0 platform backends are Windows `SendInput` and Linux X11
-//! XTest, both mouse-only. The uinput/Wayland backend arrives in #13; this
-//! module defines the contract every backend implements.
+//! backend. The platform backends are Windows `SendInput`, Linux X11 XTest
+//! and Linux Wayland `/dev/uinput`; [`fake`] records Commands for tests and
+//! for running the Host without injection. This module defines the contract
+//! every backend implements.
 
 use std::fmt;
 
@@ -175,6 +176,7 @@ mod tests {
 
 pub mod fake;
 pub mod select;
+pub mod wayland;
 mod wheel;
 
 #[cfg(windows)]
@@ -183,4 +185,7 @@ pub mod windows;
 pub mod x11;
 
 pub use fake::FakeBackend;
-pub use select::{BackendChoice, BackendKind, Platform, Selection, choose, resolve};
+pub use select::{
+    BackendChoice, BackendKind, Environment, Platform, Selection, SessionType, choose, decide,
+    resolve,
+};

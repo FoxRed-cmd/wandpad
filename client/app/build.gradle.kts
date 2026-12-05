@@ -34,6 +34,18 @@ tasks.withType<Test>().configureEach {
     )
 }
 
+// Android unit tests run on the JVM. Resolve OkHttp's JVM artifact there so
+// MockWebServer and the real TLS handshake tests do not pick the Android
+// platform (which needs Robolectric).
+configurations.configureEach {
+    if (name.contains("UnitTest", ignoreCase = true)) {
+        resolutionStrategy.dependencySubstitution {
+            substitute(module("com.squareup.okhttp3:okhttp-android"))
+                .using(module("com.squareup.okhttp3:okhttp-jvm:${libs.versions.okhttp.get()}"))
+        }
+    }
+}
+
 dependencies {
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.activity.compose)
@@ -43,6 +55,14 @@ dependencies {
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.okhttp)
+    // API 26–28 platform TLS stops at 1.2; the bundled provider supplies 1.3.
+    implementation(libs.conscrypt.android)
 
     testImplementation(libs.junit)
+    // The Android unit-test classpath otherwise resolves OkHttp's Android
+    // platform, which needs Robolectric; the real-handshake tests use the JVM
+    // platform so MockWebServer and OkHttp run as they do in production.
+    testImplementation(libs.okhttp.jvm)
+    testImplementation(libs.okhttp.tls)
+    testImplementation(libs.mockwebserver3)
 }

@@ -3,14 +3,11 @@ package dev.wandpad.client.session
 import java.security.SecureRandom
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
-import java.util.Base64
-import java.util.Locale
 import javax.net.ssl.HostnameVerifier
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLPeerUnverifiedException
 import javax.net.ssl.TrustManager
 import javax.net.ssl.X509TrustManager
-import okhttp3.CertificatePinner
 import okhttp3.OkHttpClient
 
 /** The Host presented a certificate that is not the pinned identity. */
@@ -44,19 +41,22 @@ class PinnedTrustManager(private val fingerprint: Fingerprint) : X509TrustManage
     override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
 }
 
-/** Build the one OkHttp client this Client uses for a pinned Host. */
-fun pinnedClient(fingerprint: Fingerprint, host: String): OkHttpClient {
+/**
+ * Build the one OkHttp client this Client uses for a pinned Host.
+ *
+ * The [PinnedTrustManager] is the trust anchor: it accepts exactly the pinned
+ * SPKI and rejects everything else before OkHttp sees a certificate chain. An
+ * OkHttp `CertificatePinner` is deliberately not layered on top: its chain
+ * cleaner expects accepted issuers, while a pin-only manager has none, so the
+ * pinner would see an empty cleaned chain. The hostname verifier repeats the
+ * same SPKI check, so a self-signed certificate cannot fall back to the
+ * platform CA store.
+ */
+fun pinnedClient(fingerprint: Fingerprint): OkHttpClient {
     val trustManager = PinnedTrustManager(fingerprint)
     val sslContext = SSLContext.getInstance("TLS").apply {
         init(null, arrayOf<TrustManager>(trustManager), SecureRandom())
     }
-
-    // OkHttp's pinner uses the same SHA-256/SPKI value as the TrustManager.
-    // It is a second check after the handshake, not a replacement for it.
-    val pin = "sha256/" + Base64.getEncoder().encodeToString(fingerprint.bytes)
-    val certificatePinner = CertificatePinner.Builder()
-        .add(host.lowercase(Locale.ROOT), pin)
-        .build()
 
     // A self-signed certificate cannot carry the LAN address the user typed.
     // The hostname is accepted only when it presents the pinned public key.
@@ -72,7 +72,6 @@ fun pinnedClient(fingerprint: Fingerprint, host: String): OkHttpClient {
 
     return OkHttpClient.Builder()
         .sslSocketFactory(sslContext.socketFactory, trustManager)
-        .certificatePinner(certificatePinner)
         .hostnameVerifier(hostnameVerifier)
         .build()
 }

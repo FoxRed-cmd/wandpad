@@ -6,7 +6,6 @@ import android.content.Context
 interface PinStorage {
     fun get(key: String): String?
     fun put(key: String, value: String)
-    fun remove(key: String)
 }
 
 /** Pins one Host identity per `host:port`. Saved Hosts are #9; the map is ready. */
@@ -20,9 +19,19 @@ class PinnedHosts(private val storage: PinStorage) {
         storage.put(key(address), fingerprint.hex)
     }
 
-    /** Remove the pin, for example after the Host identity was rotated on purpose. */
-    fun forget(address: HostAddress) {
-        storage.remove(key(address))
+    /**
+     * Save [fingerprint] only when it differs from the stored pin.
+     *
+     * Connect uses this so re-submitting the prefilled fingerprint verifies
+     * the stored identity instead of silently rewriting it. Returns true when
+     * the pin was stored.
+     */
+    fun pinIfChanged(address: HostAddress, fingerprint: Fingerprint): Boolean {
+        if (this.fingerprint(address) == fingerprint) {
+            return false
+        }
+        pin(address, fingerprint)
+        return true
     }
 
     companion object {
@@ -40,10 +49,6 @@ class SharedPreferencesPinStorage(context: Context) : PinStorage {
 
     override fun put(key: String, value: String) {
         prefs.edit().putString(key, value).apply()
-    }
-
-    override fun remove(key: String) {
-        prefs.edit().remove(key).apply()
     }
 
     private companion object {

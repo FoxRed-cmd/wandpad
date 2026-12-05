@@ -98,7 +98,7 @@ Port: default TCP 17321, configurable; the QR carries the real port.
 | Wayland | `/dev/uinput` (`evdev`) | separate virtual keyboard, relative pointer and consumer-control devices; one code path for GNOME, KDE and wlroots |
 | Tests | `fake` | records Commands |
 
-Wayland permissions: installer/`wandpad setup` creates a dedicated `uinput` group, installs `KERNEL=="uinput", MODE="0660", GROUP="uinput", OPTIONS+="static_node=uinput"`, loads the module and adds the user, all through pkexec. Not the `input` group, which would also grant read access to every keyboard. The Host detects EACCES and shows the exact fix; a re-login is required once.
+Wayland permissions: installer/`wandpad setup` creates a dedicated `uinput` group, installs `KERNEL=="uinput", MODE="0660", GROUP="uinput", OPTIONS+="static_node=uinput"`, loads the module and adds the user, all through pkexec. Not the `input` group, which would also grant read access to every keyboard. The Host detects EACCES and shows the exact fix; a re-login is required once. Setup, verification and the manual desktop matrix are in [`docs/wayland.md`](wayland.md).
 
 Text is the only place where Wayland needs more than uinput (ADR-0002):
 

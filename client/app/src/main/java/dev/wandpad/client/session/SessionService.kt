@@ -45,8 +45,7 @@ class SessionService : Service() {
 
     private val lifecycle = SessionLifecycle()
     private var connection: HostConnection? = null
-    private var hostAddress: HostAddress = HostAddress.DEFAULT
-    private var hostFingerprint: Fingerprint? = null
+    private var pinnedHost: PinnedHost? = null
     private var wifiLock: WifiManager.WifiLock? = null
 
     /** Main-confined: every mutation happens in [onStartCommand], [publish] or [stopSession]. */
@@ -67,14 +66,14 @@ class SessionService : Service() {
         // that Android destroyed while backgrounded. A bind-only recreation
         // never gets here, which is why MainActivity starts on every onStart.
         stopping = false
-        startForegroundWithType(buildNotification(getString(R.string.session_notification_connecting)))
-        acquireWifiLock()
 
         val address = HostSettings.load(this)
         val fingerprint = HostSettings.loadFingerprint(this, address)
         if (fingerprint == null) {
             // No TOFU and no plaintext fallback: until a fingerprint is
-            // entered there is no identity to verify.
+            // entered there is no identity to verify. Check before starting
+            // the foreground notification, so a first launch does not flash
+            // it only to stop again.
             _state.value = SessionState.Disconnected(
                 getString(R.string.session_identity_missing),
             )
@@ -83,8 +82,12 @@ class SessionService : Service() {
             return START_NOT_STICKY
         }
 
+        startForegroundWithType(buildNotification(getString(R.string.session_notification_connecting)))
+        acquireWifiLock()
+
+        val pinned = PinnedHost(address, fingerprint)
         val shouldConnect = lifecycle.start()
-        val rebuilt = ensureConnection(address, fingerprint)
+        val rebuilt = ensureConnection(pinned)
         if (shouldConnect || rebuilt) {
             connection?.connect()
         }
@@ -160,34 +163,26 @@ class SessionService : Service() {
     }
 
     /**
-     * Return the connection for [address], replacing the old one when the
-     * address changed or the old connection was closed.
+     * Return the connection for [pinned], replacing the old one when the
+     * address or pinned identity changed or the old connection was closed.
      *
      * Returns true when a new [HostConnection] was built and must be
      * connected.
      */
-    private fun ensureConnection(address: HostAddress, fingerprint: Fingerprint): Boolean {
+    private fun ensureConnection(pinned: PinnedHost): Boolean {
         val current = connection
-        if (
-            current != null &&
-            !current.isClosed &&
-            address == hostAddress &&
-            fingerprint == hostFingerprint
-        ) {
+        if (current != null && !current.isClosed && pinned == pinnedHost) {
             return false
         }
         current?.close()
-        hostAddress = address
-        hostFingerprint = fingerprint
+        pinnedHost = pinned
         val version = packageManager.getPackageInfo(packageName, 0).versionName ?: "0.1.0"
         connection = HostConnection(
             scope = scope,
             clientName = Build.MODEL?.ifBlank { "Android" } ?: "Android",
             clientVersion = version,
-            address = address,
-            fingerprint = fingerprint,
-            onState = ::publish,
-        )
+            pinned = pinned,
+            onState = ::publish,        )
         return true
     }
 

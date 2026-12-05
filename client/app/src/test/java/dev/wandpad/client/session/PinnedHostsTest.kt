@@ -1,7 +1,9 @@
 package dev.wandpad.client.session
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /** Pins are stored per Host address and survive a new store instance. */
@@ -62,17 +64,27 @@ class PinnedHostsTest {
     }
 
     @Test
-    fun forgettingAnIdentityRemovesOnlyThatAddress() {
+    fun aConnectWithTheStoredPinDoesNotRewriteIt() {
+        val storage = MapPinStorage()
+        val hosts = PinnedHosts(storage)
+        val address = HostAddress.DEFAULT
+        hosts.pin(address, fingerprint)
+
+        val written = hosts.pinIfChanged(address, fingerprint)
+
+        assertFalse("the unchanged pin must not be rewritten", written)
+        assertEquals(fingerprint, hosts.fingerprint(address))
+    }
+
+    @Test
+    fun aFirstPinOrAnExplicitChangeIsWritten() {
         val hosts = PinnedHosts(MapPinStorage())
-        val desk = HostAddress("desk.local", 17321)
-        val loopback = HostAddress.DEFAULT
-        hosts.pin(desk, fingerprint)
-        hosts.pin(loopback, fingerprint)
+        val address = HostAddress.DEFAULT
+        val other = Fingerprint.parse(fingerprint.hex.reversed())!!
 
-        hosts.forget(desk)
-
-        assertNull(hosts.fingerprint(desk))
-        assertEquals(fingerprint, hosts.fingerprint(loopback))
+        assertTrue("a first pin is an explicit user action", hosts.pinIfChanged(address, fingerprint))
+        assertTrue("a changed field is an explicit re-pin", hosts.pinIfChanged(address, other))
+        assertEquals(other, hosts.fingerprint(address))
     }
 }
 
@@ -83,9 +95,5 @@ private class MapPinStorage : PinStorage {
 
     override fun put(key: String, value: String) {
         values[key] = value
-    }
-
-    override fun remove(key: String) {
-        values.remove(key)
     }
 }

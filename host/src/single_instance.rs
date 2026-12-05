@@ -32,8 +32,12 @@ use crate::status::StatusHandle;
 
 /// Prefix of the local socket name; the OS user identity is appended.
 const SOCKET_PREFIX: &str = "wandpad-host-v1";
-/// Optional full override of the socket name, used to isolate test Hosts.
-pub const SOCKET_NAME_ENV: &str = "WANDPAD_INSTANCE_NAME";
+/// Test-only override of the local socket name.
+///
+/// Integration tests use it to run a fake Host beside a real one. It is not a
+/// supported production setting: the lock file, not the socket name, is the
+/// single-instance authority.
+pub const TEST_SOCKET_NAME_ENV: &str = "WANDPAD_INSTANCE_NAME";
 /// How long a peer may take to send a request or read the reply.
 const IPC_TIMEOUT: Duration = Duration::from_millis(250);
 
@@ -44,10 +48,10 @@ pub const REQUEST_STATUS: &str = "status";
 
 /// The per-user local socket name shared by every launch of the Host.
 ///
-/// `WANDPAD_INSTANCE_NAME` overrides it, which lets the CLI integration test
+/// `TEST_SOCKET_NAME_ENV` overrides it, which lets the CLI integration test
 /// run beside a real Host without sharing its channel.
 pub fn socket_name() -> String {
-    if let Some(name) = std::env::var_os(SOCKET_NAME_ENV).filter(|name| !name.is_empty()) {
+    if let Some(name) = std::env::var_os(TEST_SOCKET_NAME_ENV).filter(|name| !name.is_empty()) {
         return name.to_string_lossy().into_owned();
     }
     format!("{SOCKET_PREFIX}-{}", user_identity())

@@ -1,6 +1,7 @@
 package dev.wandpad.client.session
 
 import java.security.MessageDigest
+import java.security.cert.X509Certificate
 import java.util.Locale
 
 /**
@@ -25,7 +26,7 @@ data class Fingerprint private constructor(val hex: String) {
         MessageDigest.getInstance("SHA-256").digest(spki).contentEquals(bytes)
 
     /** Whether this digest matches [certificate]'s SubjectPublicKeyInfo. */
-    fun matchesCertificate(certificate: java.security.cert.X509Certificate): Boolean =
+    fun matchesCertificate(certificate: X509Certificate): Boolean =
         matchesSubjectPublicKeyInfo(certificate.publicKey.encoded)
 
     companion object {
