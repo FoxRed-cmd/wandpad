@@ -1,0 +1,273 @@
+package dev.wandpad.client.protocol
+
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+
+/** A capability granted to a Pairing (spec section 4). */
+@Serializable
+enum class Capability {
+    @SerialName("mouse")
+    MOUSE,
+
+    @SerialName("keyboard")
+    KEYBOARD,
+
+    @SerialName("media")
+    MEDIA,
+}
+
+/** Mouse buttons understood by the `button` Command. */
+@Serializable
+enum class MouseButton {
+    @SerialName("left")
+    LEFT,
+
+    @SerialName("right")
+    RIGHT,
+
+    @SerialName("middle")
+    MIDDLE,
+}
+
+/** A media action understood by the `media` Command. */
+@Serializable
+enum class MediaAction {
+    @SerialName("play_pause")
+    PLAY_PAUSE,
+
+    @SerialName("next")
+    NEXT,
+
+    @SerialName("prev")
+    PREV,
+
+    @SerialName("volume_up")
+    VOLUME_UP,
+
+    @SerialName("volume_down")
+    VOLUME_DOWN,
+
+    @SerialName("mute")
+    MUTE,
+}
+
+/** One protocol 1 wire message. The JSON discriminator is `t`. */
+@Serializable
+sealed class Message {
+    /** The wire `t` value for this message. */
+    abstract val type: String
+}
+
+/** C→H: the first frame of a Session, carrying the Client's protocol version. */
+@Serializable
+@SerialName("hello")
+data class Hello(
+    val proto: Int,
+    @SerialName("client_name") val clientName: String,
+    val version: String,
+    val platform: String,
+) : Message() {
+    override val type: String get() = "hello"
+}
+
+/** H→C: the Host accepted `hello`. */
+@Serializable
+@SerialName("hello_ok")
+data class HelloOk(
+    @SerialName("host_name") val hostName: String,
+    val version: String,
+    @SerialName("text_full") val textFull: Boolean,
+) : Message() {
+    override val type: String get() = "hello_ok"
+}
+
+/** H→C: the Host asks the Client to prove the stored pairing secret. */
+@Serializable
+@SerialName("challenge")
+data class Challenge(
+    @SerialName("host_name") val hostName: String,
+    val version: String,
+    val nonce: String,
+    @SerialName("text_full") val textFull: Boolean,
+) : Message() {
+    override val type: String get() = "challenge"
+}
+
+/** C→H: one-time pairing token from the QR code. */
+@Serializable
+@SerialName("pair")
+data class Pair(
+    val token: String,
+    @SerialName("client_name") val clientName: String,
+) : Message() {
+    override val type: String get() = "pair"
+}
+
+/** H→C: the outcome of a pairing attempt. */
+@Serializable
+@SerialName("pair_result")
+data class PairResult(
+    val ok: Boolean,
+    @SerialName("pairing_id") val pairingId: String? = null,
+    val secret: String? = null,
+    val capabilities: List<Capability>? = null,
+    val reason: String? = null,
+) : Message() {
+    override val type: String get() = "pair_result"
+}
+
+/** C→H: the Client's HMAC answer to a `challenge`. */
+@Serializable
+@SerialName("auth")
+data class Auth(
+    @SerialName("pairing_id") val pairingId: String,
+    val mac: String,
+) : Message() {
+    override val type: String get() = "auth"
+}
+
+/** H→C: the pairing secret matched. */
+@Serializable
+@SerialName("auth_ok")
+data class AuthOk(
+    val capabilities: List<Capability>,
+    @SerialName("host_name") val hostName: String,
+    @SerialName("text_full") val textFull: Boolean,
+) : Message() {
+    override val type: String get() = "auth_ok"
+}
+
+/** H→C: the pairing secret did not match. */
+@Serializable
+@SerialName("auth_fail")
+data class AuthFail(
+    val reason: String,
+) : Message() {
+    override val type: String get() = "auth_fail"
+}
+
+/** C→H: relative pointer motion. Fractional and negative deltas are expected. */
+@Serializable
+@SerialName("move")
+data class Move(
+    val dx: Double,
+    val dy: Double,
+) : Message() {
+    override val type: String get() = "move"
+}
+
+/** C→H: a mouse button transition. */
+@Serializable
+@SerialName("button")
+data class Button(
+    val b: MouseButton,
+    val down: Boolean,
+) : Message() {
+    override val type: String get() = "button"
+}
+
+/** C→H: relative scroll motion. */
+@Serializable
+@SerialName("scroll")
+data class Scroll(
+    val dx: Double,
+    val dy: Double,
+    val finish: Boolean,
+) : Message() {
+    override val type: String get() = "scroll"
+}
+
+/** C→H: an evdev-style key transition. */
+@Serializable
+@SerialName("key")
+data class Key(
+    val code: Int,
+    val down: Boolean,
+) : Message() {
+    override val type: String get() = "key"
+}
+
+/** C→H: a UTF-8 string to type on the Host. */
+@Serializable
+@SerialName("text")
+data class Text(
+    val text: String,
+) : Message() {
+    override val type: String get() = "text"
+}
+
+/** C→H: a media key press. */
+@Serializable
+@SerialName("media")
+data class Media(
+    val action: MediaAction,
+) : Message() {
+    override val type: String get() = "media"
+}
+
+/** C→H: heartbeat request. */
+@Serializable
+@SerialName("ping")
+data class Ping(
+    val id: Long,
+    val ts: Long,
+) : Message() {
+    override val type: String get() = "ping"
+}
+
+/** H→C: heartbeat answer. */
+@Serializable
+@SerialName("pong")
+data class Pong(
+    val id: Long,
+    val ts: Long,
+) : Message() {
+    override val type: String get() = "pong"
+}
+
+/** C→H: ask to take over an occupied Host. */
+@Serializable
+@SerialName("takeover")
+data class Takeover(
+    val request: Boolean,
+) : Message() {
+    override val type: String get() = "takeover"
+}
+
+/** H→C: another Client took the Session over. */
+@Serializable
+@SerialName("evicted")
+data class Evicted(
+    val reason: String,
+) : Message() {
+    override val type: String get() = "evicted"
+}
+
+/** H→C: the Host already has a Session. */
+@Serializable
+@SerialName("busy")
+data class Busy(
+    val reason: String,
+) : Message() {
+    override val type: String get() = "busy"
+}
+
+/** Either direction: a protocol-level failure. */
+@Serializable
+@SerialName("error")
+data class ErrorMessage(
+    val code: String,
+    val message: String,
+) : Message() {
+    override val type: String get() = "error"
+}
+
+/** Either direction: an orderly Session end. */
+@Serializable
+@SerialName("bye")
+data class Bye(
+    val code: String,
+    val message: String,
+) : Message() {
+    override val type: String get() = "bye"
+}
