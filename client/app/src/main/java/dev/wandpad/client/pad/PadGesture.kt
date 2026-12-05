@@ -4,78 +4,6 @@ import dev.wandpad.client.protocol.MouseButton
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
-import kotlin.math.pow
-import kotlin.math.sqrt
-
-/**
- * One touch pointer as the Pad saw it at a point in time.
- *
- * The View converts the current and historical samples of a `MotionEvent`
- * into frames, so all sampling detail stays out of the gesture math.
- *
- * [touchMajor] is Android's contact major axis in physical pixels. Zero means
- * the platform did not report a size (the pure tests use that); a large value
- * marks a palm.
- */
-data class PadPoint(
-    val id: Int,
-    val x: Float,
-    val y: Float,
-    val touchMajor: Float = 0f,
-)
-
-/** All pointers of one touch sample. */
-data class PadFrame(
-    val timeMs: Long,
-    val points: List<PadPoint>,
-) {
-    val centroid: PadPoint?
-        get() = if (points.isEmpty()) {
-            null
-        } else {
-            PadPoint(
-                id = -1,
-                x = points.sumOf { it.x.toDouble() }.toFloat() / points.size,
-                y = points.sumOf { it.y.toDouble() }.toFloat() / points.size,
-            )
-        }
-}
-
-/** One Command the Pad produces for the Session. */
-sealed interface PadCommand {
-    /** Relative pointer motion in desktop pixels. */
-    data class Move(val dx: Float, val dy: Float) : PadCommand
-
-    /** A mouse button transition. */
-    data class Button(val button: MouseButton, val down: Boolean) : PadCommand
-
-    /** Scroll in wheel notches; positive follows the finger down/right. */
-    data class Scroll(val dx: Float, val dy: Float, val finish: Boolean) : PadCommand
-
-    /**
-     * A modifier as an ordinary evdev key transition. Pinch holds
-     * [PadGesture.KEY_LEFTCTRL] around its wheel Commands.
-     */
-    data class Key(val code: Int, val down: Boolean) : PadCommand
-}
-
-/**
- * A deliberately small acceleration curve: direct 1:1 at rest, up to
- * [MAX_GAIN] for fast flicks.
- *
- * The speed is in **density-independent pixels per millisecond**, so the same
- * physical finger speed produces the same gain on every screen. The Client
- * owns this curve; the Host adds the desktop's own pointer acceleration on
- * top (spec section 6).
- */
-object PointerAcceleration {
-    const val MAX_GAIN: Float = 2.8f
-    private const val GAIN_PER_DP_PER_MS: Float = 0.12f
-
-    /** Pointer gain for a finger speed in dp per millisecond. */
-    fun gain(speedDpPerMs: Float): Float =
-        (1.0f + max(speedDpPerMs, 0.0f) * GAIN_PER_DP_PER_MS).coerceAtMost(MAX_GAIN)
-}
 
 /**
  * Turns Pad touch frames into mouse Commands.
@@ -84,10 +12,13 @@ object PointerAcceleration {
  *  - one finger moves; a short still touch is a left click;
  *  - two-finger tap is a right click;
  *  - two-finger drag scrolls, with a decaying inertial glide after release;
- *  - two fingers moving apart/together pinch: Ctrl held around wheel notches;
- *  - double-tap then move drags with the left button held;
- *  - palms ([PadPoint.touchMajor] over [DEFAULT_PALM_TOUCH_MAJOR_DP]) are
- *    rejected, as are gestures that start in the horizontal edge dead zones.
+ *  - two fingers moving apart/together pinch: Ctrl held around wheel notches,
+ *    only when the Host has a keyboard capability ([pinchEnabled]);
+ *  - a second one-finger tap within the double-tap window holds the left
+ *    button down from the down event; moving drags, releasing releases. A
+ *    stationary second tap is one ordinary down/up click at release;
+ *  - palms ([PadPoint.touchMajor] over [PadThresholds.palmThresholdDp]) are
+ *    rejected, as are gestures that start in the system-back edge strips.
  *
  * All geometry is converted to density-independent pixels on entry, so the
  * thresholds, gain and scroll notches do not depend on the screen density.
@@ -99,22 +30,11 @@ object PointerAcceleration {
  * after the glide has finished, and a new touch/cancel finishes it first.
  */
 class PadGesture(
-    private val notchDp: Float = 48f,
-    private val tapSlopDp: Float = 14f,
-    private val scrollSlopDp: Float = 18f,
-    private val tapTimeoutMs: Long = 320L,
-    private val density: Float = 1f,
-    private val palmThresholdDp: Float = DEFAULT_PALM_TOUCH_MAJOR_DP,
-    private val edgeMarginDp: Float = DEFAULT_EDGE_MARGIN_DP,
-    private val pinchSlopDp: Float = 16f,
-    private val pinchNotchDp: Float = 64f,
+    private val thresholds: PadThresholds = PadThresholds(),
+    density: Float = 1f,
     inertiaEnabled: Boolean = true,
-    private val inertiaMinSpeedDpPerMs: Float = 0.25f,
-    private val inertiaMinTravelDp: Float = 6f,
-    private val inertiaDecayPerMs: Float = 0.998f,
-    private val inertiaStopSpeedDpPerMs: Float = 0.02f,
-    private val inertiaMaxDurationMs: Long = 1_200L,
-    sensitivity: Float = 1f,
+    pinchEnabled: Boolean = true,
+    sensitivity: Float = thresholds.sensitivity,
 ) {
     private enum class Mode {
         Idle,
@@ -123,7 +43,6 @@ class PadGesture(
         TwoFingerUndecided,
         Scrolling,
         Pinching,
-        DoubleTapPending,
         DragHeld,
         Inertia,
         IgnoreUntilUp,
@@ -135,9 +54,20 @@ class PadGesture(
     /** Inertia can be switched off in the Pad settings. */
     var inertiaEnabled: Boolean = inertiaEnabled
 
+    /**
+     * Whether the Host reports keyboard capability, i.e. a real Ctrl key.
+     *
+     * Mouse-only M0 Hosts reject `key` but still apply the wheel, so a pinch
+     * would silently scroll the page. With this false, a two-finger span
+     * change is never a pinch and Ctrl is never pressed; centroid motion is
+     * still an ordinary scroll.
+     */
+    var pinchEnabled: Boolean = pinchEnabled
+
     private val scale = 1f / density.coerceAtLeast(0.01f)
-    private val doubleTapSlopDp = tapSlopDp * 2f
-    private val palmThresholdPx = palmThresholdDp * density.coerceAtLeast(0.01f)
+    private val palmThresholdPx =
+        thresholds.palmThresholdDp * density.coerceAtLeast(0.01f)
+    private val inertia = Inertia(thresholds.inertia, thresholds.notchDp)
 
     private var mode = Mode.Idle
 
@@ -160,18 +90,19 @@ class PadGesture(
     private var startSpanDp = 0f
     private var lastSpanDp = 0f
 
+    /** Whether the two-finger span moved enough to rule out a right tap. */
+    private var twoFingerSpanMoved = false
+
     /** Last sample velocity of a scroll, in dp/ms, for the inertial glide. */
     private var scrollVelocityX = 0f
     private var scrollVelocityY = 0f
     private var scrollTravelDp = 0f
 
-    private var inertiaVelocityX = 0f
-    private var inertiaVelocityY = 0f
-    private var inertiaLastTickMs = 0L
-    private var inertiaElapsedMs = 0L
-
     /** The one button a hold gesture would currently be keeping down, if any. */
     private var heldButton: MouseButton? = null
+
+    /** Whether the second tap of a double tap actually dragged. */
+    private var dragMoved = false
 
     /** Whether the pinch has already pressed Ctrl. */
     private var ctrlHeld = false
@@ -182,24 +113,32 @@ class PadGesture(
     private var lastTapY = 0f
     private var hasLastTap = false
 
-    /** Physical Pad width/height; zero disables edge dead zones. */
+    /** Physical Pad width; zero disables edge dead zones. */
     private var viewportWidthPx = 0f
-    private var viewportHeightPx = 0f
+
+    /** Dead strips in dp, derived from the system gesture insets. */
+    private var edgeLeftDp = thresholds.edgeLeftDp
+    private var edgeRightDp = thresholds.edgeRightDp
 
     /** True while a decaying scroll continuation is running. */
     val hasInertia: Boolean get() = mode == Mode.Inertia
 
-    /**
-     * Tell the recogniser how large the Pad is, so the horizontal edge dead
-     * zones can be applied. Called from the View's `onSizeChanged`.
-     */
-    fun setViewport(widthPx: Float, heightPx: Float) {
+    /** Tell the recogniser how wide the Pad is, for the edge dead zones. */
+    fun setViewport(widthPx: Float) {
         viewportWidthPx = widthPx
-        viewportHeightPx = heightPx
+    }
+
+    /**
+     * Set the Pad-local dead strips, normally from
+     * [PadEdgeZones.fromSystemGestures]. Zero disables that side.
+     */
+    fun setEdgeZones(leftDp: Float, rightDp: Float) {
+        edgeLeftDp = leftDp.coerceAtLeast(0f)
+        edgeRightDp = rightDp.coerceAtLeast(0f)
     }
 
     /** A new contact (or an additional pointer) went down. */
-    fun onDown(frame: PadFrame): List<PadCommand> {
+    fun onDown(frame: PadFrame): PadOutput {
         val commands = mutableListOf<PadCommand>()
         // A new gesture always wins over an older glide.
         if (mode == Mode.Inertia) {
@@ -215,11 +154,11 @@ class PadGesture(
                 // A palm or an edge start must never become a click or scroll.
                 clearLastTap()
                 mode = Mode.IgnoreUntilUp
-                return commands
+                return PadOutput(commands)
             }
             if (valid.size == 2) {
                 beginTwoFinger(frame, valid)
-                return commands
+                return PadOutput(commands)
             }
         }
 
@@ -227,15 +166,22 @@ class PadGesture(
             abandonActive(commands)
             clearLastTap()
             mode = Mode.IgnoreUntilUp
-            return commands
+            return PadOutput(commands)
         }
         if (valid.isEmpty()) {
-            return commands
+            return PadOutput(commands)
         }
 
         if (valid.size == 2) {
             when (mode) {
-                Mode.OneFinger, Mode.DoubleTapPending -> beginTwoFinger(frame, valid)
+                Mode.OneFinger -> beginTwoFinger(frame, valid)
+
+                Mode.DragHeld -> {
+                    // A second finger interrupts a double-tap drag; never
+                    // leave its left button held through a right click/scroll.
+                    releaseHeld(commands)
+                    beginTwoFinger(frame, valid)
+                }
 
                 Mode.Moving -> {
                     // The second finger reframes the gesture as a scroll even
@@ -247,22 +193,21 @@ class PadGesture(
 
                 else -> Unit
             }
-            return commands
+            return PadOutput(commands)
         }
 
         if (starting) {
-            startOneFinger(frame, valid.single())
+            startOneFinger(frame, valid.single(), commands)
         }
-        return commands
+        return PadOutput(commands)
     }
 
     /** Current and historical move samples, oldest first. */
-    fun onMove(frames: List<PadFrame>): List<PadCommand> {
+    fun onMove(frames: List<PadFrame>): PadOutput {
         val commands = mutableListOf<PadCommand>()
         for (frame in frames) {
             when (mode) {
-                Mode.OneFinger, Mode.Moving, Mode.DragHeld, Mode.DoubleTapPending ->
-                    moveOneFinger(frame, commands)
+                Mode.OneFinger, Mode.Moving, Mode.DragHeld -> moveOneFinger(frame, commands)
 
                 Mode.TwoFingerUndecided, Mode.Scrolling, Mode.Pinching ->
                     moveTwoFingers(frame, commands)
@@ -270,7 +215,7 @@ class PadGesture(
                 Mode.Idle, Mode.Inertia, Mode.IgnoreUntilUp -> Unit
             }
         }
-        return commands
+        return PadOutput(commands)
     }
 
     /**
@@ -281,10 +226,11 @@ class PadGesture(
      * may start inertia or park the recogniser in [Mode.IgnoreUntilUp]; only
      * the explicit final signal returns it to [Mode.Idle] for the next touch.
      */
-    fun onUp(frame: PadFrame, final: Boolean): List<PadCommand> {
+    fun onUp(frame: PadFrame, final: Boolean): PadOutput {
         val commands = mutableListOf<PadCommand>()
         val valid = frame.points.filterNot(::isPalm)
         var rememberedTap = false
+        var clickHaptic = false
 
         when (mode) {
             Mode.OneFinger -> {
@@ -293,21 +239,25 @@ class PadGesture(
                 val y = point?.y?.times(scale) ?: lastY
                 val duration = frame.timeMs - startTimeMs
                 val travel = hypot((x - startX).toDouble(), (y - startY).toDouble())
-                if (duration <= tapTimeoutMs && travel <= tapSlopDp) {
-                    click(MouseButton.LEFT, commands)
+                if (duration <= thresholds.tapTimeoutMs && travel <= thresholds.tapSlopDp) {
+                    clickHaptic = click(MouseButton.LEFT, commands)
                     rememberTap(frame.timeMs)
                     rememberedTap = true
                 }
             }
 
-            Mode.DoubleTapPending -> {
-                // A double tap that never moved is simply another click.
-                click(MouseButton.LEFT, commands)
-                rememberTap(frame.timeMs)
-                rememberedTap = true
+            Mode.DragHeld -> {
+                // The second tap pressed on down. A stationary hold is a
+                // normal click; a real drag is only a drag.
+                releaseHeld(commands)
+                if (!dragMoved) {
+                    clickHaptic = true
+                    rememberTap(frame.timeMs)
+                    rememberedTap = true
+                }
             }
 
-            Mode.Moving, Mode.DragHeld -> releaseHeld(commands)
+            Mode.Moving -> releaseHeld(commands)
 
             Mode.TwoFingerUndecided -> {
                 val duration = frame.timeMs - startTimeMs
@@ -315,29 +265,33 @@ class PadGesture(
                     (lastCentroidX - startX).toDouble(),
                     (lastCentroidY - startY).toDouble(),
                 )
-                if (duration <= tapTimeoutMs && travel <= tapSlopDp) {
-                    click(MouseButton.RIGHT, commands)
+                if (
+                    !twoFingerSpanMoved &&
+                    duration <= thresholds.tapTimeoutMs &&
+                    travel <= thresholds.tapSlopDp
+                ) {
+                    clickHaptic = click(MouseButton.RIGHT, commands)
                 }
             }
 
             Mode.Scrolling -> {
                 endScroll(frame.timeMs, final, commands)
                 lastTimeMs = frame.timeMs
-                return commands
+                return PadOutput(commands)
             }
 
             Mode.Pinching -> {
                 finishPinch(commands)
                 mode = if (final) Mode.Idle else Mode.IgnoreUntilUp
                 lastTimeMs = frame.timeMs
-                return commands
+                return PadOutput(commands)
             }
 
             Mode.Inertia -> {
                 // The glide outlives the final pointer-up; a new touch or the
                 // ticker ends it.
                 lastTimeMs = frame.timeMs
-                return commands
+                return PadOutput(commands)
             }
 
             Mode.Idle, Mode.IgnoreUntilUp -> Unit
@@ -352,14 +306,14 @@ class PadGesture(
             mode == Mode.Idle -> Mode.Idle
             else -> Mode.IgnoreUntilUp
         }
-        return commands
+        return PadOutput(commands, clickHaptic)
     }
 
     /**
      * The system took the gesture away; never synthesize a click, and always
      * release a held button/modifier or finish a scroll.
      */
-    fun onCancel(): List<PadCommand> {
+    fun onCancel(): PadOutput {
         val commands = mutableListOf<PadCommand>()
         when (mode) {
             Mode.Scrolling -> commands += PadCommand.Scroll(0f, 0f, finish = true)
@@ -368,63 +322,49 @@ class PadGesture(
             else -> Unit
         }
         releaseHeld(commands)
-        releaseCtrl(commands)
         clearLastTap()
         mode = Mode.Idle
-        return commands
+        return PadOutput(commands)
     }
+
+    /**
+     * The View is leaving the window. Finish a glide now so the closing
+     * `scroll{finish}` is not deferred until the next touch, and release any
+     * held button or Ctrl through the same path as a cancel.
+     */
+    fun onDetach(): PadOutput = onCancel()
 
     /**
      * Advance the inertial scroll to [timeMs]. The View calls this on every
      * animation frame while [hasInertia] is true. Emits exactly one
      * `finish = true` Scroll when the glide ends; after that it is a no-op.
      */
-    fun onInertiaTick(timeMs: Long): List<PadCommand> {
-        val commands = mutableListOf<PadCommand>()
+    fun onInertiaTick(timeMs: Long): PadOutput {
         if (mode != Mode.Inertia) {
-            return commands
+            return PadOutput()
         }
-        val dt = (timeMs - inertiaLastTickMs).coerceIn(1L, 100L)
-        inertiaLastTickMs = timeMs
-
-        val speed = hypot(inertiaVelocityX.toDouble(), inertiaVelocityY.toDouble()).toFloat()
-        if (speed < inertiaStopSpeedDpPerMs) {
-            finishInertia(commands)
-            return commands
+        val commands = inertia.tick(timeMs)
+        if (!inertia.active) {
+            mode = Mode.Idle
         }
-
-        val dx = inertiaVelocityX * dt
-        val dy = inertiaVelocityY * dt
-        val decay = inertiaDecayPerMs.coerceIn(0.9f, 0.99999f).pow(dt.toInt())
-        inertiaVelocityX *= decay
-        inertiaVelocityY *= decay
-        inertiaElapsedMs += dt
-
-        commands += PadCommand.Scroll(
-            dx = dx / notchDp,
-            dy = dy / notchDp,
-            finish = false,
-        )
-
-        val nextSpeed =
-            hypot(inertiaVelocityX.toDouble(), inertiaVelocityY.toDouble()).toFloat()
-        if (nextSpeed < inertiaStopSpeedDpPerMs || inertiaElapsedMs >= inertiaMaxDurationMs) {
-            finishInertia(commands)
-        }
-        return commands
+        return PadOutput(commands)
     }
 
     // ----- down/start helpers -------------------------------------------
 
-    private fun startOneFinger(frame: PadFrame, point: PadPoint) {
+    private fun startOneFinger(
+        frame: PadFrame,
+        point: PadPoint,
+        commands: MutableList<PadCommand>,
+    ) {
         val x = point.x * scale
         val y = point.y * scale
         val doubleTap = hasLastTap &&
-            frame.timeMs - lastTapTimeMs <= tapTimeoutMs &&
-            hypot((x - lastTapX).toDouble(), (y - lastTapY).toDouble()) <= doubleTapSlopDp
+            frame.timeMs - lastTapTimeMs <= thresholds.tapTimeoutMs &&
+            hypot((x - lastTapX).toDouble(), (y - lastTapY).toDouble()) <=
+            thresholds.doubleTapSlopDp
         clearLastTap()
 
-        mode = if (doubleTap) Mode.DoubleTapPending else Mode.OneFinger
         startTimeMs = frame.timeMs
         startX = x
         startY = y
@@ -433,6 +373,17 @@ class PadGesture(
         lastTimeMs = frame.timeMs
         pendingX = 0f
         pendingY = 0f
+
+        if (doubleTap) {
+            // Laptop semantics: the second tap holds the button from its down
+            // event. A release with no movement is one ordinary click; a move
+            // drags without a second press.
+            mode = Mode.DragHeld
+            dragMoved = false
+            pressHeld(MouseButton.LEFT, commands)
+        } else {
+            mode = Mode.OneFinger
+        }
     }
 
     private fun beginTwoFinger(frame: PadFrame, points: List<PadPoint>) {
@@ -448,6 +399,7 @@ class PadGesture(
         pendingY = 0f
         startSpanDp = spanDp(points)
         lastSpanDp = startSpanDp
+        twoFingerSpanMoved = false
         scrollTravelDp = 0f
         scrollVelocityX = 0f
         scrollVelocityY = 0f
@@ -480,21 +432,16 @@ class PadGesture(
         lastY = y
         lastTimeMs = frame.timeMs
 
-        if (mode == Mode.OneFinger || mode == Mode.DoubleTapPending) {
+        if (mode == Mode.OneFinger) {
             pendingX += dx
             pendingY += dy
             val travel = hypot(pendingX.toDouble(), pendingY.toDouble())
-            if (travel <= tapSlopDp) {
+            if (travel <= thresholds.tapSlopDp) {
                 return
             }
             val undecidedMs = max(frame.timeMs - startTimeMs, 1L)
             val gain = gainFor(pendingX, pendingY, undecidedMs)
-            if (mode == Mode.DoubleTapPending) {
-                pressHeld(MouseButton.LEFT, commands)
-                mode = Mode.DragHeld
-            } else {
-                mode = Mode.Moving
-            }
+            mode = Mode.Moving
             commands += PadCommand.Move(pendingX * gain, pendingY * gain)
             pendingX = 0f
             pendingY = 0f
@@ -506,6 +453,9 @@ class PadGesture(
         }
         if (dx == 0f && dy == 0f) {
             return
+        }
+        if (mode == Mode.DragHeld) {
+            dragMoved = true
         }
         val gain = gainFor(dx, dy, dt)
         commands += PadCommand.Move(dx * gain, dy * gain)
@@ -543,21 +493,29 @@ class PadGesture(
             pendingY += dy
             val centroidTravel = hypot(pendingX.toDouble(), pendingY.toDouble()).toFloat()
             val spanChange = abs(span - startSpanDp)
+            if (spanChange > thresholds.pinchSlopDp) {
+                // A two-finger tap never changes the span this much.
+                twoFingerSpanMoved = true
+            }
 
-            if (spanChange > pinchSlopDp && spanChange >= centroidTravel) {
+            if (
+                pinchEnabled &&
+                spanChange > thresholds.pinchSlopDp &&
+                spanChange >= centroidTravel
+            ) {
                 startPinch(commands)
                 emitPinchDelta(startSpanDp - span, commands)
                 lastSpanDp = span
                 return
             }
-            if (centroidTravel > scrollSlopDp) {
+            if (centroidTravel > thresholds.scrollSlopDp) {
                 mode = Mode.Scrolling
                 scrollTravelDp = centroidTravel
                 scrollVelocityX = pendingX / dt
                 scrollVelocityY = pendingY / dt
                 commands += PadCommand.Scroll(
-                    dx = pendingX / notchDp,
-                    dy = pendingY / notchDp,
+                    dx = pendingX / thresholds.notchDp,
+                    dy = pendingY / thresholds.notchDp,
                     finish = false,
                 )
                 pendingX = 0f
@@ -574,8 +532,8 @@ class PadGesture(
             scrollVelocityX = dx / dt
             scrollVelocityY = dy / dt
             commands += PadCommand.Scroll(
-                dx = dx / notchDp,
-                dy = dy / notchDp,
+                dx = dx / thresholds.notchDp,
+                dy = dy / thresholds.notchDp,
                 finish = false,
             )
             return
@@ -604,11 +562,12 @@ class PadGesture(
         // is a negative scroll dy on the wire.
         commands += PadCommand.Scroll(
             dx = 0f,
-            dy = deltaDp / pinchNotchDp,
+            dy = deltaDp / thresholds.pinchNotchDp,
             finish = false,
         )
     }
 
+    /** Finish the pinch; the Ctrl release belongs to this one place. */
     private fun finishPinch(commands: MutableList<PadCommand>) {
         commands += PadCommand.Scroll(0f, 0f, finish = true)
         releaseCtrl(commands)
@@ -618,15 +577,13 @@ class PadGesture(
 
     private fun endScroll(timeMs: Long, final: Boolean, commands: MutableList<PadCommand>) {
         val speed = hypot(scrollVelocityX.toDouble(), scrollVelocityY.toDouble()).toFloat()
-        val glide = inertiaEnabled &&
-            speed >= inertiaMinSpeedDpPerMs &&
-            scrollTravelDp >= inertiaMinTravelDp
-        if (glide) {
+        if (
+            inertiaEnabled &&
+            speed >= thresholds.inertia.minSpeedDpPerMs &&
+            scrollTravelDp >= thresholds.inertia.minTravelDp
+        ) {
             mode = Mode.Inertia
-            inertiaVelocityX = scrollVelocityX
-            inertiaVelocityY = scrollVelocityY
-            inertiaLastTickMs = timeMs
-            inertiaElapsedMs = 0L
+            inertia.start(scrollVelocityX, scrollVelocityY, timeMs)
             return
         }
         commands += PadCommand.Scroll(0f, 0f, finish = true)
@@ -637,15 +594,17 @@ class PadGesture(
         if (mode != Mode.Inertia) {
             return
         }
-        commands += PadCommand.Scroll(0f, 0f, finish = true)
+        inertia.finish()?.let { commands += it }
         mode = Mode.Idle
     }
 
     // ----- buttons, keys and helpers ------------------------------------
 
-    private fun click(button: MouseButton, commands: MutableList<PadCommand>) {
+    /** Emit a click pair and report that the View should vibrate once. */
+    private fun click(button: MouseButton, commands: MutableList<PadCommand>): Boolean {
         pressHeld(button, commands)
         releaseHeld(commands)
+        return true
     }
 
     private fun pressHeld(button: MouseButton, commands: MutableList<PadCommand>) {
@@ -680,7 +639,6 @@ class PadGesture(
             else -> Unit
         }
         releaseHeld(commands)
-        releaseCtrl(commands)
     }
 
     private fun rememberTap(timeMs: Long) {
@@ -703,11 +661,13 @@ class PadGesture(
         point.touchMajor > 0f && point.touchMajor >= palmThresholdPx
 
     private fun inEdgeZone(point: PadPoint): Boolean {
-        if (viewportWidthPx <= 0f || edgeMarginDp <= 0f) {
+        if (viewportWidthPx <= 0f) {
             return false
         }
-        val marginPx = edgeMarginDp * density
-        return point.x < marginPx || point.x > viewportWidthPx - marginPx
+        val xDp = point.x * scale
+        val widthDp = viewportWidthPx * scale
+        return (edgeLeftDp > 0f && xDp < edgeLeftDp) ||
+            (edgeRightDp > 0f && xDp > widthDp - edgeRightDp)
     }
 
     private fun centroidDp(points: List<PadPoint>): PadPoint? {
@@ -731,19 +691,5 @@ class PadGesture(
     companion object {
         /** Linux `KEY_LEFTCTRL`; modifiers are ordinary key Commands. */
         const val KEY_LEFTCTRL = 29
-
-        /**
-         * A contact wider than 48 dp is a palm. Android reports `touchMajor`
-         * in physical pixels, so the View relies on this dp threshold being
-         * scaled by the display density inside the recogniser.
-         */
-        const val DEFAULT_PALM_TOUCH_MAJOR_DP = 48f
-
-        /**
-         * The horizontal strips Android's back gesture owns. Starting a new
-         * gesture there is ignored; vertical motion everywhere else still
-         * works, and a gesture that started in the middle may move through.
-         */
-        const val DEFAULT_EDGE_MARGIN_DP = 24f
     }
 }

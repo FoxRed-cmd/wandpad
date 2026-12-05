@@ -8,6 +8,7 @@ import android.util.AttributeSet
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
+import android.view.WindowInsets
 import androidx.annotation.RequiresApi
 import dev.wandpad.client.R
 
@@ -39,16 +40,38 @@ class PadView @JvmOverloads constructor(
     /** Whether a click vibrates. Persisted in [PadPreferences.hapticsEnabled]. */
     var hapticsEnabled: Boolean = true
 
-    /** Whether a two-finger flick keeps gliding after release. */
+    /**
+     * Whether a two-finger flick keeps gliding after release.
+     *
+     * A plain value, also set through [updatePreferences]. Toggling it during
+     * composition must not emit Commands or touch the ticker; the next
+     * gesture-end or release decision reads it.
+     */
     var inertiaEnabled: Boolean
         get() = gesture.inertiaEnabled
         set(value) {
             gesture.inertiaEnabled = value
-            if (!value && gesture.hasInertia) {
-                emit(gesture.onCancel())
-            }
-            driveInertia()
         }
+
+    /**
+     * Whether the Host can press Ctrl, i.e. report the keyboard capability.
+     * Mouse-only Hosts get scrolling instead of a pinch.
+     */
+    var pinchEnabled: Boolean
+        get() = gesture.pinchEnabled
+        set(value) {
+            gesture.pinchEnabled = value
+        }
+
+    /**
+     * Apply persisted preferences. Idempotent and free of protocol side
+     * effects, so Compose may call it on every recomposition.
+     */
+    fun updatePreferences(preferences: PadPreferences) {
+        sensitivity = preferences.sensitivity
+        hapticsEnabled = preferences.hapticsEnabled
+        inertiaEnabled = preferences.inertiaEnabled
+    }
 
     /** True while the inertial scroll animation is scheduled. */
     private var inertiaScheduled = false
@@ -76,15 +99,25 @@ class PadView @JvmOverloads constructor(
 
     override fun onSizeChanged(width: Int, height: Int, oldWidth: Int, oldHeight: Int) {
         super.onSizeChanged(width, height, oldWidth, oldHeight)
-        gesture.setViewport(width.toFloat(), height.toFloat())
+        gesture.setViewport(width.toFloat())
+        updateEdgeZones()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             excludeSystemGestures(width, height)
         }
     }
 
+    override fun onApplyWindowInsets(insets: WindowInsets): WindowInsets {
+        val consumed = super.onApplyWindowInsets(insets)
+        updateEdgeZones()
+        return consumed
+    }
+
     override fun onDetachedFromWindow() {
         removeCallbacks(inertiaTicker)
         inertiaScheduled = false
+        // Finish the glide now; otherwise the closing scroll{finish} waits for
+        // a touch that may never come.
+        emit(gesture.onDetach())
         super.onDetachedFromWindow()
     }
 
@@ -92,9 +125,45 @@ class PadView @JvmOverloads constructor(
     private fun excludeSystemGestures(width: Int, height: Int) {
         // Ask Android not to turn the Pad's edges into a back gesture. The
         // recogniser independently ignores new gestures started in its own
-        // horizontal dead zones, so a lower-priority exclusion still feels
-        // predictable.
+        // dead zones, so a lower-priority exclusion still feels predictable.
         systemGestureExclusionRects = listOf(Rect(0, 0, width, height))
+    }
+
+    /**
+     * Map the real system-back insets to Pad-local dead strips. The Pad sits
+     * 12 dp inside the window, so only the overlap with the system strip is
+     * dead; before API 30 (or when the inset is unreported) both sides use
+     * the 24 dp fallback.
+     */
+    private fun updateEdgeZones() {
+        if (width <= 0) {
+            return
+        }
+        val location = IntArray(2)
+        getLocationInWindow(location)
+        val windowWidth = rootView?.width?.takeIf { it > 0 }
+            ?: (location[0] + width)
+        val insets = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            systemGestureInsetsPx()
+        } else {
+            0 to 0
+        }
+        val zones = PadEdgeZones.fromSystemGestures(
+            leftInsetPx = insets.first,
+            rightInsetPx = insets.second,
+            viewLeftPx = location[0],
+            viewRightPx = location[0] + width,
+            windowWidthPx = windowWidth,
+            density = resources.displayMetrics.density,
+        )
+        gesture.setEdgeZones(zones.leftDp, zones.rightDp)
+    }
+
+    /** Window-relative left/right system gesture insets, in pixels. */
+    @RequiresApi(Build.VERSION_CODES.R)
+    private fun systemGestureInsetsPx(): Pair<Int, Int> {
+        val insets = rootWindowInsets?.getInsets(WindowInsets.Type.systemGestures())
+        return (insets?.left ?: 0) to (insets?.right ?: 0)
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -137,25 +206,13 @@ class PadView @JvmOverloads constructor(
         }
     }
 
-    private fun emit(commands: List<PadCommand>) {
-        for ((index, command) in commands.withIndex()) {
-            if (
-                hapticsEnabled &&
-                command is PadCommand.Button &&
-                command.down &&
-                isClickDown(commands, index)
-            ) {
-                performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-            }
+    private fun emit(output: PadOutput) {
+        if (hapticsEnabled && output.clickHaptic) {
+            performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+        }
+        for (command in output) {
             onCommand?.invoke(command)
         }
-    }
-
-    /** A click is a button down immediately paired with the same button up. */
-    private fun isClickDown(commands: List<PadCommand>, index: Int): Boolean {
-        val down = commands[index] as? PadCommand.Button ?: return false
-        val next = commands.getOrNull(index + 1) as? PadCommand.Button ?: return false
-        return !next.down && next.button == down.button
     }
 
     /** The current sample, including every pointer. */

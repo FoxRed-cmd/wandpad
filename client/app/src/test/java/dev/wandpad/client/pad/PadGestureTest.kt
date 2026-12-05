@@ -220,7 +220,8 @@ class PadGestureTest {
         val pad = PadGesture()
 
         assertEquals(click(MouseButton.LEFT), pad.tap(0))
-        assertEquals(click(MouseButton.LEFT), pad.tap(200))
+        // Outside the 320 ms double-tap window this is a fresh single tap.
+        assertEquals(click(MouseButton.LEFT), pad.tap(600))
     }
 
     @Test
@@ -302,7 +303,7 @@ class PadGestureTest {
 
     @Test
     fun scrollIsMeasuredInWheelNotches() {
-        val pad = PadGesture(notchDp = 40f)
+        val pad = PadGesture(PadThresholds(notchDp = 40f))
 
         pad.downOne(0)
         pad.secondFinger(5)

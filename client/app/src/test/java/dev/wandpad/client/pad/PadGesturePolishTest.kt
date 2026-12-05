@@ -49,7 +49,7 @@ class PadGesturePolishTest {
 
     private fun List<PadCommand>.moves() = filterIsInstance<PadCommand.Move>()
 
-    private fun PadGesture.tap(timeMs: Long): List<PadCommand> {
+    private fun PadGesture.tap(timeMs: Long): PadOutput {
         downOne(timeMs)
         return finalUp(timeMs + 100, point(0, 101f, 100f))
     }
@@ -162,6 +162,23 @@ class PadGesturePolishTest {
     }
 
     @Test
+    fun detachingWhileGlidingFinishesTheScrollImmediately() {
+        val pad = PadGesture()
+
+        pad.downOne(0)
+        pad.secondFinger(5)
+        pad.twoFingerMove(15, 100f, 110f, 200f, 110f)
+        pad.twoFingerMove(25, 100f, 140f, 200f, 140f)
+        pad.pointerUp(30, point(0, 100f, 140f), point(1, 200f, 140f))
+        assertTrue(pad.hasInertia)
+
+        val detached = pad.onDetach()
+        assertTrue("detach must send the closing finish now", detached.scrolls().single().finish)
+        assertFalse(pad.hasInertia)
+        assertEquals(emptyList<PadCommand>(), pad.onDetach())
+    }
+
+    @Test
     fun cancellingInertiaFinishesItExactlyOnce() {
         val pad = PadGesture()
 
@@ -248,6 +265,116 @@ class PadGesturePolishTest {
     }
 
     @Test
+    fun aHostWithoutKeyboardNeverPinchesAndNeverPressesCtrl() {
+        val pad = PadGesture(pinchEnabled = false)
+
+        pad.downOne(0)
+        pad.secondFinger(5)
+        val spread = pad.twoFingerMove(15, 90f, 100f, 210f, 100f)
+
+        assertTrue("mouse-only Host must not receive a key", spread.keys().isEmpty())
+        assertTrue("mouse-only Host must not receive pinch wheel storms", spread.scrolls().isEmpty())
+        assertTrue("pinch must not leave Ctrl held", pad.onCancel().keys().isEmpty())
+    }
+
+    @Test
+    fun aMouseOnlyHostStillScrollsWithTwoFingers() {
+        val pad = PadGesture(pinchEnabled = false)
+
+        pad.downOne(0)
+        pad.secondFinger(5)
+        pad.twoFingerMove(15, 100f, 100f, 200f, 100f)
+        val commands = pad.twoFingerMove(25, 100f, 140f, 200f, 140f)
+
+        assertTrue(commands.keys().isEmpty())
+        assertTrue("centroid motion remains a normal scroll", commands.scrolls().any { it.dy > 0f })
+        assertTrue(commands.scrolls().none { it.finish })
+    }
+
+    @Test
+    fun aQuickSpreadOnAMouseOnlyHostIsNeitherAPinchNorARightClick() {
+        val pad = PadGesture(pinchEnabled = false)
+
+        pad.downOne(0)
+        pad.secondFinger(5)
+        pad.twoFingerMove(15, 90f, 100f, 210f, 100f)
+        val end = pad.finalUp(100, point(0, 90f, 100f), point(1, 210f, 100f))
+
+        assertTrue(end.keys().isEmpty())
+        assertTrue("a spread must not become a right click", end.buttons().isEmpty())
+    }
+
+    @Test
+    fun aSecondFingerDuringADoubleTapDragReleasesTheLeftButton() {
+        val pad = PadGesture()
+
+        pad.tap(0)
+        pad.downOne(200, x = 101f)
+        val interrupted = pad.secondFinger(220)
+
+        assertEquals(
+            listOf(PadCommand.Button(MouseButton.LEFT, down = false)),
+            interrupted.buttons(),
+        )
+        val end = pad.finalUp(300, point(0, 100f, 100f))
+        assertTrue(
+            "no left button may stay held",
+            end.buttons().none { it.button == MouseButton.LEFT },
+        )
+    }
+
+    @Test
+    fun aPinchHostWithKeyboardStillPinches() {
+        val pad = PadGesture(pinchEnabled = true)
+
+        pad.downOne(0)
+        pad.secondFinger(5)
+        val commands = pad.twoFingerMove(15, 90f, 100f, 210f, 100f)
+
+        assertEquals(
+            listOf(PadCommand.Key(PadGesture.KEY_LEFTCTRL, down = true)),
+            commands.keys(),
+        )
+    }
+
+    @Test
+    fun cancellingAPinchLeavesNoHalfPressedCtrl() {
+        val pad = PadGesture()
+
+        pad.downOne(0)
+        pad.secondFinger(5)
+        pad.twoFingerMove(15, 90f, 100f, 210f, 100f)
+
+        val cancelled = pad.onCancel()
+        assertEquals(
+            listOf(PadCommand.Key(PadGesture.KEY_LEFTCTRL, down = false)),
+            cancelled.keys(),
+        )
+        assertTrue("a second cancel must not release Ctrl again", pad.onCancel().keys().isEmpty())
+
+        val next = pad.tap(300)
+        assertTrue("the next tap must not carry a modifier", next.keys().isEmpty())
+        assertEquals(listOf(true, false), next.buttons().map { it.down })
+    }
+
+    @Test
+    fun detachingDuringAPinchReleasesCtrlOnce() {
+        val pad = PadGesture()
+
+        pad.downOne(0)
+        pad.secondFinger(5)
+        pad.twoFingerMove(15, 90f, 100f, 210f, 100f)
+
+        val detached = pad.onDetach()
+        assertEquals(
+            listOf(PadCommand.Key(PadGesture.KEY_LEFTCTRL, down = false)),
+            detached.keys(),
+        )
+        assertTrue(detached.scrolls().single().finish)
+        assertTrue(pad.onDetach().keys().isEmpty())
+    }
+
+    @Test
     fun cancellingAPinchReleasesCtrl() {
         val pad = PadGesture()
 
@@ -267,37 +394,66 @@ class PadGesturePolishTest {
     // ----- Double-tap drag ----------------------------------------------
 
     @Test
-    fun doubleTapThenMoveDragsWithOnePressAndOneRelease() {
+    fun aSecondTapPressesOnDownAndDragsWithOnePressAndOneRelease() {
         val pad = PadGesture()
 
         assertEquals(listOf(true, false), pad.tap(0).buttons().map { it.down })
 
         val secondDown = pad.downOne(200, x = 101f)
-        assertTrue("the double tap must not press until it moves", secondDown.buttons().isEmpty())
-        assertEquals(emptyList<PadCommand>(), pad.oneFingerMove(220, x = 102f))
+        assertEquals(
+            "the second tap must hold the button down immediately",
+            listOf(PadCommand.Button(MouseButton.LEFT, down = true)),
+            secondDown.buttons(),
+        )
 
-        pad.oneFingerMove(240, x = 130f)
+        pad.oneFingerMove(220, x = 102f)
+        val moves = pad.oneFingerMove(240, x = 130f).moves()
+        assertTrue("the held button drags the pointer", moves.isNotEmpty())
+
         val held = pad.oneFingerMove(260, x = 150f).buttons()
-        assertTrue("drag keeps the button down or emits no duplicate", held.isEmpty())
+        assertTrue("drag must not press the button again", held.isEmpty())
 
         val released = pad.finalUp(300, point(0, 150f, 100f)).buttons()
         assertEquals(listOf(PadCommand.Button(MouseButton.LEFT, down = false)), released)
     }
 
     @Test
-    fun aDoubleTapWithoutMovementIsStillJustAClick() {
+    fun aStationarySecondTapIsExactlyOneClickAtRelease() {
         val pad = PadGesture()
 
         pad.tap(0)
-        pad.downOne(200, x = 101f)
-        val commands = pad.finalUp(300, point(0, 101f, 100f))
-
+        val secondDown = pad.downOne(200, x = 101f)
         assertEquals(
-            listOf(
-                PadCommand.Button(MouseButton.LEFT, down = true),
-                PadCommand.Button(MouseButton.LEFT, down = false),
-            ),
+            listOf(PadCommand.Button(MouseButton.LEFT, down = true)),
+            secondDown.buttons(),
+        )
+
+        val commands = pad.finalUp(300, point(0, 101f, 100f))
+        assertEquals(
+            listOf(PadCommand.Button(MouseButton.LEFT, down = false)),
             commands.buttons(),
+        )
+        assertTrue("double-tap-and-hold is a click, so it haptics", commands.clickHaptic)
+    }
+
+    @Test
+    fun aDoubleTapAndHoldKeepsTheButtonDownUntilRelease() {
+        val pad = PadGesture()
+
+        pad.tap(0)
+        val pressed = pad.downOne(200, x = 101f)
+        assertEquals(
+            listOf(PadCommand.Button(MouseButton.LEFT, down = true)),
+            pressed.buttons(),
+        )
+
+        // Hold well past the tap timeout: the button must stay down and no
+        // extra click may fire while the finger is still touching.
+        assertEquals(emptyList<PadCommand>(), pad.oneFingerMove(600, x = 101f))
+        val release = pad.finalUp(900, point(0, 101f, 100f))
+        assertEquals(
+            listOf(PadCommand.Button(MouseButton.LEFT, down = false)),
+            release.buttons(),
         )
     }
 
@@ -306,8 +462,7 @@ class PadGesturePolishTest {
         val pad = PadGesture()
 
         pad.tap(0)
-        pad.downOne(200, x = 101f)
-        val pressed = pad.oneFingerMove(240, x = 130f).buttons()
+        val pressed = pad.downOne(200, x = 101f).buttons()
         assertEquals(listOf(PadCommand.Button(MouseButton.LEFT, down = true)), pressed)
 
         val cancelled = pad.onCancel().buttons()
@@ -339,31 +494,49 @@ class PadGesturePolishTest {
         )
     }
 
+    @Test
+    fun aCompletedClickIsFlaggedForHapticsButADragIsNot() {
+        val tap = PadGesture().tap(0)
+        assertTrue("a tap must request one haptic", tap.clickHaptic)
+        assertEquals(2, tap.buttons().size)
+
+        val dragPad = PadGesture()
+        dragPad.downOne(0)
+        val drag = dragPad.finalUp(200, point(0, 40f, 100f))
+        assertTrue("a drag is not a click", drag.buttons().isEmpty())
+        assertFalse("a drag must not haptic", drag.clickHaptic)
+
+        val dragPad2 = PadGesture()
+        dragPad2.downOne(0)
+        dragPad2.oneFingerMove(20, x = 40f)
+        assertFalse("ordinary motion must not haptic", dragPad2.finalUp(40, point(0, 40f, 100f)).clickHaptic)
+    }
+
     // ----- Palm rejection -----------------------------------------------
 
     @Test
     fun aGestureThatStartsWithAPalmNeverClicks() {
-        val pad = PadGesture(palmThresholdDp = 48f, density = 1f)
+        val pad = PadGesture(PadThresholds(palmThresholdDp = 96f), density = 1f)
 
         assertEquals(
             emptyList<PadCommand>(),
-            pad.onDown(frame(0, point(0, 100f, 100f, touchMajor = 120f))),
+            pad.onDown(frame(0, point(0, 100f, 100f, touchMajor = 240f))),
         )
         assertEquals(
             emptyList<PadCommand>(),
-            pad.finalUp(100, point(0, 100f, 100f, touchMajor = 120f)),
+            pad.finalUp(100, point(0, 100f, 100f, touchMajor = 240f)),
         )
     }
 
     @Test
     fun aPalmTouchingWithAFingerRejectsTheWholeStart() {
-        val pad = PadGesture(palmThresholdDp = 48f, density = 1f)
+        val pad = PadGesture(PadThresholds(palmThresholdDp = 96f), density = 1f)
 
         val commands = pad.onDown(
             frame(
                 0,
                 point(0, 100f, 100f, touchMajor = 8f),
-                point(1, 300f, 300f, touchMajor = 200f),
+                point(1, 300f, 300f, touchMajor = 240f),
             ),
         )
         assertTrue(commands.isEmpty())
@@ -374,11 +547,13 @@ class PadGesturePolishTest {
     }
 
     @Test
-    fun aFingerBelowThePalmThresholdStillTaps() {
-        val pad = PadGesture(palmThresholdDp = 48f, density = 1f)
+    fun aNormalFingertipWellBelowThePalmThresholdStillTaps() {
+        val pad = PadGesture(PadThresholds(palmThresholdDp = 96f), density = 1f)
 
-        pad.onDown(frame(0, point(0, 100f, 100f, touchMajor = 30f)))
-        val commands = pad.finalUp(100, point(0, 101f, 100f, touchMajor = 30f))
+        // Touch major is px. 63 px is 10 mm on an mdpi screen: a large but
+        // normal fingertip, and it must never be rejected as a palm.
+        pad.onDown(frame(0, point(0, 100f, 100f, touchMajor = 63f)))
+        val commands = pad.finalUp(100, point(0, 101f, 100f, touchMajor = 63f))
 
         assertEquals(
             listOf(
@@ -390,10 +565,37 @@ class PadGesturePolishTest {
     }
 
     @Test
+    fun anUnknownZeroTouchMajorIsTreatedAsANormalFinger() {
+        val pad = PadGesture(PadThresholds(palmThresholdDp = 96f), density = 1f)
+
+        pad.onDown(frame(0, point(0, 100f, 100f, touchMajor = 0f)))
+        val commands = pad.finalUp(100, point(0, 101f, 100f, touchMajor = 0f))
+
+        assertEquals(2, commands.buttons().size)
+    }
+
+    @Test
+    fun twoNormalFingersAreNotRejectedAsPalms() {
+        val pad = PadGesture(PadThresholds(palmThresholdDp = 96f), density = 1f)
+
+        pad.onDown(frame(0, point(0, 100f, 100f, touchMajor = 63f)))
+        pad.onDown(
+            frame(
+                5,
+                point(0, 100f, 100f, touchMajor = 63f),
+                point(1, 200f, 100f, touchMajor = 63f),
+            ),
+        )
+        val commands = pad.twoFingerMove(200, 100f, 100f, 200f, 100f)
+
+        assertTrue("two normal fingers must stay a scroll", commands.scrolls().isEmpty())
+    }
+
+    @Test
     fun thePalmThresholdScalesWithDensity() {
-        // 60 px is a finger at 2x density (30 dp), but below a 48 dp palm
+        // 60 px is a finger at 2x density (30 dp), but below a 96 dp palm
         // threshold only because the threshold is density-aware.
-        val pad = PadGesture(palmThresholdDp = 48f, density = 2f)
+        val pad = PadGesture(PadThresholds(palmThresholdDp = 96f), density = 2f)
         pad.onDown(frame(0, point(0, 100f, 100f, touchMajor = 60f)))
         val commands = pad.finalUp(100, point(0, 101f, 100f, touchMajor = 60f))
         assertEquals(2, commands.buttons().size)
@@ -401,8 +603,10 @@ class PadGesturePolishTest {
 
     // ----- Edge dead zones ----------------------------------------------
 
-    private fun edgePad() = PadGesture(edgeMarginDp = 24f).also {
-        it.setViewport(widthPx = 1000f, heightPx = 600f)
+    private fun edgePad() = PadGesture(
+        PadThresholds(edgeLeftDp = 24f, edgeRightDp = 24f),
+    ).also {
+        it.setViewport(widthPx = 1000f)
     }
 
     @Test
@@ -439,6 +643,66 @@ class PadGesturePolishTest {
     }
 
     @Test
+    fun theEdgeDeadZoneCanFollowTheRealSystemInset() {
+        // A 20 dp system back inset with the Pad already 12 dp from the edge
+        // leaves only 8 dp dead inside the Pad.
+        val zones = PadEdgeZones.fromSystemGestures(
+            leftInsetPx = 40,
+            rightInsetPx = 40,
+            viewLeftPx = 24,
+            viewRightPx = 976,
+            windowWidthPx = 1000,
+            density = 2f,
+        )
+        assertEquals(8f, zones.leftDp, 0.01f)
+        assertEquals(8f, zones.rightDp, 0.01f)
+    }
+
+    @Test
+    fun theEdgeDeadZoneFallsBackTo24DpWhenInsetsAreUnknown() {
+        val zones = PadEdgeZones.fromSystemGestures(
+            leftInsetPx = 0,
+            rightInsetPx = 0,
+            viewLeftPx = 24,
+            viewRightPx = 976,
+            windowWidthPx = 1000,
+            density = 2f,
+        )
+        assertEquals(24f, zones.leftDp, 0.01f)
+        assertEquals(24f, zones.rightDp, 0.01f)
+    }
+
+    @Test
+    fun aPadAlreadyOutsideTheSystemInsetHasNoDeadZone() {
+        val zones = PadEdgeZones.fromSystemGestures(
+            leftInsetPx = 40,
+            rightInsetPx = 40,
+            viewLeftPx = 80,
+            viewRightPx = 920,
+            windowWidthPx = 1000,
+            density = 2f,
+        )
+        assertEquals(0f, zones.leftDp, 0.01f)
+        assertEquals(0f, zones.rightDp, 0.01f)
+    }
+
+    @Test
+    fun theRecogniserUsesTheInsetDerivedDeadZone() {
+        val pad = PadGesture(PadThresholds(edgeLeftDp = 8f, edgeRightDp = 8f), density = 2f)
+        pad.setViewport(widthPx = 1000f)
+
+        // 10 px = 5 dp at 2x: inside the computed system strip.
+        assertEquals(emptyList<PadCommand>(), pad.downOne(0, x = 10f))
+        assertEquals(emptyList<PadCommand>(), pad.finalUp(100, point(0, 10f, 100f)))
+
+        // 60 px = 30 dp: beyond the 8 dp dead zone, so it may tap.
+        val accepted = PadGesture(PadThresholds(edgeLeftDp = 8f, edgeRightDp = 8f), density = 2f)
+        accepted.setViewport(widthPx = 1000f)
+        accepted.downOne(0, x = 60f)
+        assertEquals(2, accepted.finalUp(100, point(0, 60f, 100f)).buttons().size)
+    }
+
+    @Test
     fun aGestureStartedInTheMiddleMayMoveThroughAnEdgeZone() {
         val pad = edgePad()
         pad.downOne(0, x = 500f)
@@ -453,14 +717,14 @@ class PadGesturePolishTest {
 
     @Test
     fun scrollNotchesDoNotDependOnPixelDensity() {
-        val normal = PadGesture(notchDp = 40f, density = 1f)
+        val normal = PadGesture(PadThresholds(notchDp = 40f), density = 1f)
         normal.downOne(0)
         normal.secondFinger(5)
         normal.twoFingerMove(15, 100f, 100f, 200f, 100f)
         val normalScroll = normal.twoFingerMove(25, 100f, 140f, 200f, 140f)
             .scrolls().single()
 
-        val dense = PadGesture(notchDp = 40f, density = 2f)
+        val dense = PadGesture(PadThresholds(notchDp = 40f), density = 2f)
         dense.downOne(0)
         dense.secondFinger(5)
         dense.twoFingerMove(15, 100f, 100f, 200f, 100f)

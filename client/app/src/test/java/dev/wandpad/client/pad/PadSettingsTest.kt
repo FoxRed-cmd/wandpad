@@ -77,12 +77,16 @@ class PadSettingsTest {
     }
 
     @Test
-    fun theTogglesFlipIndependently() {
-        val start = PadPreferences()
+    fun disablingTheTogglesIsPersistedIndependently() {
+        val storage = FakeStorage()
+        val settings = PadSettings(storage)
 
-        assertFalse(start.copy(hapticsEnabled = !start.hapticsEnabled).hapticsEnabled)
-        assertFalse(start.copy(inertiaEnabled = !start.inertiaEnabled).inertiaEnabled)
-        assertTrue(start.hapticsEnabled)
-        assertTrue(start.inertiaEnabled)
+        settings.save(settings.load().copy(hapticsEnabled = false))
+        settings.save(settings.load().copy(inertiaEnabled = false))
+
+        val reloaded = PadSettings(storage).load()
+        assertFalse("haptics must stay off after a save", reloaded.hapticsEnabled)
+        assertFalse("inertia must stay off after a save", reloaded.inertiaEnabled)
+        assertEquals(1f, reloaded.sensitivity, 0.001f)
     }
 }

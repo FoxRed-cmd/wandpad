@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
 
-use crate::input::Command;
+use crate::input::{Capabilities, Command};
 use crate::proto::{self, CloseDecision, Error, HelloOk, Message, MouseButton, Pong, Rejection};
 
 /// Tunables for one Session.
@@ -23,6 +23,8 @@ pub struct SessionConfig {
     pub version: String,
     /// Whether the Host can type arbitrary Unicode.
     pub text_full: bool,
+    /// What the chosen input backend can inject, advertised in `hello_ok`.
+    pub capabilities: Capabilities,
     /// How often the connection checks for silence.
     pub heartbeat_interval: Duration,
     /// Silence after which the Session is considered dead.
@@ -39,6 +41,7 @@ impl Default for SessionConfig {
             host_name: "wandpad".to_owned(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
             text_full: false,
+            capabilities: Capabilities::ALL,
             heartbeat_interval: Duration::from_secs(1),
             silence_timeout: Duration::from_secs(4),
             motion_capacity: 256,
@@ -134,6 +137,7 @@ impl Session {
                 host_name: self.config.host_name.clone(),
                 version: self.config.version.clone(),
                 text_full: self.config.text_full,
+                capabilities: Some(proto_capabilities(self.config.capabilities)),
             }));
         }
 
@@ -420,6 +424,21 @@ impl CommandQueueHandle {
     }
 }
 
+/// Advertise the chosen backend's abilities in `hello_ok`.
+fn proto_capabilities(capabilities: Capabilities) -> Vec<proto::Capability> {
+    let mut advertised = Vec::with_capacity(3);
+    if capabilities.mouse {
+        advertised.push(proto::Capability::Mouse);
+    }
+    if capabilities.keyboard {
+        advertised.push(proto::Capability::Keyboard);
+    }
+    if capabilities.media {
+        advertised.push(proto::Capability::Media);
+    }
+    advertised
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -436,6 +455,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn hello_ok_advertises_the_backend_capabilities() {
+        assert_eq!(
+            proto_capabilities(Capabilities::MOUSE_ONLY),
+            vec![proto::Capability::Mouse]
+        );
+        assert!(proto_capabilities(Capabilities::ALL).contains(&proto::Capability::Keyboard));
+        assert!(proto_capabilities(Capabilities::NONE).is_empty());
+    }
+
     fn started() -> (Session, Instant) {
         let now = Instant::now();
         let mut session = Session::new(config(), now);
@@ -445,6 +474,11 @@ mod tests {
                 host_name: "desk".to_owned(),
                 version: "0.1.0".to_owned(),
                 text_full: true,
+                capabilities: Some(vec![
+                    proto::Capability::Mouse,
+                    proto::Capability::Keyboard,
+                    proto::Capability::Media,
+                ]),
             }))
         );
         (session, now)

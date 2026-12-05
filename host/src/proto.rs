@@ -126,6 +126,9 @@ pub struct HelloOk {
     pub host_name: String,
     pub version: String,
     pub text_full: bool,
+    /// What the chosen input backend can inject. Absent from older Hosts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<Capability>>,
 }
 
 /// H→C: the Host asks the Client to prove the stored pairing secret.

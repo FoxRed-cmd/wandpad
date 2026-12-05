@@ -54,6 +54,7 @@ import dev.wandpad.client.pad.PadCommand
 import dev.wandpad.client.pad.PadPreferences
 import dev.wandpad.client.pad.PadSettings
 import dev.wandpad.client.pad.PadView
+import dev.wandpad.client.protocol.Capability
 import dev.wandpad.client.session.HostAddress
 import dev.wandpad.client.session.HostSettings
 import dev.wandpad.client.session.SessionService
@@ -169,6 +170,7 @@ fun SessionScreen(
         when (state) {
             is SessionState.Connected -> PadSurface(
                 preferences = padPreferences,
+                keyboardAvailable = Capability.KEYBOARD in state.capabilities,
                 onPreferencesChange = { updated ->
                     padPreferences = updated
                     padSettings.save(updated)
@@ -284,6 +286,7 @@ private fun StatusRow(state: SessionState) {
 @Composable
 private fun PadSurface(
     preferences: PadPreferences,
+    keyboardAvailable: Boolean,
     onPreferencesChange: (PadPreferences) -> Unit,
     onCommand: (PadCommand) -> Unit,
     modifier: Modifier = Modifier,
@@ -300,24 +303,20 @@ private fun PadSurface(
             AndroidView(
                 factory = { context ->
                     PadView(context).also { view ->
-                        view.apply(preferences)
+                        view.updatePreferences(preferences)
+                        view.pinchEnabled = keyboardAvailable
                         view.onCommand = onCommand
                     }
                 },
                 update = { view ->
-                    view.apply(preferences)
+                    view.updatePreferences(preferences)
+                    view.pinchEnabled = keyboardAvailable
                     view.onCommand = onCommand
                 },
                 modifier = Modifier.fillMaxSize(),
             )
         }
     }
-}
-
-private fun PadView.apply(preferences: PadPreferences) {
-    sensitivity = preferences.sensitivity
-    hapticsEnabled = preferences.hapticsEnabled
-    inertiaEnabled = preferences.inertiaEnabled
 }
 
 @Composable
