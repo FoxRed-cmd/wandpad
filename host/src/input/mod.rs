@@ -110,6 +110,58 @@ pub fn apply(backend: &dyn InputBackend, command: &Command) -> InputResult {
     }
 }
 
+/// Split a fractional delta into the whole pixels or notches to emit now,
+/// keeping the remainder for the next call.
+///
+/// Relative motion and scroll deltas are fractional; both XTest and SendInput
+/// take integers. Clamping keeps a single Command from turning into thousands
+/// of OS events after a stall.
+pub(crate) fn take_whole(accumulator: &mut f64, delta: f64, max: i32) -> i32 {
+    *accumulator += delta;
+    let whole = accumulator.trunc();
+    *accumulator -= whole;
+    whole.clamp(-f64::from(max), f64::from(max)) as i32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::take_whole;
+
+    #[test]
+    fn fractional_deltas_keep_their_remainder() {
+        let mut rest = 0.0;
+
+        assert_eq!(take_whole(&mut rest, 0.4, 100), 0);
+        assert_eq!(take_whole(&mut rest, 0.4, 100), 0);
+        assert_eq!(take_whole(&mut rest, 0.4, 100), 1);
+        assert!((rest - 0.2).abs() < 1e-9, "rest was {rest}");
+    }
+
+    #[test]
+    fn negative_deltas_round_towards_zero_and_accumulate() {
+        let mut rest = 0.0;
+
+        assert_eq!(take_whole(&mut rest, -0.6, 100), 0);
+        assert_eq!(take_whole(&mut rest, -0.6, 100), -1);
+        assert!((rest + 0.2).abs() < 1e-9, "rest was {rest}");
+    }
+
+    #[test]
+    fn one_command_cannot_flood_the_os_with_events() {
+        let mut rest = 0.0;
+
+        assert_eq!(take_whole(&mut rest, 10_000.0, 20), 20);
+        assert_eq!(take_whole(&mut rest, -10_000.0, 20), -20);
+    }
+}
+
 pub mod fake;
+pub mod select;
+
+#[cfg(windows)]
+pub mod windows;
+#[cfg(target_os = "linux")]
+pub mod x11;
 
 pub use fake::FakeBackend;
+pub use select::{BackendChoice, BackendKind, Platform, Selection, choose, resolve};

@@ -1,5 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Wandpad</string>
-    <string name="shell_subtitle">Client shell</string>
+    <string name="session_title">Session</string>
+    <string name="session_connecting">Connecting to Host…</string>
+    <string name="session_connected">Connected to %1$s</string>
+    <string name="session_disconnected">Not connected</string>
+    <string name="session_reconnect">Reconnect</string>
+    <string name="session_hint">Start the Host, then run:\nadb reverse tcp:17321 tcp:17321</string>
+    <string name="session_rtt">%1$d ms</string>
+    <string name="session_channel">Session</string>
+    <string name="session_action_disconnect">Disconnect</string>
+    <string name="session_notification_connecting">Connecting…</string>
+    <string name="session_notification_connected">Connected to %1$s</string>
+    <string name="pad_content_description">Touch pad</string>
 </resources>

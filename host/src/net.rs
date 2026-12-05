@@ -20,7 +20,8 @@ use tokio::net::TcpListener;
 use tokio::time::MissedTickBehavior;
 use tungstenite::error::Error as TungsteniteError;
 
-use crate::input::{self, FakeBackend, InputBackend};
+use crate::input::{self, InputBackend};
+use crate::latency::LatencyRecorder;
 use crate::proto::{self, error_code};
 use crate::session::{CommandQueueHandle, Session, SessionConfig, Step};
 
@@ -112,7 +113,12 @@ struct Terminal {
 async fn handle_socket(mut socket: WebSocket, state: AppState) {
     let mut session = Session::new(state.config.clone(), Instant::now());
     let commands = session.commands();
-    let worker = tokio::spawn(inject_commands(commands.clone(), state.backend.clone()));
+    let latency = Arc::new(LatencyRecorder::new());
+    let worker = tokio::spawn(inject_commands(
+        commands.clone(),
+        state.backend.clone(),
+        latency.clone(),
+    ));
 
     let mut heartbeat = tokio::time::interval(state.config.heartbeat_interval);
     heartbeat.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -188,6 +194,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
     }
     commands.close();
     let _ = worker.await;
+    log_latency(&latency);
 
     if let Some(terminal) = terminal {
         let _ = socket
@@ -249,16 +256,22 @@ fn is_capacity_error(error: &axum::Error) -> bool {
 ///
 /// Injection runs on the blocking pool because real platform backends make
 /// blocking OS calls.
-async fn inject_commands(commands: CommandQueueHandle, backend: Arc<dyn InputBackend>) {
+async fn inject_commands(
+    commands: CommandQueueHandle,
+    backend: Arc<dyn InputBackend>,
+    latency: Arc<LatencyRecorder>,
+) {
     loop {
         commands.wait_for_work().await;
-        let batch = commands.drain();
+        let batch = commands.drain_timed();
         let had_work = !batch.is_empty();
         if had_work {
             let backend = backend.clone();
+            let latency = latency.clone();
             let _ = tokio::task::spawn_blocking(move || {
-                for command in &batch {
-                    let _ = input::apply(backend.as_ref(), command);
+                for timed in &batch {
+                    let _ = input::apply(backend.as_ref(), &timed.command);
+                    latency.record(timed.received.elapsed());
                 }
             })
             .await;
@@ -266,6 +279,19 @@ async fn inject_commands(commands: CommandQueueHandle, backend: Arc<dyn InputBac
         if commands.is_closed() && !had_work {
             break;
         }
+    }
+}
+
+/// Report the Session's command-to-inject distribution on the Host console.
+fn log_latency(latency: &LatencyRecorder) {
+    match latency.snapshot() {
+        Some(snapshot) => println!(
+            "session ended: {} Commands, command-to-inject p50 {:.2} ms, p95 {:.2} ms",
+            snapshot.samples,
+            snapshot.p50.as_secs_f64() * 1_000.0,
+            snapshot.p95.as_secs_f64() * 1_000.0,
+        ),
+        None => println!("session ended: no Commands injected"),
     }
 }
 
@@ -277,8 +303,7 @@ fn close_message(code: u16, reason: &str) -> WsMessage {
 }
 
 /// Serve the Host on `port` until Ctrl-C.
-pub async fn serve_forever(port: u16) -> io::Result<()> {
-    let backend: Arc<dyn InputBackend> = Arc::new(FakeBackend::null());
+pub async fn serve_forever(port: u16, backend: Arc<dyn InputBackend>) -> io::Result<()> {
     let server = Server::bind(("0.0.0.0", port), backend, SessionConfig::default()).await?;
     let address = server.local_addr()?;
 

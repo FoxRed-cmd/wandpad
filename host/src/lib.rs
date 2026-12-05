@@ -6,6 +6,7 @@
 
 pub mod cli;
 pub mod input;
+pub mod latency;
 pub mod net;
 pub mod proto;
 pub mod session;

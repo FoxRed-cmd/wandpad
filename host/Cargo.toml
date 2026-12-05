@@ -21,6 +21,12 @@ tokio = { version = "1", features = [
 ] }
 tungstenite = "0.29"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { version = "0.14", features = ["xtest"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.101", features = ["Win32_UI_Input_KeyboardAndMouse"] }
+
 [dev-dependencies]
 futures-util = "0.3"
 tokio-tungstenite = "0.30"

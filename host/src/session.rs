@@ -252,6 +252,18 @@ fn rejection(code: &str, message: impl Into<String>) -> Rejection {
     }
 }
 
+/// A Command together with the instant it entered the injection queue.
+///
+/// The injection worker measures command-to-inject from `received` to the
+/// backend call returning, so queueing time is part of the measurement.
+#[derive(Debug, Clone)]
+pub struct TimedCommand {
+    /// When the Command was queued for injection.
+    pub received: Instant,
+    /// The Command itself.
+    pub command: Command,
+}
+
 /// Buffers Commands between the socket reader and the injection worker.
 ///
 /// Motion is best effort: adjacent `Move` Commands coalesce, and once the
@@ -259,7 +271,7 @@ fn rejection(code: &str, message: impl Into<String>) -> Rejection {
 /// buttons, text, scroll and media are never dropped.
 #[derive(Debug)]
 struct CommandQueue {
-    commands: VecDeque<Command>,
+    commands: VecDeque<TimedCommand>,
     motion_capacity: usize,
 }
 
@@ -271,16 +283,22 @@ impl CommandQueue {
         }
     }
 
-    fn push(&mut self, command: Command) {
+    fn push(&mut self, command: Command, received: Instant) {
         let Command::Move { dx, dy } = command else {
             // Keys, buttons, text, scroll and media are never dropped.
-            self.commands.push_back(command);
+            self.commands.push_back(TimedCommand { received, command });
             return;
         };
 
-        if let Some(Command::Move {
-            dx: queued_dx,
-            dy: queued_dy,
+        if let Some(TimedCommand {
+            command:
+                Command::Move {
+                    dx: queued_dx,
+                    dy: queued_dy,
+                },
+            // Keep the earliest arrival: a coalesced motion represents the
+            // whole wait, so latency must not look better than it was.
+            ..
         }) = self.commands.back_mut()
         {
             *queued_dx += dx;
@@ -291,15 +309,18 @@ impl CommandQueue {
         let queued_motion = self
             .commands
             .iter()
-            .filter(|queued| matches!(queued, Command::Move { .. }))
+            .filter(|queued| matches!(queued.command, Command::Move { .. }))
             .count();
         if queued_motion >= self.motion_capacity {
             self.drop_oldest_motion();
         }
-        self.commands.push_back(Command::Move { dx, dy });
+        self.commands.push_back(TimedCommand {
+            received,
+            command: Command::Move { dx, dy },
+        });
     }
 
-    fn drain(&mut self) -> Vec<Command> {
+    fn drain(&mut self) -> Vec<TimedCommand> {
         self.commands.drain(..).collect()
     }
 
@@ -311,7 +332,7 @@ impl CommandQueue {
         if let Some(index) = self
             .commands
             .iter()
-            .position(|queued| matches!(queued, Command::Move { .. }))
+            .position(|queued| matches!(queued.command, Command::Move { .. }))
         {
             self.commands.remove(index);
         }
@@ -347,16 +368,26 @@ impl CommandQueueHandle {
 
     /// Queue one Command, preserving wire order.
     pub fn push(&self, command: Command) {
+        let received = Instant::now();
         self.inner
             .queue
             .lock()
             .expect("command queue lock")
-            .push(command);
+            .push(command, received);
         self.inner.wake.notify_one();
     }
 
     /// Take everything queued so far, oldest first.
     pub fn drain(&self) -> Vec<Command> {
+        self.drain_timed()
+            .into_iter()
+            .map(|timed| timed.command)
+            .collect()
+    }
+
+    /// Take everything queued so far, oldest first, with arrival instants for
+    /// the command-to-inject measurement.
+    pub fn drain_timed(&self) -> Vec<TimedCommand> {
         self.inner.queue.lock().expect("command queue lock").drain()
     }
 
@@ -693,28 +724,55 @@ mod tests {
 
     // CommandQueue tests.
 
+    fn drain_commands(queue: &mut CommandQueue) -> Vec<Command> {
+        queue
+            .drain()
+            .into_iter()
+            .map(|timed| timed.command)
+            .collect()
+    }
+
     #[test]
     fn adjacent_motion_coalesces() {
         let mut queue = CommandQueue::new(8);
+        let now = Instant::now();
 
-        queue.push(movement(1.0));
-        queue.push(movement(2.5));
+        queue.push(movement(1.0), now);
+        queue.push(movement(2.5), now);
 
-        assert_eq!(queue.drain(), vec![Command::Move { dx: 3.5, dy: 0.0 }]);
+        assert_eq!(
+            drain_commands(&mut queue),
+            vec![Command::Move { dx: 3.5, dy: 0.0 }]
+        );
+    }
+
+    #[test]
+    fn a_coalesced_move_keeps_the_first_arrival_instant() {
+        let mut queue = CommandQueue::new(8);
+        let first = Instant::now();
+
+        queue.push(movement(1.0), first);
+        queue.push(movement(2.5), first + Duration::from_millis(5));
+
+        let timed = queue.drain();
+        assert_eq!(timed.len(), 1);
+        assert_eq!(timed[0].received, first);
+        assert_eq!(timed[0].command, Command::Move { dx: 3.5, dy: 0.0 });
     }
 
     #[test]
     fn motion_beyond_capacity_drops_the_oldest_motion() {
         let mut queue = CommandQueue::new(2);
+        let now = Instant::now();
 
-        queue.push(movement(1.0));
-        queue.push(key(1));
-        queue.push(movement(2.0));
-        queue.push(key(2));
-        queue.push(movement(3.0));
+        queue.push(movement(1.0), now);
+        queue.push(key(1), now);
+        queue.push(movement(2.0), now);
+        queue.push(key(2), now);
+        queue.push(movement(3.0), now);
 
         assert_eq!(
-            queue.drain(),
+            drain_commands(&mut queue),
             vec![key(1), movement(2.0), key(2), movement(3.0)],
             "the oldest motion leaves first and controls stay in order"
         );
@@ -723,17 +781,21 @@ mod tests {
     #[test]
     fn keys_buttons_and_text_are_never_dropped() {
         let mut queue = CommandQueue::new(1);
+        let now = Instant::now();
 
-        queue.push(movement(1.0));
-        queue.push(key(30));
-        queue.push(Command::Text {
-            text: "hi".to_owned(),
-        });
-        queue.push(movement(2.0));
-        queue.push(key(31));
+        queue.push(movement(1.0), now);
+        queue.push(key(30), now);
+        queue.push(
+            Command::Text {
+                text: "hi".to_owned(),
+            },
+            now,
+        );
+        queue.push(movement(2.0), now);
+        queue.push(key(31), now);
 
         assert_eq!(
-            queue.drain(),
+            drain_commands(&mut queue),
             vec![
                 key(30),
                 Command::Text {
@@ -743,5 +805,23 @@ mod tests {
                 key(31),
             ]
         );
+    }
+
+    #[test]
+    fn timed_drain_reports_when_each_command_arrived() {
+        let handle = CommandQueueHandle::new(8);
+        let before = Instant::now();
+
+        handle.push(movement(1.0));
+        handle.push(key(30));
+
+        let timed = handle.drain_timed();
+        assert_eq!(timed.len(), 2);
+        assert_eq!(timed[0].command, movement(1.0));
+        assert_eq!(timed[1].command, key(30));
+        for sample in &timed {
+            assert!(sample.received >= before);
+            assert!(sample.received <= Instant::now());
+        }
     }
 }
