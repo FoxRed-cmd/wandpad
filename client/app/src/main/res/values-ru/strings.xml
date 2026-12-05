@@ -8,7 +8,11 @@
     <string name="session_connect">Подключить</string>
     <string name="session_host_address">Адрес Host</string>
     <string name="session_host_address_invalid">Укажите host:port, например 127.0.0.1:17321</string>
-    <string name="session_hint">Запустите Host, затем выполните:\nadb reverse tcp:17321 tcp:17321\nили введите LAN-адрес Host выше.</string>
+    <string name="session_host_fingerprint">Отпечаток Host</string>
+    <string name="session_host_fingerprint_invalid">Вставьте 64-символьный отпечаток из окна Host</string>
+    <string name="session_host_fingerprint_hint">SHA-256 открытого ключа сертификата Host; показан в окне Host и `wandpad status`</string>
+    <string name="session_identity_missing">Нет сохранённого отпечатка Host. Скопируйте отпечаток из окна Host и подключитесь снова.</string>
+    <string name="session_hint">Запустите Host, затем выполните:\nadb reverse tcp:17321 tcp:17321\nили введите LAN-адрес Host и его отпечаток выше.</string>
     <string name="session_rtt">%1$d мс</string>
     <string name="session_channel">Сессия</string>
     <string name="session_action_disconnect">Отключить</string>

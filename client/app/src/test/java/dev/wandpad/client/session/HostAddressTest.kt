@@ -11,7 +11,7 @@ class HostAddressTest {
         assertEquals("127.0.0.1", HostAddress.DEFAULT.host)
         assertEquals(17321, HostAddress.DEFAULT.port)
         assertEquals("127.0.0.1:17321", HostAddress.DEFAULT.text)
-        assertEquals("ws://127.0.0.1:17321/", HostAddress.DEFAULT.url)
+        assertEquals("wss://127.0.0.1:17321/", HostAddress.DEFAULT.url)
     }
 
     @Test
@@ -19,7 +19,7 @@ class HostAddressTest {
         val address = HostAddress.parse("desk.local:17321")
 
         assertEquals(HostAddress("desk.local", 17321), address)
-        assertEquals("ws://desk.local:17321/", address?.url)
+        assertEquals("wss://desk.local:17321/", address?.url)
     }
 
     @Test

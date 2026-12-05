@@ -281,9 +281,29 @@ impl UiShell {
 
                 ui.label("WebSocket listener");
                 if status.listening {
-                    ui.colored_label(egui::Color32::LIGHT_GREEN, "running");
+                    ui.colored_label(egui::Color32::LIGHT_GREEN, "running (TLS 1.3)");
                 } else {
                     ui.colored_label(egui::Color32::LIGHT_RED, "not running");
+                }
+                ui.end_row();
+
+                ui.label("Host identity");
+                match &status.identity_fingerprint {
+                    Some(fingerprint) => {
+                        let response = ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(fingerprint.to_string()).monospace(),
+                            )
+                            .selectable(true),
+                        );
+                        response.on_hover_text(
+                            "SHA-256 fingerprint of the Host certificate's public key. \
+                             Enter it in the Client to pin this Host.",
+                        );
+                    }
+                    None => {
+                        ui.label("unavailable");
+                    }
                 }
                 ui.end_row();
 

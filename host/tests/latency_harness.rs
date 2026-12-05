@@ -12,19 +12,31 @@ use futures_util::{SinkExt, StreamExt};
 use tokio::sync::oneshot;
 use tokio::time::{sleep, timeout};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
+use wandpad::identity::HostIdentity;
 use wandpad::input::{Command, FakeBackend};
 use wandpad::net::Server;
 use wandpad::session::SessionConfig;
+
+mod common;
 
 const HELLO: &str = include_str!("../../protocol/fixtures/hello.json");
 const MOVES: usize = 500;
 
 #[tokio::test]
 async fn a_scripted_burst_is_measured_from_queue_to_backend_return() {
+    let directory = common::TempDir::new("latency-harness");
+    let identity = HostIdentity::load_or_generate(directory.path()).expect("generate identity");
+    let certificate = identity.certificate().clone();
+    let client_config = common::client_config(certificate);
     let backend = Arc::new(FakeBackend::new());
-    let server = Server::bind(("127.0.0.1", 0), backend.clone(), SessionConfig::default())
-        .await
-        .expect("bind the Host");
+    let server = Server::bind(
+        ("127.0.0.1", 0),
+        backend.clone(),
+        SessionConfig::default(),
+        identity,
+    )
+    .await
+    .expect("bind the Host");
     let address = server.local_addr().expect("bound address");
     let (shutdown, stopped) = oneshot::channel();
     let host = tokio::spawn(async move {
@@ -36,7 +48,7 @@ async fn a_scripted_burst_is_measured_from_queue_to_backend_return() {
             .expect("serve the Host");
     });
 
-    let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{address}/"))
+    let mut socket = common::connect(&format!("wss://{address}/"), client_config)
         .await
         .expect("connect");
     socket

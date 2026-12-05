@@ -8,7 +8,11 @@
     <string name="session_connect">Connect</string>
     <string name="session_host_address">Host address</string>
     <string name="session_host_address_invalid">Use host:port, for example 127.0.0.1:17321</string>
-    <string name="session_hint">Start the Host, then run:\nadb reverse tcp:17321 tcp:17321\nor type the Host\'s LAN address above.</string>
+    <string name="session_host_fingerprint">Host fingerprint</string>
+    <string name="session_host_fingerprint_invalid">Paste the 64-character fingerprint shown in the Host window</string>
+    <string name="session_host_fingerprint_hint">SHA-256 of the Host certificate\'s public key, shown in the Host window and `wandpad status`</string>
+    <string name="session_identity_missing">No pinned Host identity. Copy the fingerprint from the Host window and connect again.</string>
+    <string name="session_hint">Start the Host, then run:\nadb reverse tcp:17321 tcp:17321\nor type the Host\'s LAN address and its fingerprint above.</string>
     <string name="session_rtt">%1$d ms</string>
     <string name="session_channel">Session</string>
     <string name="session_action_disconnect">Disconnect</string>

@@ -1,27 +1,33 @@
-//! The plaintext WebSocket transport for one Host.
+//! The TLS 1.3 WebSocket transport for one Host.
 //!
-//! TLS and Pairing arrive in later slices; this server only upgrades a socket,
-//! then feeds every frame to a [`Session`] and its Commands to a separate
-//! injection worker.
+//! There is deliberately no plaintext listener: every accepted TCP socket is
+//! wrapped in rustls before axum sees an HTTP request. After the upgrade each
+//! frame is fed to a [`Session`] and its Commands to a separate injection
+//! worker.
 
 use std::error::Error as StdError;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::extract::State;
 use axum::extract::ws::{CloseFrame, Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::response::Response;
 use axum::routing::any;
-use tokio::net::TcpListener;
-use tokio::sync::broadcast;
-use tokio::time::MissedTickBehavior;
+use axum::serve::Listener;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Semaphore, broadcast};
+use tokio::task::JoinSet;
+use tokio::time::{MissedTickBehavior, timeout};
+use tokio_rustls::TlsAcceptor;
+use tokio_rustls::server::TlsStream;
 use tungstenite::error::Error as TungsteniteError;
 
 use crate::config::DEFAULT_PORT;
+use crate::identity::HostIdentity;
 use crate::input::{self, InputBackend};
 use crate::latency::LatencyRecorder;
 use crate::proto::{self, error_code};
@@ -58,6 +64,7 @@ impl DisconnectHandle {
 /// A bound Host, ready to serve one or more Sessions.
 pub struct Server {
     listener: TcpListener,
+    acceptor: TlsAcceptor,
     backend: Arc<dyn InputBackend>,
     config: SessionConfig,
     status: StatusHandle,
@@ -65,23 +72,31 @@ pub struct Server {
 }
 
 impl Server {
-    /// Bind the WebSocket endpoint without accepting connections yet.
+    /// Bind the TLS WebSocket endpoint without accepting connections yet.
     pub async fn bind(
         address: impl tokio::net::ToSocketAddrs,
         backend: Arc<dyn InputBackend>,
         config: SessionConfig,
+        identity: HostIdentity,
     ) -> io::Result<Self> {
         let status = StatusHandle::new(DEFAULT_PORT, config.text_full);
-        Self::bind_with_status(address, backend, config, status).await
+        Self::bind_with_status(address, backend, config, status, identity).await
     }
 
-    /// Bind the WebSocket endpoint and publish its state through `status`.
+    /// Bind the TLS WebSocket endpoint and publish its state through `status`.
     pub async fn bind_with_status(
         address: impl tokio::net::ToSocketAddrs,
         backend: Arc<dyn InputBackend>,
         mut config: SessionConfig,
         status: StatusHandle,
+        identity: HostIdentity,
     ) -> io::Result<Self> {
+        let acceptor = TlsAcceptor::from(
+            identity
+                .server_config()
+                .map_err(|error| io::Error::other(error.to_string()))?,
+        );
+        status.set_identity_fingerprint(identity.fingerprint());
         // The Client needs to know what this backend can inject before it
         // chooses gestures (a mouse-only Host must not receive a pinch key).
         config.capabilities = backend.capabilities();
@@ -91,6 +106,7 @@ impl Server {
         let (disconnect, _) = broadcast::channel(16);
         Ok(Self {
             listener,
+            acceptor,
             backend,
             config,
             status,
@@ -123,12 +139,110 @@ impl Server {
             disconnect: self.disconnect,
         };
         let app = Router::new().route("/", any(ws_handler)).with_state(state);
+        let listener = TlsListener {
+            inner: self.listener,
+            acceptor: self.acceptor,
+            permits: Arc::new(Semaphore::new(MAX_IN_FLIGHT_HANDSHAKES)),
+            pending: JoinSet::new(),
+        };
 
-        let result = axum::serve(self.listener, app)
+        let result = axum::serve(listener, app)
             .with_graceful_shutdown(shutdown)
             .await;
         status.set_stopped();
         result
+    }
+}
+
+/// A TCP listener whose connections are TLS-terminated before axum sees them.
+///
+/// Handshakes run in their own tasks: a client that opens TCP and then sends
+/// nothing cannot block every later Client behind it. A handshake that does
+/// not finish within [`TLS_HANDSHAKE_TIMEOUT`] is dropped, and
+/// [`MAX_IN_FLIGHT_HANDSHAKES`] bounds how many run at once. Repeated accept
+/// errors back off instead of spinning.
+struct TlsListener {
+    inner: TcpListener,
+    acceptor: TlsAcceptor,
+    permits: Arc<Semaphore>,
+    pending: JoinSet<Option<(TlsStream<TcpStream>, SocketAddr)>>,
+}
+
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_IN_FLIGHT_HANDSHAKES: usize = 64;
+const ACCEPT_BACKOFF_START: Duration = Duration::from_millis(20);
+const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(1);
+
+impl Listener for TlsListener {
+    type Io = TlsStream<TcpStream>;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        let mut backoff = ACCEPT_BACKOFF_START;
+        loop {
+            tokio::select! {
+                accepted = self.inner.accept() => {
+                    let (stream, address) = match accepted {
+                        Ok(accepted) => {
+                            backoff = ACCEPT_BACKOFF_START;
+                            accepted
+                        }
+                        Err(error) => {
+                            // Do not stop the Host on a transient error, but do
+                            // not spin on a persistent one (for example EMFILE).
+                            eprintln!(
+                                "wandpad: TLS accept failed: {error}; retrying in {backoff:?}"
+                            );
+                            tokio::select! {
+                                _ = tokio::time::sleep(backoff) => {}
+                                result = self.pending.join_next(), if !self.pending.is_empty() => {
+                                    if let Some(Ok(Some(connection))) = result {
+                                        return connection;
+                                    }
+                                }
+                            }
+                            backoff = (backoff * 2).min(ACCEPT_BACKOFF_MAX);
+                            continue;
+                        }
+                    };
+                    let permit = match self.permits.clone().try_acquire_owned() {
+                        Ok(permit) => permit,
+                        Err(_) => {
+                            // At capacity: drop this connection rather than
+                            // spawn an unbounded task. Finished handshakes are
+                            // still reaped so a permit becomes available.
+                            if let Some(result) = self.pending.join_next().await
+                                && let Ok(Some(connection)) = result
+                            {
+                                return connection;
+                            }
+                            continue;
+                        }
+                    };
+                    let acceptor = self.acceptor.clone();
+                    self.pending.spawn(async move {
+                        let _permit = permit;
+                        match timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
+                            Ok(Ok(tls)) => Some((tls, address)),
+                            // A plaintext client, an old TLS version or a
+                            // Client that does not trust this identity never
+                            // becomes an HTTP/WebSocket connection.
+                            _ => None,
+                        }
+                    });
+                }
+                result = self.pending.join_next(), if !self.pending.is_empty() => {
+                    match result {
+                        Some(Ok(Some(connection))) => return connection,
+                        Some(Ok(None) | Err(_)) | None => continue,
+                    }
+                }
+            }
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<Self::Addr> {
+        self.inner.local_addr()
     }
 }
 
@@ -404,12 +518,22 @@ fn close_message(code: u16, reason: &str) -> WsMessage {
 }
 
 /// Serve the Host on `port` until Ctrl-C.
-pub async fn serve_forever(port: u16, backend: Arc<dyn InputBackend>) -> io::Result<()> {
-    let server = Server::bind(("0.0.0.0", port), backend, SessionConfig::default()).await?;
+pub async fn serve_forever(
+    port: u16,
+    backend: Arc<dyn InputBackend>,
+    identity: HostIdentity,
+) -> io::Result<()> {
+    let server = Server::bind(
+        ("0.0.0.0", port),
+        backend,
+        SessionConfig::default(),
+        identity,
+    )
+    .await?;
     let address = server.local_addr()?;
 
     println!(
-        "wandpad {} listening on ws://{address}",
+        "wandpad {} listening on wss://{address}",
         env!("CARGO_PKG_VERSION")
     );
 

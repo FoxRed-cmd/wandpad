@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 
-use crate::config::Config;
+use crate::config::{self, Config};
+use crate::identity::HostIdentity;
 use crate::input::{BackendChoice, BackendKind, InputBackend, choose};
 use crate::net::Server;
 use crate::session::SessionConfig;
@@ -94,6 +95,13 @@ fn host(port_override: Option<u16>, input: BackendChoice) -> ExitCode {
     };
 
     let port = effective_port(&config, port_override);
+    let identity = match HostIdentity::load_or_generate(&config::config_dir()) {
+        Ok(identity) => identity,
+        Err(error) => {
+            eprintln!("wandpad: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
     let status = StatusHandle::new(port, false);
 
     let ipc = match start_ipc(&status, Arc::clone(&control)) {
@@ -112,18 +120,19 @@ fn host(port_override: Option<u16>, input: BackendChoice) -> ExitCode {
         }
     };
 
-    let (server, address) = match bind_listener(&runtime, port, &status, selection.backend) {
-        Ok(bound) => bound,
-        Err(error) => {
-            eprintln!("wandpad: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let (server, address) =
+        match bind_listener(&runtime, port, &status, selection.backend, identity) {
+            Ok(bound) => bound,
+            Err(error) => {
+                eprintln!("wandpad: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
     let disconnects = server.disconnect_handle();
     let shutdown = serve_listener(&runtime, server);
 
     println!(
-        "wandpad {} listening on ws://{address}",
+        "wandpad {} listening on wss://{address}",
         env!("CARGO_PKG_VERSION")
     );
     if let Some(warning) = &warning {
@@ -200,6 +209,7 @@ fn bind_listener(
     port: u16,
     status: &StatusHandle,
     backend: Arc<dyn InputBackend>,
+    identity: HostIdentity,
 ) -> Result<(Server, std::net::SocketAddr), String> {
     let session_config = SessionConfig::default();
     let server = runtime
@@ -208,6 +218,7 @@ fn bind_listener(
             backend,
             session_config,
             status.clone(),
+            identity,
         ))
         .map_err(|error| format!("could not listen on port {port}: {error}"))?;
     let address = server
