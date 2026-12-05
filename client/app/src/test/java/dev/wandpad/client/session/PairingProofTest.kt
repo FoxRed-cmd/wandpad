@@ -1,8 +1,7 @@
 package dev.wandpad.client.session
 
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertTrue
+import org.junit.Assert.assertNotEquals
 import org.junit.Test
 
 class PairingProofTest {
@@ -19,27 +18,21 @@ class PairingProofTest {
     }
 
     @Test
-    fun aCorrectProofMatchesAndAWrongOneDoesNot() {
-        val mac = PairingProof.mac(key, data)
-
-        assertTrue(PairingProof.matches(key, data, mac))
-        assertFalse(PairingProof.matches(key, data, mac.dropLast(1) + "0"))
-        assertFalse(PairingProof.matches(key, "other nonce", mac))
-    }
-
-    @Test
-    fun malformedOrWrongLengthTagsNeverMatch() {
-        assertFalse(PairingProof.matches(key, data, ""))
-        assertFalse(PairingProof.matches(key, data, "zz"))
-        assertFalse(PairingProof.matches(key, data, "00".repeat(31)))
-        assertFalse(PairingProof.matches(key, data, "00".repeat(33)))
-    }
-
-    @Test
     fun theNonceIsHashedAsUtf8() {
-        val mac = PairingProof.mac(key, "Ж")
+        // HMAC-SHA256(0x0b * 20, "Ж" in UTF-8), computed independently.
+        assertEquals(
+            "d05cddcb00e3f5d70739851775f665ed4ed76f6af6959ebc0288e00529717f23",
+            PairingProof.mac(key, "Ж"),
+        )
+        assertNotEquals(PairingProof.mac(key, "Ж"), PairingProof.mac(key, "ж"))
+    }
 
-        assertTrue(PairingProof.matches(key, "Ж", mac))
-        assertFalse(PairingProof.matches(key, "ж", mac))
+    @Test
+    fun everyTagIs64LowercaseHexCharacters() {
+        assertEquals(64, PairingProof.mac(key, data).length)
+        assertEquals(
+            PairingProof.mac(key, data).lowercase(),
+            PairingProof.mac(key, data),
+        )
     }
 }

@@ -22,6 +22,7 @@ import dev.wandpad.client.protocol.AuthFail
 import dev.wandpad.client.protocol.Bye
 import dev.wandpad.client.protocol.Challenge
 import dev.wandpad.client.protocol.ErrorMessage
+import dev.wandpad.client.protocol.HelloOk
 import dev.wandpad.client.protocol.Message
 import dev.wandpad.client.protocol.Pair
 import dev.wandpad.client.protocol.PairResult
@@ -64,7 +65,7 @@ class PairingConnection(
         this.socket = socket
         timeoutJob = scope.launch {
             delay(PAIRING_TIMEOUT_MS)
-            finish(PairingOutcome.Failed("Pairing timed out. Generate a new code on the Host."))
+            finish(PairingOutcome.Failed("Pairing timed out. Create a new 6-digit code on the Host."))
         }
     }
 
@@ -128,6 +129,8 @@ class PairingConnection(
                     )
                 }
 
+                // Informational only; the Host still requires Allow.
+                is HelloOk -> Unit
                 is PairResult -> onPairResult(message)
                 is AuthFail -> fail("The Host refused pairing: ${message.reason}")
                 is ErrorMessage -> fail("The Host refused pairing: ${message.message}")
@@ -165,7 +168,7 @@ class PairingConnection(
             fail("The Host's pairing response is incomplete.")
             return
         }
-        val secret = secretHex.hexToBytes()
+        val secret = Hex.decode(secretHex)
         if (secret == null || secret.size != PairingStore.SECRET_BYTES) {
             fail("The Host sent an invalid pairing secret.")
             return
@@ -193,18 +196,11 @@ class PairingConnection(
         )
     }
 
-    private companion object {
-        const val PAIRING_TIMEOUT_MS = 30_000L
-        const val CODE_NORMAL = 1000
-    }
-}
-
-private fun String.hexToBytes(): ByteArray? {
-    if (length % 2 != 0 || any { it.digitToIntOrNull(16) == null }) {
-        return null
-    }
-    return ByteArray(length / 2) { index ->
-        substring(index * 2, index * 2 + 2).toInt(16).toByte()
+    companion object {
+        /** The Host's offer lives 120 s; wait for its decision with network slack. */
+        internal const val OFFER_TTL_MS = 120_000L
+        internal const val PAIRING_TIMEOUT_MS = OFFER_TTL_MS + 15_000L
+        private const val CODE_NORMAL = 1000
     }
 }
 

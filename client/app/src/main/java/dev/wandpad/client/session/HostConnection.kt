@@ -43,6 +43,8 @@ class HostConnection(
     private val pinned: PinnedHost,
     private val pairing: PairingCredentials,
     private val onState: (SessionState) -> Unit,
+    /** The Host no longer knows this Pairing; the caller should forget it. */
+    private val onPairingRevoked: () -> Unit = {},
 ) {
     val url: String = pinned.address.url
     private val http = pinnedClient(pinned.fingerprint)
@@ -147,6 +149,21 @@ class HostConnection(
             capabilities = capabilities,
         )
 
+    /**
+     * `hello_ok` is informational: host metadata and the backend
+     * capabilities. It never authenticates the Session; `auth_ok` still must
+     * follow the `challenge`.
+     */
+    private fun onHelloOk(ok: HelloOk) {
+        if (connected) {
+            return
+        }
+        hostName = ok.hostName
+        hostVersion = ok.version
+        textFull = ok.textFull
+        ok.capabilities?.let { capabilities = it.toSet() }
+    }
+
     private fun onChallenge(challenge: Challenge) {
         if (connected) {
             return
@@ -212,10 +229,16 @@ class HostConnection(
             }
 
             when (message) {
+                is HelloOk -> onHelloOk(message)
                 is Challenge -> onChallenge(message)
                 is AuthOk -> onAuthOk(message)
                 is AuthFail -> {
-                    disconnect("Authentication failed: ${message.reason}")
+                    if (PairingRevocation.isUnknownPairing(message.reason)) {
+                        onPairingRevoked()
+                        disconnect(REVOKED_MESSAGE)
+                    } else {
+                        disconnect("Authentication failed: ${message.reason}")
+                    }
                     webSocket.close(CODE_NORMAL, "auth failed")
                 }
 
@@ -225,13 +248,6 @@ class HostConnection(
                 }
 
                 is Pong -> onPong(message)
-
-                is HelloOk -> {
-                    // A Host that accepts hello without a challenge would be
-                    // silently trusted; never fall back to that.
-                    disconnect("The Host did not require authentication. Update Wandpad.")
-                    webSocket.close(CODE_PROTOCOL_ERROR, "authentication missing")
-                }
 
                 is ErrorMessage -> {
                     disconnect(message.message)
@@ -244,7 +260,12 @@ class HostConnection(
                 }
 
                 is Evicted -> {
-                    disconnect(message.reason)
+                    if (PairingRevocation.isRevocationClose(message.reason)) {
+                        onPairingRevoked()
+                        disconnect(REVOKED_MESSAGE)
+                    } else {
+                        disconnect(message.reason)
+                    }
                     webSocket.close(CODE_NORMAL, "evicted")
                 }
 
@@ -258,7 +279,12 @@ class HostConnection(
 
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
             if (webSocket === socket && (connected || connecting)) {
-                disconnect(reason.ifBlank { "Session closed" })
+                if (PairingRevocation.isRevocationClose(reason)) {
+                    onPairingRevoked()
+                    disconnect(REVOKED_MESSAGE)
+                } else {
+                    disconnect(reason.ifBlank { "Session closed" })
+                }
             }
         }
 
@@ -280,5 +306,6 @@ class HostConnection(
         const val HEARTBEAT_TIMEOUT_MS = 4_000L
         const val CODE_NORMAL = 1000
         const val CODE_PROTOCOL_ERROR = 1002
+        const val REVOKED_MESSAGE = "The Host revoked this Pairing. Pair again to reconnect."
     }
 }

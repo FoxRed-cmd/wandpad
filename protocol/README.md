@@ -11,14 +11,17 @@ dropped, renamed or given a field one side cannot parse.
 Both sides ignore unknown fields, so adding a field is backward compatible.
 `hello.json` is the source of truth for the protocol major: `proto: 1`.
 
-`hello` is answered by `challenge`, never by silent trust: the challenge carries
-the Host name, version, `text_full` and the fresh `nonce`. The Client then sends
-either `pair{token, client_name}` (first pairing, answered by `pair_result`) or
-`auth{pairing_id, mac}` with `HMAC-SHA256(secret, nonce)` (answered by `auth_ok`
-or `auth_fail`). `auth_ok` carries the stored `capabilities`; a Client that does
-not see `keyboard` keeps pinch disabled rather than sending keys a mouse-only
-backend will reject. `hello_ok` remains in the fixtures for older peers but the
-current Host does not send it; a Client must not treat it as authentication.
+`hello` is answered by `hello_ok` and then `challenge`, never by silent trust.
+`hello_ok` is informational: the Host name, version, `text_full` and the
+capabilities of the actual input backend. The following `challenge` carries the
+Host name, version, `text_full` and the fresh `nonce` that the proof is bound
+to. The Client then sends either `pair{token, client_name}` (first pairing,
+answered by `pair_result`) or `auth{pairing_id, mac}` with
+`HMAC-SHA256(secret, nonce)` (answered by `auth_ok` or `auth_fail`). Neither
+`hello_ok` nor `challenge` authenticates anything; only `auth_ok` starts a
+Session. `auth_ok` and `pair_result` carry the stored `capabilities` intersected
+with the backend, so a Client that does not see `keyboard` keeps pinch disabled
+rather than sending keys a mouse-only backend will reject.
 
 A rejected frame is handled at the protocol boundary, not by the parser. An
 unknown message type or malformed envelope yields a typed decode error; a

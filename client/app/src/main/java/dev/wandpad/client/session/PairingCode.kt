@@ -1,6 +1,6 @@
 package dev.wandpad.client.session
 
-/** The six-digit manual pairing code shown by the Host. */
+/** The 6-digit manual code shown by the Host (a type name, not a term for the Pairing). */
 object PairingCode {
     /** Normalise spaces/hyphens and accept only exactly six decimal digits. */
     fun normalize(input: String): String? {

@@ -52,7 +52,7 @@ class SessionService : Service() {
 
     private val pairingStore by lazy {
         PairingStore(
-            SharedPreferencesPairingStorage(this),
+            DataStorePairingStorage(this),
             AndroidKeystoreSecretStore(this),
         )
     }
@@ -85,23 +85,28 @@ class SessionService : Service() {
             return START_NOT_STICKY
         }
 
+        scope.launch { connectStored() }
+        return START_NOT_STICKY
+    }
+
+    /** Load the saved Pairing and open its Session; runs on the service scope. */
+    private suspend fun connectStored() {
         val credentials = runCatching { pairingStore.current() }.getOrElse { error ->
             _state.value = SessionState.Disconnected(
                 getString(R.string.pair_pair_store_failed, error.message ?: "Keystore error"),
             )
             lifecycle.disconnect()
             stopSession()
-            return START_NOT_STICKY
+            return
         }
         if (credentials == null) {
-            // No pairing, no secret and no plaintext fallback. Check before the
-            // foreground notification so a first launch does not flash it.
+            // No pairing, no secret and no plaintext fallback.
             _state.value = SessionState.Disconnected(
                 getString(R.string.pair_required),
             )
             lifecycle.disconnect()
             stopSession()
-            return START_NOT_STICKY
+            return
         }
 
         startForegroundWithType(
@@ -114,7 +119,6 @@ class SessionService : Service() {
         if (shouldConnect || rebuilt) {
             connection?.connect()
         }
-        return START_NOT_STICKY
     }
 
     override fun onBind(intent: Intent?): IBinder = binder
@@ -195,7 +199,7 @@ class SessionService : Service() {
     private fun startPairing(intent: Intent) {
         val host = intent.getStringExtra(EXTRA_HOST) ?: return pairingFailed("The Host address is missing.")
         val port = intent.getIntExtra(EXTRA_PORT, 0)
-        val token = intent.getStringExtra(EXTRA_TOKEN) ?: return pairingFailed("The pairing code is missing.")
+        val token = intent.getStringExtra(EXTRA_TOKEN) ?: return pairingFailed("The 6-digit code is missing.")
         val hostName = intent.getStringExtra(EXTRA_HOST_NAME) ?: "Wandpad Host"
         val address = HostAddress.parse("$host:$port")
             ?: return pairingFailed("The Host address is invalid.")
@@ -227,7 +231,7 @@ class SessionService : Service() {
         attempt.connect()
     }
 
-    private fun onPairingOutcome(outcome: PairingOutcome) {
+    private suspend fun onPairingOutcome(outcome: PairingOutcome) {
         pairingConnection = null
         if (stopping) {
             return
@@ -295,8 +299,21 @@ class SessionService : Service() {
             pinned = pinned,
             pairing = credentials,
             onState = ::publish,
+            onPairingRevoked = ::forgetRevokedPairing,
         )
         return true
+    }
+
+    /**
+     * The Host no longer knows this Pairing. Drop the local metadata and the
+     * Keystore-wrapped secret so the next launch asks to pair again.
+     */
+    private fun forgetRevokedPairing() {
+        val pairingId = hostPairing?.metadata?.pairingId ?: return
+        hostPairing = null
+        scope.launch {
+            runCatching { pairingStore.forget(pairingId) }
+        }
     }
 
     private fun startForegroundWithType(notification: Notification) {

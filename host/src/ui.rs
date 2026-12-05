@@ -395,19 +395,19 @@ impl UiShell {
             return;
         }
 
-        if let Some(session) = self.pairing.current_pairing(now) {
+        if let Some(offer) = self.pairing.current_pairing(now) {
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
-                    draw_qr(ui, &session.uri);
+                    draw_qr(ui, &offer.uri);
                 });
                 ui.vertical(|ui| {
                     ui.label("Scan this code with the Wandpad Client.");
                     ui.add_space(8.0);
                     ui.label("Or enter manually:");
-                    ui.monospace(format!("{}:{}", session.host, session.port));
+                    ui.monospace(format!("{}:{}", offer.host, offer.port));
                     ui.add_space(4.0);
-                    ui.monospace(egui::RichText::new(session.code_display()).size(28.0));
-                    let remaining = session.remaining_secs(now);
+                    ui.monospace(egui::RichText::new(offer.code_display()).size(28.0));
+                    let remaining = offer.remaining_secs(now);
                     ui.label(format!("Expires in {remaining} s"));
                     ui.add_space(8.0);
                     if ui.button("New code").clicked() {
@@ -425,9 +425,15 @@ impl UiShell {
             return;
         }
 
+        let advertisement = self.pairing.advertisement();
+        ui.label(format!(
+            "Manual path: connect to {}:{} on the Client.",
+            advertisement.host, advertisement.port
+        ));
+        ui.add_space(8.0);
         ui.label("Create a one-time code, then scan it with the Client.");
         ui.add_space(8.0);
-        if ui.button("Create pairing code").clicked() {
+        if ui.button("Create 6-digit code").clicked() {
             self.pairing.start_pairing(now);
             self.pairing_error = None;
         }
@@ -459,8 +465,8 @@ impl UiShell {
                 if ui.button("Revoke").clicked() {
                     match self.pairing.revoke(&client.pairing_id) {
                         Ok(true) => {
-                            // One Session per Host; ending it is the revocation.
-                            self.disconnects.disconnect_all();
+                            // The revocation broadcast ends only this Pairing's
+                            // live Session with its own close reason.
                             self.pairing_error = None;
                         }
                         Ok(false) => {

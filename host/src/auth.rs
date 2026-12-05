@@ -20,8 +20,16 @@ use crate::session::SessionConfig;
 pub enum AuthStep {
     /// Nothing to send yet.
     Continue,
-    /// Send this message and keep waiting for the proof.
-    Reply(Message),
+    /// Send these messages in order, then keep waiting for the proof.
+    ///
+    /// `hello_ok` is informational (host name, version, backend capabilities);
+    /// it is not authentication. The following `challenge` starts the proof.
+    Greeting {
+        /// The `hello_ok` to send first.
+        hello_ok: Message,
+        /// The `challenge` to send second.
+        challenge: Message,
+    },
     /// A pairing request is waiting for Allow/Deny in the Host window.
     AwaitPairing {
         /// The request id the window acts on.
@@ -119,12 +127,20 @@ impl ConnectionAuth {
         self.nonce = Some(nonce.clone());
         self.phase = Phase::AwaitingProof;
         self.last_seen = now;
-        AuthStep::Reply(Message::Challenge(Challenge {
-            host_name: self.config.host_name.clone(),
-            version: self.config.version.clone(),
-            nonce,
-            text_full: self.config.text_full,
-        }))
+        AuthStep::Greeting {
+            hello_ok: Message::HelloOk(proto::HelloOk {
+                host_name: self.config.host_name.clone(),
+                version: self.config.version.clone(),
+                text_full: self.config.text_full,
+                capabilities: Some(pairing::from_input_capabilities(self.config.capabilities)),
+            }),
+            challenge: Message::Challenge(Challenge {
+                host_name: self.config.host_name.clone(),
+                version: self.config.version.clone(),
+                nonce,
+                text_full: self.config.text_full,
+            }),
+        }
     }
 
     fn on_proof(&mut self, message: Message, now: Instant) -> AuthStep {
@@ -164,11 +180,13 @@ impl ConnectionAuth {
                         capabilities,
                     } => {
                         self.last_seen = now;
+                        let backend = pairing::from_input_capabilities(self.config.capabilities);
+                        let granted = pairing::intersect_capabilities(&capabilities, &backend);
                         AuthStep::Authenticated {
                             pairing_id,
-                            granted: pairing::to_input_capabilities(&capabilities),
+                            granted: pairing::to_input_capabilities(&granted),
                             reply: Message::AuthOk(AuthOk {
-                                capabilities: capabilities.clone(),
+                                capabilities: granted,
                                 host_name: self.config.host_name.clone(),
                                 text_full: self.config.text_full,
                             }),
@@ -200,9 +218,18 @@ impl ConnectionAuth {
     }
 
     /// Apply the window's decision to a connection that is waiting.
-    pub fn decision_step(decision: PairDecision) -> AuthStep {
+    ///
+    /// An approval is narrowed to what the chosen backend can inject before it
+    /// reaches the Client, so a mouse-only Host never grants keys or media.
+    pub fn decision_step(&self, decision: PairDecision) -> AuthStep {
         match decision {
-            PairDecision::Approved(result) => AuthStep::Finish(Message::PairResult(result)),
+            PairDecision::Approved(mut result) => {
+                let backend = pairing::from_input_capabilities(self.config.capabilities);
+                result.capabilities = result
+                    .capabilities
+                    .map(|granted| pairing::intersect_capabilities(&granted, &backend));
+                AuthStep::Finish(Message::PairResult(result))
+            }
             PairDecision::Denied(reason) => AuthStep::Finish(Message::PairResult(PairResult {
                 ok: false,
                 pairing_id: None,
@@ -230,11 +257,9 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use hmac::{Hmac, Mac};
-    use sha2::Sha256;
-
     use super::*;
     use crate::pairing::{HostAdvertisement, PairingManager};
+    use crate::test_support::hmac_hex;
 
     static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
 
@@ -275,24 +300,22 @@ mod tests {
         }
     }
 
-    fn hmac_hex(secret_hex: &str, nonce: &str) -> String {
-        let secret = hex::decode(secret_hex).expect("hex secret");
-        let mut mac = Hmac::<Sha256>::new_from_slice(&secret).expect("HMAC key");
-        mac.update(nonce.as_bytes());
-        hex::encode(mac.finalize().into_bytes())
-    }
-
     const HELLO: &str = include_str!("../../protocol/fixtures/hello.json");
 
     fn hello(auth: &mut ConnectionAuth, now: Instant) -> String {
-        let AuthStep::Reply(Message::Challenge(challenge)) = auth.on_text(HELLO, now) else {
-            panic!("hello is answered with a challenge");
+        let AuthStep::Greeting {
+            hello_ok: Message::HelloOk(hello_ok),
+            challenge: Message::Challenge(challenge),
+        } = auth.on_text(HELLO, now)
+        else {
+            panic!("hello is answered with hello_ok then a challenge");
         };
+        assert_eq!(hello_ok.host_name, "desk");
         challenge.nonce
     }
 
     #[test]
-    fn hello_is_answered_with_a_fresh_challenge_not_a_trusted_hello_ok() {
+    fn hello_is_answered_with_hello_ok_then_a_fresh_challenge() {
         let directory = TempDir::new();
         let pairing = Arc::new(
             PairingManager::load(directory.0.join("pairings.toml"), advertisement())
@@ -301,9 +324,26 @@ mod tests {
         let now = Instant::now();
         let mut auth = ConnectionAuth::new(config(), pairing, "192.168.1.50".parse().unwrap(), now);
 
-        let nonce = hello(&mut auth, now);
-
-        assert_eq!(nonce.len(), 64);
+        let AuthStep::Greeting {
+            hello_ok: Message::HelloOk(hello_ok),
+            challenge: Message::Challenge(challenge),
+        } = auth.on_text(HELLO, now)
+        else {
+            panic!("hello_ok then challenge");
+        };
+        assert_eq!(hello_ok.host_name, "desk");
+        assert_eq!(hello_ok.version, "0.1.0");
+        assert!(hello_ok.text_full);
+        assert_eq!(
+            hello_ok.capabilities,
+            Some(vec![
+                proto::Capability::Mouse,
+                proto::Capability::Keyboard,
+                proto::Capability::Media
+            ]),
+            "hello_ok advertises the actual backend, not the Default guess"
+        );
+        assert_eq!(challenge.nonce.len(), 64);
     }
 
     #[test]
@@ -406,12 +446,117 @@ mod tests {
             .approve(&id, vec![proto::Capability::Mouse], now)
             .expect("approved");
         let decision = futures_block_on(pairing.wait_for_decision(&id));
-        let AuthStep::Finish(Message::PairResult(result)) = ConnectionAuth::decision_step(decision)
-        else {
+        let AuthStep::Finish(Message::PairResult(result)) = auth.decision_step(decision) else {
             panic!("pair_result");
         };
         assert!(result.ok);
         assert!(result.secret.is_some());
+    }
+
+    #[test]
+    fn pair_result_capabilities_are_intersected_with_the_backend() {
+        let directory = TempDir::new();
+        let pairing = Arc::new(
+            PairingManager::load(directory.0.join("pairings.toml"), advertisement())
+                .expect("pairing store"),
+        );
+        let now = Instant::now();
+        let offer = pairing.start_pairing(now);
+        let mut auth = ConnectionAuth::new(
+            SessionConfig {
+                capabilities: Capabilities::MOUSE_ONLY,
+                ..config()
+            },
+            Arc::clone(&pairing),
+            "192.168.1.50".parse().unwrap(),
+            now,
+        );
+        hello(&mut auth, now);
+
+        let AuthStep::AwaitPairing { id, .. } = auth.on_text(
+            &format!(
+                r#"{{"t":"pair","token":"{}","client_name":"Pixel"}}"#,
+                offer.token
+            ),
+            now,
+        ) else {
+            panic!("awaits approval");
+        };
+        let approved = pairing
+            .approve(
+                &id,
+                vec![
+                    proto::Capability::Mouse,
+                    proto::Capability::Keyboard,
+                    proto::Capability::Media,
+                ],
+                now,
+            )
+            .expect("approved");
+
+        let AuthStep::Finish(Message::PairResult(result)) =
+            auth.decision_step(PairDecision::Approved(approved))
+        else {
+            panic!("pair_result");
+        };
+        assert_eq!(
+            result.capabilities,
+            Some(vec![proto::Capability::Mouse]),
+            "a mouse-only backend cannot grant keyboard or media"
+        );
+    }
+
+    #[test]
+    fn auth_ok_capabilities_are_intersected_with_the_backend() {
+        let directory = TempDir::new();
+        let pairing = Arc::new(
+            PairingManager::load(directory.0.join("pairings.toml"), advertisement())
+                .expect("pairing store"),
+        );
+        let now = Instant::now();
+        let offer = pairing.start_pairing(now);
+        let PairSubmission::Pending { id, .. } =
+            pairing.submit_pair(&offer.code, "Pixel", "192.168.1.50".parse().unwrap(), now)
+        else {
+            panic!("pending");
+        };
+        let result = pairing
+            .approve(
+                &id,
+                vec![
+                    proto::Capability::Mouse,
+                    proto::Capability::Keyboard,
+                    proto::Capability::Media,
+                ],
+                now,
+            )
+            .expect("approved");
+        let id = result.pairing_id.expect("id");
+        let secret = result.secret.expect("secret");
+
+        let mut auth = ConnectionAuth::new(
+            SessionConfig {
+                capabilities: Capabilities::MOUSE_ONLY,
+                ..config()
+            },
+            pairing,
+            "192.168.1.50".parse().unwrap(),
+            now,
+        );
+        let nonce = hello(&mut auth, now);
+        let mac = hmac_hex(&secret, &nonce);
+        let AuthStep::Authenticated { granted, reply, .. } = auth.on_text(
+            &format!(r#"{{"t":"auth","pairing_id":"{id}","mac":"{mac}"}}"#),
+            now,
+        ) else {
+            panic!("auth_ok");
+        };
+
+        assert!(granted.mouse && !granted.keyboard && !granted.media);
+        let Message::AuthOk(ok) = reply else {
+            panic!("auth_ok");
+        };
+        assert_eq!(ok.capabilities, vec![proto::Capability::Mouse]);
     }
 
     fn futures_block_on<F: std::future::Future>(future: F) -> F::Output {

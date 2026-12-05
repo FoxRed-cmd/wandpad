@@ -13,7 +13,7 @@
     <string name="session_hint">Open Pair in the Host window, then scan the QR code or enter its 6-digit code here.</string>
     <string name="pair_required">No paired Host yet. Scan the Host\'s QR code or enter its 6-digit code.</string>
     <string name="pair_scan">Scan QR code</string>
-    <string name="pair_scan_prompt">Scan the Wandpad pairing code</string>
+    <string name="pair_scan_prompt">Scan the Wandpad QR code</string>
     <string name="pair_camera_denied">Camera permission was denied. Use the manual address and 6-digit code instead.</string>
     <string name="pair_or_manual">or pair manually</string>
     <string name="pair_code">6-digit code</string>

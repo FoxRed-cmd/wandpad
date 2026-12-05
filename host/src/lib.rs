@@ -19,4 +19,7 @@ pub mod session;
 pub mod setup;
 pub mod single_instance;
 pub mod status;
+mod store;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub mod ui;

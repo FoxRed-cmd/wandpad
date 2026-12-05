@@ -3,12 +3,18 @@ package dev.wandpad.client.session
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
 import java.security.KeyStore
 import java.util.Base64
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+import kotlinx.coroutines.flow.first
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import dev.wandpad.client.protocol.Capability
@@ -46,9 +52,9 @@ data class PairingCredentials(
 
 /** The tiny storage seam behind Pairing metadata. */
 interface PairingMetadataStorage {
-    fun get(key: String): String?
-    fun put(key: String, value: String)
-    fun remove(key: String)
+    suspend fun get(key: String): String?
+    suspend fun put(key: String, value: String)
+    suspend fun remove(key: String)
 }
 
 /** The tiny storage seam behind the Keystore-backed secret. */
@@ -61,10 +67,11 @@ interface SecretStore {
 /**
  * Persisted Pairings.
  *
- * Shape is already list-capable for saved Hosts (#9): each record lives under
+ * Shape is list-capable for saved Hosts (#9): each record lives under
  * `pairing.<id>`, an index lists the ids, and `current` names the one #8
  * auto-connects. The secret is never in this storage; only a handle into the
- * [SecretStore] is implied by the id.
+ * [SecretStore] is implied by the id. Metadata lives in DataStore; the wrapped
+ * secret blob stays in SharedPreferences (it is ciphertext, not the key).
  */
 class PairingStore(
     private val storage: PairingMetadataStorage,
@@ -73,7 +80,7 @@ class PairingStore(
     private val json = Json { ignoreUnknownKeys = true }
 
     /** Persist a Pairing and make it current. */
-    fun save(metadata: PairingMetadata, secret: ByteArray) {
+    suspend fun save(metadata: PairingMetadata, secret: ByteArray) {
         require(secret.size == SECRET_BYTES) { "a pairing secret is 32 bytes" }
         storage.put(recordKey(metadata.pairingId), json.encodeToString(metadata))
         secrets.put(secretHandle(metadata.pairingId), secret)
@@ -86,13 +93,13 @@ class PairingStore(
     }
 
     /** The Pairing the Client auto-connects, or null before pairing. */
-    fun current(): PairingCredentials? {
+    suspend fun current(): PairingCredentials? {
         val id = storage.get(CURRENT) ?: return null
         return load(id)
     }
 
     /** One Pairing by id. */
-    fun load(pairingId: String): PairingCredentials? {
+    suspend fun load(pairingId: String): PairingCredentials? {
         val text = storage.get(recordKey(pairingId)) ?: return null
         val metadata = try {
             json.decodeFromString<PairingMetadata>(text)
@@ -106,19 +113,8 @@ class PairingStore(
         return PairingCredentials(metadata, secret)
     }
 
-    /** Every persisted Pairing, for the future saved-Hosts screen. */
-    fun all(): List<PairingMetadata> = ids().mapNotNull { id ->
-        storage.get(recordKey(id))?.let {
-            try {
-                json.decodeFromString<PairingMetadata>(it)
-            } catch (_: Exception) {
-                null
-            }
-        }
-    }
-
     /** Forget one Pairing, including its Keystore-wrapped secret. */
-    fun forget(pairingId: String) {
+    suspend fun forget(pairingId: String) {
         storage.remove(recordKey(pairingId))
         secrets.remove(secretHandle(pairingId))
         val remaining = ids().filterNot { it == pairingId }
@@ -128,7 +124,7 @@ class PairingStore(
         }
     }
 
-    private fun ids(): List<String> =
+    private suspend fun ids(): List<String> =
         storage.get(INDEX)?.split(',')?.filter { it.isNotBlank() } ?: emptyList()
 
     companion object {
@@ -141,22 +137,22 @@ class PairingStore(
     }
 }
 
-/** SharedPreferences-backed metadata store; secrets go to the Keystore. */
-class SharedPreferencesPairingStorage(context: Context) : PairingMetadataStorage {
-    private val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+private val Context.pairingDataStore: DataStore<Preferences> by
+    preferencesDataStore(name = "pairings")
 
-    override fun get(key: String): String? = prefs.getString(key, null)
+/** DataStore-backed metadata store; secrets go to the Keystore. */
+class DataStorePairingStorage(context: Context) : PairingMetadataStorage {
+    private val store = context.applicationContext.pairingDataStore
 
-    override fun put(key: String, value: String) {
-        prefs.edit().putString(key, value).apply()
+    override suspend fun get(key: String): String? =
+        store.data.first()[stringPreferencesKey(key)]
+
+    override suspend fun put(key: String, value: String) {
+        store.edit { preferences -> preferences[stringPreferencesKey(key)] = value }
     }
 
-    override fun remove(key: String) {
-        prefs.edit().remove(key).apply()
-    }
-
-    private companion object {
-        const val PREFS = "pairings"
+    override suspend fun remove(key: String) {
+        store.edit { preferences -> preferences.remove(stringPreferencesKey(key)) }
     }
 }
 

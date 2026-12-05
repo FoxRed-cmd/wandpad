@@ -1,6 +1,7 @@
 package dev.wandpad.client.session
 
 import dev.wandpad.client.protocol.Capability
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -22,7 +23,7 @@ class PairingStoreTest {
     )
 
     @Test
-    fun aSavedPairingRoundTripsWithItsSecret() {
+    fun aSavedPairingRoundTripsWithItsSecret() = runBlocking {
         val storage = MapMetadataStorage()
         val secrets = MapSecretStore()
         val store = PairingStore(storage, secrets)
@@ -38,7 +39,7 @@ class PairingStoreTest {
     }
 
     @Test
-    fun theSecretIsNeverInTheMetadataStorage() {
+    fun theSecretIsNeverInTheMetadataStorage() = runBlocking {
         val storage = MapMetadataStorage()
         val store = PairingStore(storage, MapSecretStore())
         val secret = ByteArray(PairingStore.SECRET_BYTES) { 0x5a }
@@ -54,7 +55,7 @@ class PairingStoreTest {
     }
 
     @Test
-    fun aPinIsVisibleOnlyAfterASuccessfulSave() {
+    fun aPinIsVisibleOnlyAfterASuccessfulSave() = runBlocking {
         val store = PairingStore(MapMetadataStorage(), MapSecretStore())
 
         assertNull("nothing is pinned before pair_result ok", store.current())
@@ -63,19 +64,19 @@ class PairingStoreTest {
     }
 
     @Test
-    fun severalPairingsCanCoexistForSavedHosts() {
+    fun theStorageShapeAllowsSeveralSavedPairings() = runBlocking {
         val store = PairingStore(MapMetadataStorage(), MapSecretStore())
 
         store.save(metadata("one"), ByteArray(PairingStore.SECRET_BYTES))
         store.save(metadata("two"), ByteArray(PairingStore.SECRET_BYTES))
 
-        assertEquals(setOf("one", "two"), store.all().map { it.pairingId }.toSet())
         assertEquals("two", store.current()?.metadata?.pairingId)
         assertEquals("one", store.load("one")?.metadata?.pairingId)
+        assertEquals("two", store.load("two")?.metadata?.pairingId)
     }
 
     @Test
-    fun forgettingRemovesMetadataSecretAndTheCurrentPointer() {
+    fun forgettingRemovesMetadataSecretAndTheCurrentPointer() = runBlocking {
         val storage = MapMetadataStorage()
         val secrets = MapSecretStore()
         val store = PairingStore(storage, secrets)
@@ -85,12 +86,12 @@ class PairingStoreTest {
 
         assertNull(store.current())
         assertNull(store.load("one"))
-        assertTrue(store.all().isEmpty())
         assertFalse(secrets.values.containsKey(PairingStore.secretHandle("one")))
+        assertFalse(storage.values.containsKey(PairingStore.recordKey("one")))
     }
 
     @Test
-    fun corruptMetadataOrAWrongLengthSecretReadsAsUnpaired() {
+    fun corruptMetadataOrAWrongLengthSecretReadsAsUnpaired() = runBlocking {
         val storage = MapMetadataStorage()
         val secrets = MapSecretStore()
         val store = PairingStore(storage, secrets)
@@ -104,7 +105,7 @@ class PairingStoreTest {
     }
 
     @Test
-    fun aSecretOfTheWrongSizeIsNotSaved() {
+    fun aSecretOfTheWrongSizeIsNotSaved() = runBlocking {
         val store = PairingStore(MapMetadataStorage(), MapSecretStore())
 
         val failure = runCatching { store.save(metadata(), ByteArray(16)) }
@@ -117,13 +118,13 @@ class PairingStoreTest {
 private class MapMetadataStorage : PairingMetadataStorage {
     val values = mutableMapOf<String, String>()
 
-    override fun get(key: String): String? = values[key]
+    override suspend fun get(key: String): String? = values[key]
 
-    override fun put(key: String, value: String) {
+    override suspend fun put(key: String, value: String) {
         values[key] = value
     }
 
-    override fun remove(key: String) {
+    override suspend fun remove(key: String) {
         values.remove(key)
     }
 }

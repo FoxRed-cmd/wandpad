@@ -323,7 +323,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, remote: IpAddr) {
         Instant::now(),
     );
     let mut session: Option<Session> = None;
-    let mut _active: Option<ActiveSession> = None;
+    let mut active_session: Option<ActiveSession> = None;
     let mut slot: Option<OwnedSemaphorePermit> = None;
     let mut pairing_id: Option<String> = None;
     let mut commands: Option<CommandQueueHandle> = None;
@@ -350,8 +350,13 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, remote: IpAddr) {
 
                         match auth.on_text(text.as_str(), Instant::now()) {
                             AuthStep::Continue => {}
-                            AuthStep::Reply(message) => {
-                                send_message(&mut socket, message).await;
+                            AuthStep::Greeting {
+                                hello_ok,
+                                challenge,
+                            } => {
+                                // Informational first, then the proof challenge.
+                                send_message(&mut socket, hello_ok).await;
+                                send_message(&mut socket, challenge).await;
                             }
                             AuthStep::Reject(rejection) => {
                                 if let Some(terminal) =
@@ -405,7 +410,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, remote: IpAddr) {
                                 commands = Some(queue);
                                 session = Some(open);
                                 pairing_id = Some(id);
-                                _active = Some(ActiveSession::new(state.status.clone()));
+                                active_session = Some(ActiveSession::new(state.status.clone()));
                             }
                             AuthStep::AwaitPairing { id, expires_at } => {
                                 let decision = await_pairing_decision(
@@ -418,7 +423,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, remote: IpAddr) {
                                 .await;
                                 match decision {
                                     Some(decision) => {
-                                        let step = ConnectionAuth::decision_step(decision);
+                                        let step = auth.decision_step(decision);
                                         if let AuthStep::Finish(message) = step {
                                             send_message(&mut socket, message).await;
                                         }
@@ -430,10 +435,9 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, remote: IpAddr) {
                                     None => {
                                         // The waiting Client vanished or the Host
                                         // is shutting down; do not leave a ghost
-                                        // request in the window.
-                                        state
-                                            .pairing
-                                            .expire_pending(&id, "the Client disconnected");
+                                        // request in the window. The offer stays
+                                        // valid so a reconnect can retry it.
+                                        state.pairing.client_left(&id);
                                         break 'session None;
                                     }
                                 }
@@ -541,6 +545,9 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, remote: IpAddr) {
         log_latency(&latency);
     }
     drop(slot);
+    // Held until the Session has fully torn down so the status count stays
+    // accurate through the release/injection path.
+    drop(active_session);
 
     if let Some(terminal) = terminal {
         let _ = socket
@@ -566,8 +573,8 @@ async fn await_pairing_decision(
         tokio::select! {
             decision = pairing.wait_for_decision(pending_id) => return Some(decision),
             _ = sleep_until(tokio::time::Instant::from_std(expires_at)) => {
-                pairing.expire_pending(pending_id, "the pairing code expired");
-                return Some(PairDecision::Denied("the pairing code expired".to_owned()));
+                pairing.expire_pending(pending_id, "the pairing offer expired");
+                return Some(PairDecision::Denied("the pairing offer expired".to_owned()));
             }
             signal = disconnect.recv() => {
                 if signal.is_ok() {

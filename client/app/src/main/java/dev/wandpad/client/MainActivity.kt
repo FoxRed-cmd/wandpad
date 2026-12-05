@@ -59,6 +59,7 @@ import dev.wandpad.client.pad.PadSettings
 import dev.wandpad.client.pad.PadView
 import dev.wandpad.client.protocol.Capability
 import dev.wandpad.client.session.AndroidKeystoreSecretStore
+import dev.wandpad.client.session.DataStorePairingStorage
 import dev.wandpad.client.session.HostAddress
 import dev.wandpad.client.session.PairingCode
 import dev.wandpad.client.session.PairingLink
@@ -67,7 +68,6 @@ import dev.wandpad.client.session.PairingRequest
 import dev.wandpad.client.session.PairingStore
 import dev.wandpad.client.session.SessionService
 import dev.wandpad.client.session.SessionState
-import dev.wandpad.client.session.SharedPreferencesPairingStorage
 import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
@@ -111,19 +111,20 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private val hasStoredPairing: Boolean by lazy {
-        runCatching {
-            PairingStore(
-                SharedPreferencesPairingStorage(this),
-                AndroidKeystoreSecretStore(this),
-            ).current() != null
-        }.getOrDefault(false)
-    }
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         requestNotificationPermission()
         setContent {
+            val store = remember {
+                PairingStore(
+                    DataStorePairingStorage(applicationContext),
+                    AndroidKeystoreSecretStore(applicationContext),
+                )
+            }
+            var hasStoredPairing by remember { mutableStateOf(false) }
+            LaunchedEffect(Unit) {
+                hasStoredPairing = runCatching { store.current() != null }.getOrDefault(false)
+            }
             MaterialTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
                     SessionScreen(
@@ -238,8 +239,8 @@ fun SessionScreen(
         binder.sessionState.collectAsState().value
     }
     var hasPaired by rememberSaveable { mutableStateOf(hasPairing) }
-    LaunchedEffect(state) {
-        if (state is SessionState.Connected) {
+    LaunchedEffect(state, hasPairing) {
+        if (hasPairing || state is SessionState.Connected) {
             hasPaired = true
         }
     }
@@ -350,7 +351,8 @@ private fun PairingForm(
     OutlinedTextField(
         value = code,
         onValueChange = {
-            code = it
+            // Group exactly six digits for reading; partial input is untouched.
+            code = PairingCode.format(it)
             invalidCode = false
         },
         modifier = Modifier.fillMaxWidth(),

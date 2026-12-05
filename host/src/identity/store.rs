@@ -9,8 +9,8 @@
 //! per-user ACL inheritance; the bundled OS user profile owns that directory.
 
 use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -21,6 +21,7 @@ use super::IdentityError;
 use super::cert;
 use super::fingerprint::Fingerprint;
 use super::tls;
+use crate::store;
 
 /// PEM file holding the self-signed certificate.
 pub const CERT_FILE: &str = "identity.crt.pem";
@@ -125,13 +126,14 @@ pub(crate) fn generate(paths: &IdentityPaths) -> Result<StoredIdentity, Identity
     })?;
 
     let generated = cert::generate()?;
-    let key_temp = write_temp(&paths.key, generated.key_pem.as_bytes()).map_err(|error| {
-        IdentityError::new(format!(
-            "could not write the Host private key {}: {error}",
-            paths.key.display()
-        ))
-    })?;
-    let cert_temp = match write_temp(&paths.cert, generated.cert_pem.as_bytes()) {
+    let key_temp =
+        store::write_temp(&paths.key, generated.key_pem.as_bytes()).map_err(|error| {
+            IdentityError::new(format!(
+                "could not write the Host private key {}: {error}",
+                paths.key.display()
+            ))
+        })?;
+    let cert_temp = match store::write_temp(&paths.cert, generated.cert_pem.as_bytes()) {
         Ok(path) => path,
         Err(error) => {
             let _ = fs::remove_file(&key_temp);
@@ -146,7 +148,7 @@ pub(crate) fn generate(paths: &IdentityPaths) -> Result<StoredIdentity, Identity
     let _ = fs::remove_file(&key_temp);
     let _ = fs::remove_file(&cert_temp);
     published?;
-    sync_directory(&paths.directory);
+    store::sync_directory(Some(&paths.directory));
 
     Ok(StoredIdentity {
         cert: generated.cert_der,
@@ -172,42 +174,6 @@ fn incomplete(present: &Path, missing: &Path) -> IdentityError {
     ))
 }
 
-/// Write `bytes` to a sibling temporary file with owner-only mode.
-fn write_temp(path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
-    let temporary = temporary_path(path);
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = match options.open(&temporary) {
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            // A previous crashed run of this same process id left a sibling.
-            fs::remove_file(&temporary)?;
-            options.open(&temporary)?
-        }
-        result => result?,
-    };
-
-    let written = (|| -> io::Result<()> {
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(0o600))?;
-        }
-        Ok(())
-    })();
-    if let Err(error) = written {
-        let _ = fs::remove_file(&temporary);
-        return Err(error);
-    }
-    Ok(temporary)
-}
-
 /// Publish both files without ever replacing an existing destination.
 ///
 /// If the second publish fails, the first file (which this call created) is
@@ -226,13 +192,8 @@ fn publish_pair(
     Ok(())
 }
 
-/// Create `destination` only when it does not already exist.
-///
-/// `hard_link` has create-exclusive semantics on both Unix and Windows. On
-/// Windows the volume must support hard links (NTFS/ReFS); an unsupported
-/// filesystem fails the first run instead of overwriting an identity.
 fn publish_new(temporary: &Path, destination: &Path) -> io::Result<()> {
-    fs::hard_link(temporary, destination)
+    store::publish_new(temporary, destination)
 }
 
 fn publish_error(destination: &Path, error: io::Error) -> IdentityError {
@@ -274,24 +235,6 @@ fn tighten_existing(path: &Path) -> Result<(), IdentityError> {
     }
     let _ = path;
     Ok(())
-}
-
-/// Flush the directory entry after publishing. Best effort: the pair is
-/// already durable file-by-file and a failure here does not invalidate it.
-fn sync_directory(directory: &Path) {
-    #[cfg(unix)]
-    if let Ok(directory) = fs::File::open(directory) {
-        let _ = directory.sync_all();
-    }
-    let _ = directory;
-}
-
-fn temporary_path(path: &Path) -> PathBuf {
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "identity".to_owned());
-    path.with_file_name(format!("{name}.tmp.{}", std::process::id()))
 }
 
 /// One wording for every refusal to regenerate.

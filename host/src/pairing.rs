@@ -15,10 +15,10 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::net::{IpAddr, UdpSocket};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -34,10 +34,12 @@ use crate::proto::{Capability, PairResult};
 
 /// How long a QR/code offer stays valid (`docs/spec.md` §4).
 pub const TOKEN_TTL: Duration = Duration::from_secs(120);
-/// Decimal digits in the manual pairing code.
+/// Decimal digits in the manual 6-digit code.
 pub const CODE_DIGITS: usize = 6;
 /// Bytes in a pairing secret.
 pub const SECRET_BYTES: usize = 32;
+/// Wrong code/token submissions one offer accepts before it expires.
+const MAX_OFFER_ATTEMPTS: u32 = 5;
 /// After this many failures the per-address backoff starts.
 const BACKOFF_AFTER: u32 = 3;
 /// The longest backoff a failing address waits between attempts.
@@ -90,7 +92,7 @@ fn percent_encode(value: &str) -> String {
 
 /// One live offer: a one-time token, its bound 6-digit code and the expiry.
 #[derive(Debug, Clone, PartialEq)]
-pub struct PairingSession {
+pub struct PairingOffer {
     /// The long random token carried by the QR code.
     pub token: String,
     /// The six decimal digits for the manual path.
@@ -105,7 +107,7 @@ pub struct PairingSession {
     pub expires_at: Instant,
 }
 
-impl PairingSession {
+impl PairingOffer {
     /// Whole seconds left for the window's countdown (never negative).
     pub fn remaining_secs(&self, now: Instant) -> u64 {
         self.expires_at.saturating_duration_since(now).as_secs()
@@ -214,11 +216,15 @@ struct Attempts {
 #[derive(Debug)]
 struct State {
     advertisement: HostAdvertisement,
-    session: Option<PairingSession>,
+    offer: Option<PairingOffer>,
+    /// Wrong submissions against the current offer; five expire it.
+    offer_attempts: u32,
     pending: Option<PendingRequest>,
     pairings: Vec<StoredPairing>,
     decisions: HashMap<String, PairDecision>,
     attempts: HashMap<IpAddr, Attempts>,
+    /// Pairings removed in memory but not yet persisted after a failed save.
+    unpersisted_revocations: Vec<String>,
 }
 
 /// The Host's pairing store and live offer state.
@@ -235,7 +241,7 @@ impl fmt::Debug for PairingManager {
         formatter
             .debug_struct("PairingManager")
             .field("path", &self.path)
-            .field("offer_open", &state.session.is_some())
+            .field("offer_open", &state.offer.is_some())
             .field("pending", &state.pending.is_some())
             .field("pairings", &state.pairings.len())
             .finish()
@@ -284,11 +290,13 @@ impl PairingManager {
         Self {
             state: Mutex::new(State {
                 advertisement,
-                session: None,
+                offer: None,
+                offer_attempts: 0,
                 pending: None,
                 pairings,
                 decisions: HashMap::new(),
                 attempts: HashMap::new(),
+                unpersisted_revocations: Vec::new(),
             }),
             path,
             decided: Notify::new(),
@@ -307,19 +315,20 @@ impl PairingManager {
     }
 
     /// Start (or replace) a 120-second offer and return its QR/code data.
-    pub fn start_pairing(&self, now: Instant) -> PairingSession {
+    pub fn start_pairing(&self, now: Instant) -> PairingOffer {
         let mut state = self.lock();
         state.decisions.clear();
         if let Some(pending) = state.pending.take() {
             state.decisions.insert(
                 pending.id,
-                PairDecision::Denied("the Host generated a new pairing code".to_owned()),
+                PairDecision::Denied("the Host started a new pairing offer".to_owned()),
             );
         }
+        state.offer_attempts = 0;
         let token = random_hex(16);
         let code = random_code();
         let advertisement = state.advertisement.clone();
-        let session = PairingSession {
+        let offer = PairingOffer {
             uri: advertisement.offer_uri(&token),
             token,
             code,
@@ -327,22 +336,22 @@ impl PairingManager {
             port: advertisement.port,
             expires_at: now + TOKEN_TTL,
         };
-        state.session = Some(session.clone());
+        state.offer = Some(offer.clone());
         self.decided.notify_waiters();
-        session
+        offer
     }
 
     /// The live offer, or `None` once it expired (and was cleared).
-    pub fn current_pairing(&self, now: Instant) -> Option<PairingSession> {
+    pub fn current_pairing(&self, now: Instant) -> Option<PairingOffer> {
         let mut state = self.lock();
-        prune_session(&mut state, now);
-        state.session.clone()
+        prune_offer(&mut state, now);
+        state.offer.clone()
     }
 
     /// Drop the current offer and deny any waiting request.
     pub fn cancel_pairing(&self) {
         let mut state = self.lock();
-        state.session = None;
+        state.offer = None;
         if let Some(pending) = state.pending.take() {
             state.decisions.insert(
                 pending.id,
@@ -361,9 +370,9 @@ impl PairingManager {
         now: Instant,
     ) -> PairSubmission {
         let mut state = self.lock();
-        prune_session(&mut state, now);
-        let Some(session) = state.session.as_ref() else {
-            return PairSubmission::Rejected("the pairing code expired".to_owned());
+        prune_offer(&mut state, now);
+        let Some(offer) = state.offer.as_ref() else {
+            return PairSubmission::Rejected("the pairing offer expired".to_owned());
         };
         if state.pending.is_some() {
             return PairSubmission::Rejected(
@@ -371,10 +380,20 @@ impl PairingManager {
             );
         }
         let submitted = token.trim();
-        if !constant_time_eq(submitted, &session.token)
-            && !constant_time_eq(submitted, &session.code)
-        {
-            return PairSubmission::Rejected("invalid pairing code".to_owned());
+        let matches =
+            constant_time_eq(submitted, &offer.token) || constant_time_eq(submitted, &offer.code);
+        let expires_at = offer.expires_at;
+        if !matches {
+            // A 6-digit code has only 20 bits; a per-offer budget makes guessing
+            // impractical without a permanent lockout. The next offer resets it.
+            state.offer_attempts += 1;
+            if state.offer_attempts >= MAX_OFFER_ATTEMPTS {
+                state.offer = None;
+                return PairSubmission::Rejected(
+                    "too many incorrect codes; the offer expired".to_owned(),
+                );
+            }
+            return PairSubmission::Rejected("invalid code or token".to_owned());
         }
         let name = client_name.trim();
         if name.is_empty() {
@@ -383,8 +402,8 @@ impl PairingManager {
         if name.chars().count() > 64 {
             return PairSubmission::Rejected("the Client name is too long".to_owned());
         }
+        state.offer_attempts = 0;
         let id = random_hex(16);
-        let expires_at = session.expires_at;
         state.pending = Some(PendingRequest {
             id: id.clone(),
             client_name: name.to_owned(),
@@ -411,7 +430,7 @@ impl PairingManager {
         now: Instant,
     ) -> Result<PairResult, PairingError> {
         let mut state = self.lock();
-        prune_session(&mut state, now);
+        prune_offer(&mut state, now);
         let Some(pending) = state.pending.as_ref() else {
             return Err(PairingError::new(
                 "the pairing request is no longer waiting",
@@ -423,14 +442,14 @@ impl PairingManager {
             ));
         }
         let client_name = pending.client_name.clone();
-        if state.session.is_none() {
+        if state.offer.is_none() {
             state.pending = None;
             state.decisions.insert(
                 pending_id.to_owned(),
-                PairDecision::Denied("the pairing code expired".to_owned()),
+                PairDecision::Denied("the pairing offer expired".to_owned()),
             );
             self.decided.notify_waiters();
-            return Err(PairingError::new("the pairing code expired"));
+            return Err(PairingError::new("the pairing offer expired"));
         }
 
         let secret = random_hex(SECRET_BYTES);
@@ -444,7 +463,7 @@ impl PairingManager {
         if let Err(error) = self.save(&state) {
             state.pairings.pop();
             state.pending = None;
-            state.session = None;
+            state.offer = None;
             state.decisions.insert(
                 pending_id.to_owned(),
                 PairDecision::Denied("the Host could not store the pairing".to_owned()),
@@ -462,7 +481,7 @@ impl PairingManager {
         };
         state.pending = None;
         // The offer is one-time; consume it.
-        state.session = None;
+        state.offer = None;
         state.decisions.insert(
             pending_id.to_owned(),
             PairDecision::Approved(result.clone()),
@@ -487,7 +506,7 @@ impl PairingManager {
         } else {
             reason
         };
-        state.session = None;
+        state.offer = None;
         state.decisions.insert(
             pending_id.to_owned(),
             PairDecision::Denied(reason.to_owned()),
@@ -506,10 +525,30 @@ impl PairingManager {
             state.pending = Some(pending);
             return;
         }
-        state.session = None;
+        state.offer = None;
         state.decisions.insert(
             pending_id.to_owned(),
             PairDecision::Denied(reason.to_owned()),
+        );
+        self.decided.notify_waiters();
+    }
+
+    /// Abandon a waiting request because its connection dropped.
+    ///
+    /// The 120-second offer stays valid so a Client that reconnects can submit
+    /// the same code or token again; only the pending request is cleared.
+    pub fn client_left(&self, pending_id: &str) {
+        let mut state = self.lock();
+        let Some(pending) = state.pending.take() else {
+            return;
+        };
+        if pending.id != pending_id {
+            state.pending = Some(pending);
+            return;
+        }
+        state.decisions.insert(
+            pending_id.to_owned(),
+            PairDecision::Denied("the Client disconnected".to_owned()),
         );
         self.decided.notify_waiters();
     }
@@ -593,6 +632,10 @@ impl PairingManager {
     }
 
     /// Forget a pairing and tell connected Sessions to stop.
+    ///
+    /// The removal is persisted before anyone is disconnected. When the write
+    /// fails the pairing is already gone from memory (so the old secret stays
+    /// blocked for this run) and the error is returned; a retry writes again.
     pub fn revoke(&self, pairing_id: &str) -> Result<bool, PairingError> {
         let mut state = self.lock();
         let before = state.pairings.len();
@@ -600,13 +643,26 @@ impl PairingManager {
             .pairings
             .retain(|pairing| pairing.pairing_id != pairing_id);
         let removed = state.pairings.len() != before;
-        if removed {
-            // End the live Session even if persisting the removal fails; the
-            // in-memory list already blocks the old secret.
-            let _ = self.revocations.send(pairing_id.to_owned());
-            self.save(&state)?;
+        if !removed
+            && !state
+                .unpersisted_revocations
+                .iter()
+                .any(|id| id == pairing_id)
+        {
+            return Ok(false);
         }
-        Ok(removed)
+        if removed
+            && !state
+                .unpersisted_revocations
+                .iter()
+                .any(|id| id == pairing_id)
+        {
+            state.unpersisted_revocations.push(pairing_id.to_owned());
+        }
+        self.save(&state)?;
+        state.unpersisted_revocations.retain(|id| id != pairing_id);
+        let _ = self.revocations.send(pairing_id.to_owned());
+        Ok(true)
     }
 
     /// Every persisted pairing, safe to show in the window.
@@ -636,7 +692,7 @@ impl PairingManager {
         };
         let text = toml::to_string_pretty(&file)
             .map_err(|error| PairingError::new(format!("could not encode pairings: {error}")))?;
-        write_private_file(path, text.as_bytes()).map_err(|error| {
+        crate::store::write_private_atomic(path, text.as_bytes()).map_err(|error| {
             PairingError::new(format!(
                 "could not write the pairing store {}: {error}",
                 path.display()
@@ -649,19 +705,19 @@ impl PairingManager {
     }
 }
 
-fn prune_session(state: &mut State, now: Instant) {
+fn prune_offer(state: &mut State, now: Instant) {
     let expired = state
-        .session
+        .offer
         .as_ref()
-        .is_some_and(|session| now >= session.expires_at);
+        .is_some_and(|offer| now >= offer.expires_at);
     if !expired {
         return;
     }
-    state.session = None;
+    state.offer = None;
     if let Some(pending) = state.pending.take() {
         state.decisions.insert(
             pending.id,
-            PairDecision::Denied("the pairing code expired".to_owned()),
+            PairDecision::Denied("the pairing offer expired".to_owned()),
         );
     }
 }
@@ -734,6 +790,20 @@ pub fn from_input_capabilities(capabilities: Capabilities) -> Vec<Capability> {
     advertised
 }
 
+/// Capabilities a Pairing requested that the backend can actually inject.
+///
+/// A stored Pairing may be older than the current backend (a mouse-only Host
+/// must never be asked for keys or media), so every grant is narrowed here.
+pub fn intersect_capabilities(granted: &[Capability], backend: &[Capability]) -> Vec<Capability> {
+    dedupe(
+        granted
+            .iter()
+            .copied()
+            .filter(|capability| backend.contains(capability))
+            .collect(),
+    )
+}
+
 fn blocked_for(
     attempts: &mut HashMap<IpAddr, Attempts>,
     remote: IpAddr,
@@ -779,86 +849,6 @@ fn record_failure(
     let wait = Duration::from_secs(1u64 << exponent).min(MAX_BACKOFF);
     record.blocked_until = Some(now + wait);
     Some(wait)
-}
-
-/// Write a file whose contents must stay private (`0600` on Unix).
-///
-/// The bytes go to a sibling temporary file first and are published with a
-/// hard link on Unix or a rename on Windows, so a crash never leaves a
-/// half-written store and an existing file is only replaced deliberately.
-fn write_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-    let temporary = path.with_file_name(format!(
-        "{}.tmp.{}",
-        path.file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "pairings.toml".to_owned()),
-        std::process::id()
-    ));
-
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = match options.open(&temporary) {
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            fs::remove_file(&temporary)?;
-            options.open(&temporary)?
-        }
-        result => result?,
-    };
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    }
-
-    #[cfg(not(windows))]
-    let published = fs::rename(&temporary, path);
-    #[cfg(windows)]
-    let published = replace_on_windows(&temporary, path);
-
-    if let Err(error) = published {
-        let _ = fs::remove_file(&temporary);
-        return Err(error);
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn replace_on_windows(temporary: &Path, destination: &Path) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-
-    use windows_sys::Win32::Storage::FileSystem::{
-        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-    };
-
-    fn wide(path: &Path) -> Vec<u16> {
-        path.as_os_str().encode_wide().chain(Some(0)).collect()
-    }
-
-    let source = wide(temporary);
-    let target = wide(destination);
-    // SAFETY: both pointers are NUL-terminated UTF-16 strings that live for
-    // the duration of the call.
-    let replaced = unsafe {
-        MoveFileExW(
-            source.as_ptr(),
-            target.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if replaced == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
 }
 
 /// A best-effort LAN address for the manual-path instructions.
@@ -908,6 +898,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::*;
+    use crate::test_support::hmac_hex;
 
     static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
 
@@ -951,21 +942,14 @@ mod tests {
         "192.168.1.50".parse().expect("test address")
     }
 
-    fn hmac_hex(secret_hex: &str, nonce: &str) -> String {
-        let secret = hex::decode(secret_hex).expect("hex secret");
-        let mut mac = Hmac::<Sha256>::new_from_slice(&secret).expect("HMAC key");
-        mac.update(nonce.as_bytes());
-        hex::encode(mac.finalize().into_bytes())
-    }
-
     fn pair_once(
         manager: &PairingManager,
         now: Instant,
         capabilities: Vec<Capability>,
     ) -> PairResult {
-        let session = manager.start_pairing(now);
+        let offer = manager.start_pairing(now);
         let PairSubmission::Pending { id, .. } =
-            manager.submit_pair(&session.code, "Pixel", remote(), now)
+            manager.submit_pair(&offer.code, "Pixel", remote(), now)
         else {
             panic!("the code was accepted");
         };
@@ -978,34 +962,34 @@ mod tests {
     fn an_offer_has_a_long_token_a_six_digit_code_and_the_qr_fields() {
         let manager = manager();
         let now = Instant::now();
-        let session = manager.start_pairing(now);
+        let offer = manager.start_pairing(now);
 
-        assert_eq!(session.token.len(), 32, "16 random bytes as hex");
-        assert_eq!(session.code.len(), 6);
+        assert_eq!(offer.token.len(), 32, "16 random bytes as hex");
+        assert_eq!(offer.code.len(), 6);
         assert!(
-            session
+            offer
                 .code
                 .chars()
                 .all(|character| character.is_ascii_digit())
         );
-        assert_eq!(session.remaining_secs(now), 120);
-        assert_eq!(session.code_display().len(), 7);
-        assert!(session.uri.starts_with("wandpad://pair?"));
-        assert!(session.uri.contains("host=192.168.1.10"));
-        assert!(session.uri.contains("port=17321"));
-        assert!(session.uri.contains("fp=AABBCC"));
-        assert!(session.uri.contains(&format!("token={}", session.token)));
-        assert!(session.uri.contains("name=desk"));
+        assert_eq!(offer.remaining_secs(now), 120);
+        assert_eq!(offer.code_display().len(), 7);
+        assert!(offer.uri.starts_with("wandpad://pair?"));
+        assert!(offer.uri.contains("host=192.168.1.10"));
+        assert!(offer.uri.contains("port=17321"));
+        assert!(offer.uri.contains("fp=AABBCC"));
+        assert!(offer.uri.contains(&format!("token={}", offer.token)));
+        assert!(offer.uri.contains("name=desk"));
     }
 
     #[test]
     fn an_expired_offer_is_rejected_and_cleared() {
         let manager = manager();
         let now = Instant::now();
-        let session = manager.start_pairing(now);
+        let offer = manager.start_pairing(now);
 
         assert!(manager.current_pairing(now + TOKEN_TTL).is_none());
-        let submission = manager.submit_pair(&session.code, "Pixel", remote(), now + TOKEN_TTL);
+        let submission = manager.submit_pair(&offer.code, "Pixel", remote(), now + TOKEN_TTL);
         assert!(
             matches!(submission, PairSubmission::Rejected(reason) if reason.contains("expired"))
         );
@@ -1015,7 +999,7 @@ mod tests {
     fn only_the_matching_token_or_code_is_accepted() {
         let manager = manager();
         let now = Instant::now();
-        let session = manager.start_pairing(now);
+        let offer = manager.start_pairing(now);
 
         assert!(matches!(
             manager.submit_pair("000000", "Pixel", remote(), now),
@@ -1023,7 +1007,7 @@ mod tests {
         ));
         assert!(manager.pending().is_none());
         assert!(matches!(
-            manager.submit_pair(&session.token, "Pixel", remote(), now),
+            manager.submit_pair(&offer.token, "Pixel", remote(), now),
             PairSubmission::Pending { .. }
         ));
     }
@@ -1032,13 +1016,13 @@ mod tests {
     fn one_request_at_a_time_is_reported_clearly() {
         let manager = manager();
         let now = Instant::now();
-        let session = manager.start_pairing(now);
+        let offer = manager.start_pairing(now);
         assert!(matches!(
-            manager.submit_pair(&session.code, "Pixel", remote(), now),
+            manager.submit_pair(&offer.code, "Pixel", remote(), now),
             PairSubmission::Pending { .. }
         ));
 
-        let second = manager.submit_pair(&session.code, "Other", remote(), now);
+        let second = manager.submit_pair(&offer.code, "Other", remote(), now);
         assert!(
             matches!(&second, PairSubmission::Rejected(reason) if reason.contains("waiting")),
             "{second:?}"
@@ -1050,9 +1034,9 @@ mod tests {
         let dir = TempDir::new();
         let manager = PairingManager::load(dir.file(), advertisement()).expect("load");
         let now = Instant::now();
-        let session = manager.start_pairing(now);
+        let offer = manager.start_pairing(now);
         let PairSubmission::Pending { id, .. } =
-            manager.submit_pair(&session.code, "Pixel", remote(), now)
+            manager.submit_pair(&offer.code, "Pixel", remote(), now)
         else {
             panic!("pending");
         };
@@ -1062,7 +1046,7 @@ mod tests {
         assert!(!dir.file().exists());
         assert!(manager.current_pairing(now).is_none());
         assert!(matches!(
-            manager.submit_pair(&session.code, "Pixel", remote(), now),
+            manager.submit_pair(&offer.code, "Pixel", remote(), now),
             PairSubmission::Rejected(_)
         ));
     }
@@ -1249,5 +1233,162 @@ mod tests {
         manager.start_pairing(now);
         let decision = manager.lock().decisions.get(&id).cloned();
         assert!(matches!(decision, Some(PairDecision::Denied(_))));
+    }
+
+    fn wrong_code(offer: &PairingOffer) -> &'static str {
+        if offer.code == "000000" {
+            "111111"
+        } else {
+            "000000"
+        }
+    }
+
+    #[test]
+    fn five_wrong_codes_expire_the_offer() {
+        let manager = manager();
+        let now = Instant::now();
+        let offer = manager.start_pairing(now);
+
+        for attempt in 1..MAX_OFFER_ATTEMPTS {
+            assert!(
+                matches!(
+                    manager.submit_pair(wrong_code(&offer), "Pixel", remote(), now),
+                    PairSubmission::Rejected(_)
+                ),
+                "attempt {attempt} is rejected but keeps the offer"
+            );
+            assert!(manager.current_pairing(now).is_some());
+        }
+        assert!(matches!(
+            manager.submit_pair(wrong_code(&offer), "Pixel", remote(), now),
+            PairSubmission::Rejected(_)
+        ));
+        assert!(
+            manager.current_pairing(now).is_none(),
+            "the fifth wrong code expires the offer"
+        );
+        assert!(matches!(
+            manager.submit_pair(&offer.code, "Pixel", remote(), now),
+            PairSubmission::Rejected(_)
+        ));
+    }
+
+    #[test]
+    fn a_correct_code_after_four_wrong_ones_still_pairs() {
+        let manager = manager();
+        let now = Instant::now();
+        let offer = manager.start_pairing(now);
+
+        for _ in 0..4 {
+            assert!(matches!(
+                manager.submit_pair(wrong_code(&offer), "Pixel", remote(), now),
+                PairSubmission::Rejected(_)
+            ));
+        }
+
+        assert!(matches!(
+            manager.submit_pair(&offer.code, "Pixel", remote(), now),
+            PairSubmission::Pending { .. }
+        ));
+    }
+
+    #[test]
+    fn a_new_offer_resets_the_attempt_budget() {
+        let manager = manager();
+        let now = Instant::now();
+        let first = manager.start_pairing(now);
+        for _ in 0..4 {
+            manager.submit_pair(wrong_code(&first), "Pixel", remote(), now);
+        }
+
+        let second = manager.start_pairing(now);
+
+        assert!(matches!(
+            manager.submit_pair(&second.code, "Pixel", remote(), now),
+            PairSubmission::Pending { .. }
+        ));
+    }
+
+    #[test]
+    fn an_approval_after_sixty_seconds_still_succeeds() {
+        let manager = manager();
+        let now = Instant::now();
+        let offer = manager.start_pairing(now);
+        let PairSubmission::Pending { id, .. } =
+            manager.submit_pair(&offer.code, "Pixel", remote(), now)
+        else {
+            panic!("pending");
+        };
+
+        let result = manager
+            .approve(&id, vec![Capability::Mouse], now + Duration::from_secs(60))
+            .expect("the 120-second offer is still valid after 60 s");
+
+        assert!(result.ok);
+    }
+
+    #[test]
+    fn a_client_that_drops_while_waiting_can_retry_the_same_offer() {
+        let manager = manager();
+        let now = Instant::now();
+        let offer = manager.start_pairing(now);
+        let PairSubmission::Pending { id, .. } =
+            manager.submit_pair(&offer.code, "Pixel", remote(), now)
+        else {
+            panic!("pending");
+        };
+
+        manager.client_left(&id);
+
+        assert!(
+            manager.current_pairing(now).is_some(),
+            "a dropped connection must not consume the offer"
+        );
+        assert!(manager.pending().is_none());
+        assert!(matches!(
+            manager.submit_pair(&offer.code, "Pixel", remote(), now),
+            PairSubmission::Pending { .. }
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_revocation_save_keeps_the_pairing_blocked_and_can_be_retried() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new();
+        let manager = PairingManager::load(dir.file(), advertisement()).expect("load");
+        let now = Instant::now();
+        let result = pair_once(&manager, now, vec![Capability::Mouse]);
+        let pairing_id = result.pairing_id.clone().expect("id");
+        let secret = result.secret.expect("secret");
+
+        // Make the directory read-only so the atomic replace cannot create a
+        // temporary file.
+        fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o500))
+            .expect("make the store directory read-only");
+        let failure = manager.revoke(&pairing_id);
+        fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o700))
+            .expect("restore the store directory");
+
+        assert!(failure.is_err(), "a failed save is not reported as success");
+        assert!(
+            manager.pairings().is_empty(),
+            "the secret is blocked in memory"
+        );
+        let nonce = fresh_nonce();
+        let mac = hmac_hex(&secret, &nonce);
+        assert!(matches!(
+            manager.authenticate(&pairing_id, &mac, &nonce, remote(), now),
+            AuthOutcome::Denied { .. }
+        ));
+
+        // The pairing is still in the file, so the retry writes the removal.
+        assert!(manager.revoke(&pairing_id).expect("retry"));
+        let reloaded = PairingManager::load(dir.file(), advertisement()).expect("reload");
+        assert!(
+            reloaded.pairings().is_empty(),
+            "the retry persists the removal"
+        );
     }
 }

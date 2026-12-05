@@ -11,7 +11,10 @@ sealed interface SessionState {
         val version: String,
         val textFull: Boolean,
         val rttMs: Long? = null,
-        /** Capabilities of the Host's backend, from `hello_ok`. */
+        /**
+         * Capabilities the Host's backend and this Pairing both allow, from
+         * `auth_ok` (narrowed from the informational `hello_ok`).
+         */
         val capabilities: Set<Capability> = emptySet(),
     ) : SessionState
 
