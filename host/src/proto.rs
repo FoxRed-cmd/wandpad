@@ -79,6 +79,17 @@ pub enum Capability {
     Media,
 }
 
+impl Capability {
+    /// The lower-case name shown in the Host window.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Mouse => "mouse",
+            Self::Keyboard => "keyboard",
+            Self::Media => "media",
+        }
+    }
+}
+
 /// Mouse buttons understood by the `button` Command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
