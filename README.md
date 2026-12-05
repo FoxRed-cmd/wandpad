@@ -4,8 +4,56 @@ Turn an Android phone into a wireless touchpad, keyboard and media remote for a 
 
 Host runs on Windows and Linux; Client is a native Android app. Pair once by scanning a QR from the Host window, then reconnect automatically. Control stays on the LAN: no cloud, no account, no telemetry.
 
-**Status:** design stage. The implementation has not started. The full design is in [docs/spec.md](docs/spec.md), vocabulary in [GLOSSARY.md](GLOSSARY.md), decisions in [docs/adr/](docs/adr/).
+**Status:** walking skeleton. The CLI, the Client shell, the shared protocol fixtures and CI exist; networking, input and the real UI arrive in later slices.
 
-Planned platform support: Windows 10/11; Linux Wayland (GNOME, KDE, wlroots) and X11; Android 8.0+.
+The full design is in [docs/spec.md](docs/spec.md), vocabulary in [GLOSSARY.md](GLOSSARY.md), decisions in [docs/adr/](docs/adr/).
 
-License: MIT OR Apache-2.0.
+## Repository layout
+
+```
+host/        Rust crate: the Host
+client/      Android Gradle project: the Client
+protocol/    shared JSON fixtures used by both sides' tests
+docs/        spec, ADRs and agent notes
+```
+
+## Prerequisites
+
+- [rustup](https://rustup.rs). The pinned toolchain in `rust-toolchain.toml` is installed automatically on the first `cargo` command.
+- JDK 21 (for example Temurin) for Gradle and the Android build.
+- Android SDK with platform 36 and build-tools 36.0.0. Point `ANDROID_HOME` at it, or create the ignored `client/local.properties` with `sdk.dir=/path/to/android-sdk`.
+
+No global Gradle install is needed: use the checked-in wrapper.
+
+## Build and test the Host
+
+Run from the repository root:
+
+```sh
+cargo run -p wandpad -- --version   # prints "wandpad 0.1.0"
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+## Build and test the Client
+
+```sh
+cd client
+./gradlew assembleDebug
+./gradlew test
+./gradlew lint
+```
+
+The unit tests read the shared fixtures from `protocol/fixtures`; Gradle passes their location to the tests, so no extra setup is needed.
+
+## CI
+
+`.github/workflows/ci.yml` runs on every push to `main` and every pull request:
+
+- Host: `cargo fmt --check`, clippy with warnings denied and tests, on Linux and Windows.
+- Client: `assembleDebug`, unit tests and lint with JDK 21.
+
+## License
+
+MIT OR Apache-2.0.

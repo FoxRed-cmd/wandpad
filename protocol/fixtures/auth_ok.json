@@ -1,0 +1,6 @@
+{
+  "t": "auth_ok",
+  "host_name": "desk",
+  "text_full": true,
+  "capabilities": ["mouse", "keyboard", "media"]
+}

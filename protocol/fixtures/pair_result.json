@@ -1,0 +1,7 @@
+{
+  "t": "pair_result",
+  "ok": true,
+  "pairing_id": "3d1c8f5e-2b7a-4c96-8f10-5a6d9e2b7c41",
+  "secret": "u1H2j3K4l5M6n7O8p9Q0r1S2t3U4v5W6x7Y8z9A0b1C2d3E4f5G6h7I8j9K0l",
+  "capabilities": ["mouse", "keyboard", "media"]
+}
