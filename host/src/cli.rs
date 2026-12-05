@@ -5,7 +5,7 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 
 use crate::config::Config;
-use crate::input::{FakeBackend, InputBackend};
+use crate::input::{BackendChoice, BackendKind, InputBackend, choose};
 use crate::net::Server;
 use crate::session::SessionConfig;
 use crate::single_instance::{
@@ -24,6 +24,10 @@ pub struct Cli {
     #[arg(long)]
     pub port: Option<u16>,
 
+    /// Input backend: auto picks the platform backend or the fake one.
+    #[arg(long, value_enum, default_value_t = BackendChoice::Auto)]
+    pub input: BackendChoice,
+
     #[command(subcommand)]
     pub command: Option<Command>,
 }
@@ -40,7 +44,7 @@ pub fn run() -> ExitCode {
 
     match cli.command {
         Some(Command::Status) => status(),
-        None => host(cli.port),
+        None => host(cli.port, cli.input),
     }
 }
 
@@ -53,7 +57,19 @@ fn status() -> ExitCode {
 }
 
 /// Start the Host, or ask the one that already owns this user's lock to show.
-fn host(port_override: Option<u16>) -> ExitCode {
+fn host(port_override: Option<u16>, input: BackendChoice) -> ExitCode {
+    let selection = match choose(input) {
+        Ok(selection) => selection,
+        Err(error) => {
+            eprintln!("wandpad: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    for warning in &selection.warnings {
+        eprintln!("wandpad: warning: {warning}");
+    }
+    println!("wandpad: input backend: {}", describe(selection.kind));
+
     let control = Control::new();
     let _lock = match claim_instance() {
         Ok(Some(lock)) => lock,
@@ -88,7 +104,7 @@ fn host(port_override: Option<u16>) -> ExitCode {
         }
     };
 
-    let (server, address) = match bind_listener(&runtime, port, &status) {
+    let (server, address) = match bind_listener(&runtime, port, &status, selection.backend) {
         Ok(bound) => bound,
         Err(error) => {
             eprintln!("wandpad: {error}");
@@ -129,6 +145,14 @@ fn host(port_override: Option<u16>) -> ExitCode {
     }
 }
 
+fn describe(kind: BackendKind) -> &'static str {
+    match kind {
+        BackendKind::Fake => "fake (Commands are recorded, not injected)",
+        BackendKind::X11 => "X11 XTest",
+        BackendKind::Windows => "Windows SendInput",
+    }
+}
+
 /// Take the one Host lock for this user, or ask the current owner to show.
 fn claim_instance() -> std::io::Result<Option<InstanceLock>> {
     let Some(lock) = single_instance::acquire_instance_lock()? else {
@@ -166,8 +190,8 @@ fn bind_listener(
     runtime: &tokio::runtime::Runtime,
     port: u16,
     status: &StatusHandle,
+    backend: Arc<dyn InputBackend>,
 ) -> Result<(Server, std::net::SocketAddr), String> {
-    let backend: Arc<dyn InputBackend> = Arc::new(FakeBackend::null());
     let session_config = SessionConfig::default();
     let server = runtime
         .block_on(Server::bind_with_status(
@@ -226,6 +250,7 @@ mod tests {
     fn no_arguments_is_valid_and_uses_the_saved_port() {
         let cli = Cli::try_parse_from(["wandpad"]).expect("the default invocation parses");
         assert_eq!(cli.port, None);
+        assert_eq!(cli.input, BackendChoice::Auto);
         assert!(cli.command.is_none());
     }
 
@@ -258,5 +283,24 @@ mod tests {
             "the saved config keeps its own port"
         );
         assert_eq!(effective_port(&config, None), DEFAULT_PORT);
+    }
+
+    #[test]
+    fn the_input_backend_can_be_overridden() {
+        for (name, expected) in [
+            ("fake", BackendChoice::Fake),
+            ("x11", BackendChoice::X11),
+            ("windows", BackendChoice::Windows),
+            ("auto", BackendChoice::Auto),
+        ] {
+            let cli =
+                Cli::try_parse_from(["wandpad", "--input", name]).expect("the override parses");
+            assert_eq!(cli.input, expected);
+        }
+    }
+
+    #[test]
+    fn an_unknown_input_backend_is_rejected() {
+        assert!(Cli::try_parse_from(["wandpad", "--input", "wayland"]).is_err());
     }
 }

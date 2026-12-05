@@ -22,7 +22,8 @@ use tokio::time::MissedTickBehavior;
 use tungstenite::error::Error as TungsteniteError;
 
 use crate::config::DEFAULT_PORT;
-use crate::input::{self, FakeBackend, InputBackend};
+use crate::input::{self, InputBackend};
+use crate::latency::LatencyRecorder;
 use crate::proto::{self, error_code};
 use crate::session::{CommandQueueHandle, Session, SessionConfig, Step};
 use crate::status::StatusHandle;
@@ -180,7 +181,12 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
     let mut active: Option<ActiveSession> = None;
     let mut session = Session::new(state.config.clone(), Instant::now());
     let commands = session.commands();
-    let worker = tokio::spawn(inject_commands(commands.clone(), state.backend.clone()));
+    let latency = Arc::new(LatencyRecorder::new());
+    let worker = tokio::spawn(inject_commands(
+        commands.clone(),
+        state.backend.clone(),
+        latency.clone(),
+    ));
     let mut disconnect = state.disconnect.subscribe();
 
     let mut heartbeat = tokio::time::interval(state.config.heartbeat_interval);
@@ -270,6 +276,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
     }
     commands.close();
     let _ = worker.await;
+    log_latency(&latency);
 
     if let Some(terminal) = terminal {
         let _ = socket
@@ -331,16 +338,27 @@ fn is_capacity_error(error: &axum::Error) -> bool {
 ///
 /// Injection runs on the blocking pool because real platform backends make
 /// blocking OS calls.
-async fn inject_commands(commands: CommandQueueHandle, backend: Arc<dyn InputBackend>) {
+async fn inject_commands(
+    commands: CommandQueueHandle,
+    backend: Arc<dyn InputBackend>,
+    latency: Arc<LatencyRecorder>,
+) {
     loop {
         commands.wait_for_work().await;
-        let batch = commands.drain();
+        let batch = commands.drain_timed();
         let had_work = !batch.is_empty();
         if had_work {
             let backend = backend.clone();
+            let latency = latency.clone();
             let _ = tokio::task::spawn_blocking(move || {
-                for command in &batch {
-                    let _ = input::apply(backend.as_ref(), command);
+                for timed in &batch {
+                    // Only a realized Command is a real command-to-inject
+                    // sample. A backend that refuses the Command (for example
+                    // a mouse-only M0 backend receiving `key`) never injected
+                    // anything, so it must not improve the percentiles.
+                    if input::apply(backend.as_ref(), &timed.command).is_ok() {
+                        latency.record(timed.received.elapsed());
+                    }
                 }
             })
             .await;
@@ -348,6 +366,19 @@ async fn inject_commands(commands: CommandQueueHandle, backend: Arc<dyn InputBac
         if commands.is_closed() && !had_work {
             break;
         }
+    }
+}
+
+/// Report the Session's command-to-inject distribution on the Host console.
+fn log_latency(latency: &LatencyRecorder) {
+    match latency.snapshot() {
+        Some(snapshot) => println!(
+            "session ended: {} Commands, command-to-inject p50 {:.2} ms, p95 {:.2} ms",
+            snapshot.samples,
+            snapshot.p50.as_secs_f64() * 1_000.0,
+            snapshot.p95.as_secs_f64() * 1_000.0,
+        ),
+        None => println!("session ended: no Commands injected"),
     }
 }
 
@@ -359,8 +390,7 @@ fn close_message(code: u16, reason: &str) -> WsMessage {
 }
 
 /// Serve the Host on `port` until Ctrl-C.
-pub async fn serve_forever(port: u16) -> io::Result<()> {
-    let backend: Arc<dyn InputBackend> = Arc::new(FakeBackend::null());
+pub async fn serve_forever(port: u16, backend: Arc<dyn InputBackend>) -> io::Result<()> {
     let server = Server::bind(("0.0.0.0", port), backend, SessionConfig::default()).await?;
     let address = server.local_addr()?;
 
@@ -374,4 +404,86 @@ pub async fn serve_forever(port: u16) -> io::Result<()> {
             let _ = tokio::signal::ctrl_c().await;
         })
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::input::{Capabilities, Command, FakeBackend, InputError, InputResult};
+    use crate::proto::{MediaAction, MouseButton};
+    use crate::session::Session;
+
+    /// A backend that refuses every Command, like a mouse-only M0 backend
+    /// receiving `key`/`text`/`media`.
+    #[derive(Debug)]
+    struct RefusingBackend;
+
+    impl InputBackend for RefusingBackend {
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::NONE
+        }
+
+        fn move_pointer(&self, _dx: f64, _dy: f64) -> InputResult {
+            Err(InputError::new("refused"))
+        }
+
+        fn button(&self, _button: MouseButton, _down: bool) -> InputResult {
+            Err(InputError::new("refused"))
+        }
+
+        fn scroll(&self, _dx: f64, _dy: f64, _finish: bool) -> InputResult {
+            Err(InputError::new("refused"))
+        }
+
+        fn key(&self, _code: u32, _down: bool) -> InputResult {
+            Err(InputError::new("refused"))
+        }
+
+        fn text(&self, _text: &str) -> InputResult {
+            Err(InputError::new("refused"))
+        }
+
+        fn media(&self, _action: MediaAction) -> InputResult {
+            Err(InputError::new("refused"))
+        }
+    }
+
+    fn queue_with(command: Command) -> CommandQueueHandle {
+        let session = Session::new(SessionConfig::default(), Instant::now());
+        let queue = session.commands();
+        queue.push(command);
+        queue.close();
+        queue
+    }
+
+    #[tokio::test]
+    async fn a_refused_apply_is_not_recorded_as_latency() {
+        let latency = Arc::new(LatencyRecorder::new());
+
+        inject_commands(
+            queue_with(Command::Move { dx: 1.0, dy: 0.0 }),
+            Arc::new(RefusingBackend),
+            latency.clone(),
+        )
+        .await;
+
+        assert!(
+            latency.snapshot().is_none(),
+            "a refused Command injected nothing and needs no latency sample"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_applied_command_is_recorded_once() {
+        let latency = Arc::new(LatencyRecorder::new());
+
+        inject_commands(
+            queue_with(Command::Move { dx: 1.0, dy: 0.0 }),
+            Arc::new(FakeBackend::new()),
+            latency.clone(),
+        )
+        .await;
+
+        assert_eq!(latency.snapshot().expect("one sample").samples, 1);
+    }
 }
