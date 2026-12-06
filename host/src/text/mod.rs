@@ -45,6 +45,10 @@ pub use controller::{
 };
 pub use keysym::keysym;
 pub use policy::{Event, GrantPolicy, Snapshot, TextState};
+#[cfg(target_os = "linux")]
+use std::sync::Arc;
+#[cfg(target_os = "linux")]
+use std::time::Duration;
 pub use token::{TOKEN_FILE_NAME, TokenError, TokenStore};
 
 /// Start the portal worker on a GNOME/KDE Wayland Host.
@@ -99,18 +103,34 @@ pub fn clipboard_route() -> ClipboardRoute {
     }
 }
 
+/// How often a lost clipboard route re-probes data-control.
+#[cfg(target_os = "linux")]
+pub(crate) const CLIPBOARD_REPROBE_INTERVAL: Duration = Duration::from_secs(5);
+
 /// Start the wlroots clipboard text path on a Linux Host.
 ///
-/// Returns no injector on non-Linux targets, so the caller publishes the
-/// layout-only state instead of claiming full text.
+/// Besides the injector, this starts two maintenance tasks:
+///
+/// - the logind lock watch, because the clipboard route has no portal worker
+///   to receive lock events;
+/// - a bounded re-probe of data-control while the route is lost, so a Sway
+///   reload restores full text instead of leaving it false forever.
 #[cfg(target_os = "linux")]
 pub fn start_clipboard(
+    runtime: &tokio::runtime::Handle,
     status: crate::status::StatusHandle,
-    backend: std::sync::Arc<dyn crate::input::InputBackend>,
-) -> (
-    TextController,
-    Option<std::sync::Arc<dyn crate::input::TextInjector>>,
-) {
+    backend: Arc<dyn crate::input::InputBackend>,
+) -> (TextController, Option<Arc<dyn crate::input::TextInjector>>) {
+    start_clipboard_with_lock(runtime, status, backend, Some(Box::new(lock::LogindLock)))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn start_clipboard_with_lock(
+    runtime: &tokio::runtime::Handle,
+    status: crate::status::StatusHandle,
+    backend: Arc<dyn crate::input::InputBackend>,
+    lock: Option<Box<dyn LockProbe>>,
+) -> (TextController, Option<Arc<dyn crate::input::TextInjector>>) {
     let controller = TextController::clipboard(status);
     let injector = ClipboardInjector::new(
         controller.clone(),
@@ -118,27 +138,44 @@ pub fn start_clipboard(
         backend,
         PASTE_RESTORE_DELAY,
     );
+    if let Some(probe) = lock {
+        runtime.spawn(controller::poll_lock_apply(probe, controller.clone()));
+    }
+    runtime.spawn(watch_clipboard(
+        controller.clone(),
+        CLIPBOARD_REPROBE_INTERVAL,
+        clipboard::data_control_available,
+    ));
     (
         controller,
-        Some(std::sync::Arc::new(injector) as std::sync::Arc<dyn crate::input::TextInjector>),
+        Some(Arc::new(injector) as Arc<dyn crate::input::TextInjector>),
     )
 }
 
-#[cfg(not(target_os = "linux"))]
-pub fn start_clipboard(
-    status: crate::status::StatusHandle,
-    _backend: std::sync::Arc<dyn crate::input::InputBackend>,
-) -> (
-    TextController,
-    Option<std::sync::Arc<dyn crate::input::TextInjector>>,
-) {
-    (
-        TextController::without_portal(
-            status,
-            "the wlroots clipboard text path is only available on Linux",
-        ),
-        None,
-    )
+/// Re-probe data-control on a bounded interval, but only while the clipboard
+/// route is actually lost.
+///
+/// The probe runs on this maintenance task, not on the ordered injection
+/// worker, so it never delays a Command. A successful probe transitions the
+/// policy back to [`TextState::Clipboard`].
+#[cfg(target_os = "linux")]
+async fn watch_clipboard<F>(controller: TextController, interval: Duration, probe: F)
+where
+    F: Fn() -> bool + Send + 'static,
+{
+    let mut ticker = tokio::time::interval(interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // The first tick is immediate; wait one interval before the first probe.
+    ticker.tick().await;
+    loop {
+        ticker.tick().await;
+        if controller.is_clipboard_lost() && probe() {
+            eprintln!(
+                "wandpad: wlroots data-control is usable again; restoring the clipboard text path"
+            );
+            controller.clipboard_ready();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -152,5 +189,44 @@ mod tests {
         assert_eq!(TOKEN_FILE_NAME, "text-restore-token");
         let expected = crate::config::config_dir().join(TOKEN_FILE_NAME);
         assert_eq!(TokenStore::in_config_dir().path(), expected);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_lost_clipboard_recovers_when_data_control_comes_back() {
+        use crate::input::TextInjector;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let status = crate::status::StatusHandle::new(17321);
+        let controller = TextController::clipboard(status.clone());
+        controller.clipboard_lost("the compositor restarted");
+        assert!(!controller.is_full_text());
+        assert!(controller.is_clipboard_lost());
+
+        let available = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&available);
+        let task = tokio::spawn(watch_clipboard(
+            controller.clone(),
+            Duration::from_millis(2),
+            move || flag.load(Ordering::SeqCst),
+        ));
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            !controller.is_full_text(),
+            "a failed re-probe must leave the fallback in place"
+        );
+
+        available.store(true, Ordering::SeqCst);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !controller.is_full_text() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the clipboard route did not recover"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert_eq!(status.snapshot().text_state, TextState::Clipboard);
+        task.abort();
     }
 }

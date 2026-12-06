@@ -231,12 +231,13 @@ fn text_path(
     wayland: crate::text::ClipboardRoute,
 ) -> TextPath {
     match kind {
-        BackendKind::Uinput if capabilities.keyboard => match wayland {
+        // The uinput backend always advertises `keyboard` (it creates a
+        // virtual keyboard), so there is no mouse-only uinput case.
+        BackendKind::Uinput => match wayland {
             crate::text::ClipboardRoute::Clipboard => TextPath::Clipboard,
             crate::text::ClipboardRoute::Portal => TextPath::Portal,
             crate::text::ClipboardRoute::LayoutOnly => TextPath::Unavailable,
         },
-        BackendKind::Uinput => TextPath::Unavailable,
         BackendKind::X11 | BackendKind::Windows if capabilities.keyboard => TextPath::Native,
         BackendKind::X11 | BackendKind::Windows | BackendKind::Fake => TextPath::Unavailable,
     }
@@ -249,13 +250,26 @@ fn text_controller(
     capabilities: Capabilities,
     backend: Arc<dyn InputBackend>,
 ) -> (TextController, Option<Arc<dyn TextInjector>>) {
+    // The Linux clipboard arm consumes the backend; no other non-Linux arm
+    // needs it.
+    #[cfg(not(target_os = "linux"))]
+    let _ = &backend;
     let wayland = if kind == BackendKind::Uinput {
         crate::text::clipboard_route()
     } else {
         crate::text::ClipboardRoute::Portal
     };
     match text_path(kind, capabilities, wayland) {
-        TextPath::Clipboard => crate::text::start_clipboard(status, backend),
+        #[cfg(target_os = "linux")]
+        TextPath::Clipboard => crate::text::start_clipboard(runtime.handle(), status, backend),
+        #[cfg(not(target_os = "linux"))]
+        TextPath::Clipboard => (
+            TextController::without_portal(
+                status,
+                "the wlroots clipboard text path is only available on Linux",
+            ),
+            None,
+        ),
         TextPath::Portal => {
             let controller =
                 crate::text::start_wayland(runtime.handle(), status, TokenStore::in_config_dir());
@@ -510,14 +524,8 @@ mod tests {
             ),
             TextPath::Unavailable
         );
-        assert_eq!(
-            text_path(
-                BackendKind::Uinput,
-                Capabilities::MOUSE_ONLY,
-                ClipboardRoute::Clipboard
-            ),
-            TextPath::Unavailable
-        );
+        // The uinput backend always reports `keyboard`, so a mouse-only
+        // uinput case does not exist.
     }
 
     #[test]

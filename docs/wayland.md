@@ -164,36 +164,57 @@ because a `text` Command would be rejected as `capability_denied`.
 
 ### wlroots clipboard (Sway, Hyprland)
 
-Sway, Hyprland and other wlroots-like compositors implement `wlr-data-control`
-or `ext-data-control`, so a window-less process can own the clipboard. On
-those desktops the Host:
+Sway, Hyprland and other wlroots-like compositors are expected to implement
+`wlr-data-control` or `ext-data-control`, so a window-less process can own the
+clipboard. This is the intended mechanism, like the native X11/Windows text
+path in #11: it is automated with a fake clipboard, but **not verified on a
+real compositor** here (this machine runs GNOME, which has no data-control).
+On those desktops the Host:
 
-1. reads the current clipboard text, if it can, so it can restore it later;
+1. reads the current text selection, if it can, so it can restore it later;
 2. writes the whole `text` Command to the clipboard with `wl-clipboard-rs`;
 3. injects Ctrl+V through the existing uinput keyboard — Ctrl down, V down,
-   V up, Ctrl up — as evdev keycodes, so the active RU/EN layout does not
-   matter;
+   V up, Ctrl up — as the evdev positions 29 and 47;
 4. waits 150 ms for the focused application to fetch the selection;
-5. restores the previous text, or clears the clipboard if it held no text. A
-   selection that could not be read is left as the pasted text rather than
-   overwritten with a guess.
+5. restores the previous text, or clears the clipboard if it was empty. A
+   selection with no text MIME (an image, a file list) or one that could not
+   be read is left as the pasted text rather than cleared: the Host never
+   captured it, so it does not write a guess back.
+
+The Ctrl+V keycodes are physical positions, so RU/EN and other layouts that
+keep the QWERTY letter positions work without detection. A remapped layout
+such as Dvorak moves the logical V to another key; Wandpad does not detect
+layouts, so Ctrl+V can press the wrong letter there. Only a valid UTF-8
+selection is restored; invalid bytes are treated as unreadable instead of
+being written back as replacement characters.
 
 The 150 ms settle window is a trade-off: restoring immediately can race the
 application's clipboard request and paste the *old* selection. A clipboard
 manager can still win the race and replace the clipboard after Wandpad; that
-is documented and accepted (spec §13). All clipboard calls happen on the
+is documented and accepted (spec §13). The read/set/restore calls run on the
 blocking pool, and the whole text operation is awaited by the one ordered
-injection path, so a `key` that follows `text` cannot overtake the paste.
+injection path, so a `key` that follows `text` cannot overtake the paste. The
+one-time data-control probe is different: it runs synchronously at startup,
+before the listener is bound.
 
 The route is selected from the desktop environment, not the build: a
 wlroots-like compositor (`XDG_CURRENT_DESKTOP`/`DESKTOP_SESSION`, `SWAYSOCK`
 or `HYPRLAND_INSTANCE_SIGNATURE`) with a usable data-control probe uses the
 clipboard; the same compositor without data-control stays on layout keycodes
 with a logged warning and `text_full: false`; every other desktop keeps the
-portal route byte-for-byte. The probe reads no clipboard data (it opens and
-drops the transfer pipe), so startup cannot hang on a slow selection owner.
-No clipboard **Capability** is exposed to the Client: text is still enforced
-under `keyboard`, and the wire capabilities are unchanged.
+portal route byte-for-byte. The probe asks the selection owner for the text
+MIME, then drops the transfer pipe **without reading the bytes**, so it proves
+the protocol works without transferring a large selection and without
+blocking on its contents.
+
+The clipboard route is not a portal **Grant**: `text_full` is true while
+data-control is usable. Logind's `LockedHint` suspends it while the session is
+locked (`text_full: false`, layout keycodes) and unlock resumes the same
+route without another probe. If the compositor restarts and the route is lost,
+a background watcher re-probes data-control every few seconds and returns to
+`clipboard` when it works again, so a Sway reload does not leave full text
+false forever. No clipboard **Capability** is exposed to the Client: text is
+still enforced under `keyboard`, and the wire capabilities are unchanged.
 
 ### Grant and restore flow
 

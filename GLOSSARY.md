@@ -33,7 +33,7 @@ A category of **Commands** a **Pairing** is allowed to send: mouse, keyboard, me
 _Avoid_: Permission (reserved for Android OS permissions)
 
 **Grant**:
-The desktop portal's consent that lets the **Host** type arbitrary Unicode text on GNOME/KDE Wayland, or the wlroots clipboard consent that does the same on that platform. It belongs to the desktop, can be denied, revoked or suspended by the lock screen at any time, and is represented on the wire by `text_full`. X11 and Windows need no **Grant**: their **Input backend** types Unicode natively. A Grant is not a **Capability**.
+The desktop portal's consent that lets the **Host** type arbitrary Unicode text on GNOME/KDE Wayland. It belongs to the desktop, can be denied, revoked or suspended by the lock screen at any time, and is represented on the wire by `text_full`. A wlroots compositor (Sway, Hyprland, …) needs no **Grant**: its data-control clipboard is a usable text route, not a portal consent, and `text_full` is true while that route is usable. X11 and Windows need no **Grant** either: their **Input backend** types Unicode natively. A Grant is not a **Capability**.
 _Avoid_: Permission, access right, authorization
 
 **Restore token**:

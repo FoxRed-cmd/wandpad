@@ -29,6 +29,18 @@ pub struct WindowsMediaKey {
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub const X11_KEYCODE_OFFSET: u8 = 8;
 
+/// The evdev code of the left Ctrl key.
+///
+/// Shared by the key table and the wlroots clipboard's Ctrl+V shortcut, so the
+/// physical position has exactly one definition.
+pub const KEY_LEFTCTRL: u32 = 29;
+
+/// The evdev code of the physical key at the QWERTY V position.
+///
+/// This is a *position*, not the letter: see the clipboard docs for the layout
+/// scope of Ctrl+V.
+pub const KEY_V: u32 = 47;
+
 /// One supported physical key: its evdev code, display name and Windows scan
 /// code. The X11 keycode is derived with [`X11_KEYCODE_OFFSET`].
 #[derive(Debug, Clone, Copy)]
@@ -72,7 +84,7 @@ const KEYS: &[KeyDef] = &[
     key(26, "LeftBrace", 0x1A, false),
     key(27, "RightBrace", 0x1B, false),
     key(28, "Enter", 0x1C, false),
-    key(29, "LeftCtrl", 0x1D, false),
+    key(KEY_LEFTCTRL as u16, "LeftCtrl", 0x1D, false),
     key(30, "A", 0x1E, false),
     key(31, "S", 0x1F, false),
     key(32, "D", 0x20, false),
@@ -90,7 +102,7 @@ const KEYS: &[KeyDef] = &[
     key(44, "Z", 0x2C, false),
     key(45, "X", 0x2D, false),
     key(46, "C", 0x2E, false),
-    key(47, "V", 0x2F, false),
+    key(KEY_V as u16, "V", 0x2F, false),
     key(48, "B", 0x30, false),
     key(49, "N", 0x31, false),
     key(50, "M", 0x32, false),

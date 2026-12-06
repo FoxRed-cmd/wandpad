@@ -184,8 +184,10 @@ impl GrantPolicy {
     /// Whether the Host can type arbitrary Unicode right now.
     pub fn text_full(&self) -> bool {
         match self.phase {
-            Phase::Native | Phase::Clipboard => true,
-            Phase::Granted => !self.locked,
+            Phase::Native => true,
+            // Both routes type into the unlocked session only; the lock
+            // screen suspends them and unlock resumes the same route.
+            Phase::Clipboard | Phase::Granted => !self.locked,
             _ => false,
         }
     }
@@ -197,13 +199,25 @@ impl GrantPolicy {
         matches!(self.phase, Phase::Granted)
     }
 
+    /// Whether the wlroots clipboard route was lost and may be re-probed.
+    ///
+    /// A locked clipboard route is suspended, not lost, so unlock resumes it
+    /// without a probe.
+    pub fn is_clipboard_lost(&self) -> bool {
+        matches!(
+            self.phase,
+            Phase::Fallback(FallbackReason::ClipboardLost(_))
+        )
+    }
+
     /// The state shown by the window and `wandpad status`.
     pub fn state(&self) -> TextState {
         match &self.phase {
             Phase::Granted if !self.locked => TextState::Granted,
             Phase::Granted => TextState::Unavailable,
             Phase::Native => TextState::Native,
-            Phase::Clipboard => TextState::Clipboard,
+            Phase::Clipboard if !self.locked => TextState::Clipboard,
+            Phase::Clipboard => TextState::Unavailable,
             // Probing is not a grant and cannot offer one yet.
             Phase::Probing | Phase::NoPortal(_) => TextState::Unavailable,
             Phase::NeedsGrant | Phase::RestoreAvailable | Phase::Restoring => TextState::NeedsGrant,
@@ -226,6 +240,9 @@ impl GrantPolicy {
             }
             Phase::Granted => None,
             Phase::Native => None,
+            Phase::Clipboard if self.locked => {
+                Some("the screen is locked; using layout keycodes until it is unlocked".to_owned())
+            }
             Phase::Clipboard => None,
             Phase::Probing => Some("checking for the desktop portal".to_owned()),
             Phase::NoPortal(reason) => Some(format!(
@@ -551,6 +568,48 @@ mod tests {
         seen.push(policy.text_full());
 
         assert_eq!(seen, vec![true, false]);
+    }
+
+    #[test]
+    fn a_lost_clipboard_recovers_when_data_control_works_again() {
+        let mut policy = applied(&[
+            Event::ClipboardReady,
+            Event::ClipboardLost("the compositor restarted".to_owned()),
+        ]);
+        assert!(policy.is_clipboard_lost());
+        assert!(!policy.text_full());
+
+        policy.apply(Event::ClipboardReady);
+
+        assert_eq!(
+            policy.state(),
+            TextState::Clipboard,
+            "a re-probe that succeeds returns to the clipboard route"
+        );
+        assert!(policy.text_full());
+        assert_eq!(policy.notice(), None);
+        assert!(!policy.is_clipboard_lost());
+    }
+
+    #[test]
+    fn the_lock_screen_suspends_the_clipboard_and_unlock_resumes_it() {
+        let mut policy = applied(&[Event::ClipboardReady]);
+        assert!(policy.text_full());
+
+        policy.apply(Event::Locked);
+
+        assert!(!policy.text_full());
+        assert_eq!(policy.state(), TextState::Unavailable);
+        assert!(policy.notice().unwrap().contains("locked"));
+        assert!(
+            !policy.is_clipboard_lost(),
+            "a locked clipboard is suspended, not lost"
+        );
+
+        policy.apply(Event::Unlocked);
+
+        assert!(policy.text_full());
+        assert_eq!(policy.state(), TextState::Clipboard);
     }
 
     #[test]

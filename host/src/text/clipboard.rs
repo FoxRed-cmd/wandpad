@@ -22,14 +22,15 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::input::keymap;
 use crate::input::{BoxFuture, InputBackend, InputError, InputResult, TextInjector};
 use crate::text::TextController;
 
-/// The evdev code of the left Ctrl key.
-pub const KEY_LEFTCTRL: u32 = 29;
-/// The evdev code of the V key (layout independent: evdev positions, not
-/// characters).
-pub const KEY_V: u32 = 47;
+/// The evdev code of the left Ctrl key (shared with the keymap table).
+pub const KEY_LEFTCTRL: u32 = keymap::KEY_LEFTCTRL;
+/// The evdev code of the physical key at the QWERTY V position (shared with
+/// the keymap table). It is a position, not the letter.
+pub const KEY_V: u32 = keymap::KEY_V;
 
 /// How long the clipboard stays ours after Ctrl+V before the previous
 /// selection is restored. The focused application fetches the selection while
@@ -140,11 +141,18 @@ pub enum RestoreAction {
 ///
 /// Best effort is deliberate: a clipboard manager can overwrite the selection
 /// between our set and restore, and non-text selections cannot be captured
-/// through the text API. Only a successful read is ever restored.
-pub fn restore_action(previous: &Result<Option<String>, String>) -> RestoreAction {
+/// through the text API. Only data that was actually read is restored:
+///
+/// - a text selection (even an empty string) is written back;
+/// - an empty clipboard is cleared;
+/// - a selection with *no text MIME* (an image, a file list) and any read
+///   failure leave the pasted text in place instead of clearing a clipboard we
+///   never captured.
+pub fn restore_action(previous: &Result<Option<String>, ClipboardError>) -> RestoreAction {
     match previous {
         Ok(Some(text)) => RestoreAction::Write(text.clone()),
         Ok(None) => RestoreAction::Clear,
+        Err(error) if error.kind() == ClipboardErrorKind::NoText => RestoreAction::Leave,
         Err(_) => RestoreAction::Leave,
     }
 }
@@ -152,8 +160,12 @@ pub fn restore_action(previous: &Result<Option<String>, String>) -> RestoreActio
 /// One key transition of the paste shortcut.
 pub type PasteKey = (u32, bool);
 
-/// Ctrl down, V down, V up, Ctrl up — evdev positions, so it works with any
-/// active layout and both RU/EN text.
+/// Ctrl down, V down, V up, Ctrl up — evdev positions.
+///
+/// This works for RU/EN and other layouts that keep the QWERTY letter
+/// positions (positional layouts). A remapped layout such as Dvorak moves the
+/// logical V to a different physical key, and the Host does not detect
+/// layouts, so Ctrl+V can press the wrong letter there.
 pub fn paste_sequence() -> [PasteKey; 4] {
     [
         (KEY_LEFTCTRL, true),
@@ -163,17 +175,41 @@ pub fn paste_sequence() -> [PasteKey; 4] {
     ]
 }
 
+/// Why a clipboard read failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardErrorKind {
+    /// The selection has no text representation (an image, say). Nothing was
+    /// read, so the restore must not clear or overwrite it with a guess.
+    NoText,
+    /// The selection could not be read for any other reason.
+    Other,
+}
+
 /// A clipboard error with a message suitable for the log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClipboardError {
+    kind: ClipboardErrorKind,
     message: String,
 }
 
 impl ClipboardError {
     pub fn new(message: impl Into<String>) -> Self {
         Self {
+            kind: ClipboardErrorKind::Other,
             message: message.into(),
         }
+    }
+
+    /// The selection carried no text MIME; there is nothing to restore.
+    pub fn no_text(message: impl Into<String>) -> Self {
+        Self {
+            kind: ClipboardErrorKind::NoText,
+            message: message.into(),
+        }
+    }
+
+    pub fn kind(&self) -> ClipboardErrorKind {
+        self.kind
     }
 
     pub fn message(&self) -> &str {
@@ -191,9 +227,15 @@ impl std::error::Error for ClipboardError {}
 
 /// The clipboard operations the injector needs.
 ///
-/// `get_text` returns `Ok(None)` for an empty or non-text selection: there is
-/// nothing to restore, which is not an error. Any `Err` means the selection
-/// could not be read and must not be overwritten with a guessed value.
+/// `get_text` returns:
+///
+/// - `Ok(Some(text))` for a text selection (including an empty string);
+/// - `Ok(None)` for an empty clipboard with no selection owner;
+/// - `Err(ClipboardError::no_text(...))` when the selection has no text MIME;
+/// - any other `Err` when the selection could not be read.
+///
+/// The distinction matters: [`restore_action`] clears only after an empty
+/// clipboard and leaves the pasted text in place when nothing was read.
 pub trait Clipboard: Send {
     fn get_text(&mut self) -> Result<Option<String>, ClipboardError>;
     fn set_text(&mut self, text: &str) -> Result<(), ClipboardError>;
@@ -228,9 +270,17 @@ impl ClipboardInjector {
         }
     }
 
-    fn fail(&self, message: impl Into<String>) -> InputError {
+    /// The clipboard route itself failed: it is no longer usable, so tell the
+    /// policy and fall back to layout keycodes.
+    fn clipboard_failed(&self, message: impl Into<String>) -> InputError {
         let message = message.into();
         self.controller.clipboard_lost(message.clone());
+        InputError::new(message)
+    }
+
+    /// The clipboard still works, but a keystroke failed. This is a generic
+    /// injection failure, not a reason to declare the clipboard lost.
+    fn key_failed(message: impl Into<String>) -> InputError {
         InputError::new(message)
     }
 
@@ -242,16 +292,14 @@ impl ClipboardInjector {
             ));
         }
 
-        let previous = {
-            match self.clipboard.lock().expect("clipboard lock").get_text() {
-                Ok(previous) => Ok(previous),
-                Err(error) => {
-                    // Best effort: if the previous selection cannot be read,
-                    // do not clear it after the paste; restore_action(Leave)
-                    // keeps our text instead of guessing.
-                    eprintln!("wandpad: could not read the clipboard before pasting: {error}");
-                    Err(error.message().to_owned())
-                }
+        let previous = match self.clipboard.lock().expect("clipboard lock").get_text() {
+            Ok(previous) => Ok(previous),
+            Err(error) => {
+                // Best effort: if the previous selection cannot be read (or
+                // has no text MIME), do not clear it after the paste;
+                // restore_action(Leave) keeps our text instead of guessing.
+                eprintln!("wandpad: could not read the clipboard before pasting: {error}");
+                Err(error)
             }
         };
         let restore = restore_action(&previous);
@@ -262,15 +310,21 @@ impl ClipboardInjector {
             .expect("clipboard lock")
             .set_text(text)
         {
-            return Err(self.fail(format!("could not set the wlroots clipboard: {error}")));
+            return Err(
+                self.clipboard_failed(format!("could not set the wlroots clipboard: {error}"))
+            );
         }
 
         if let Err(error) = self.send_paste() {
-            // Best effort cleanup; the restore below still runs.
+            // Best effort cleanup; the restore below still runs. The failure
+            // is in the keyboard path, so keep reporting full text: the
+            // clipboard is still usable for the next Command.
             let _ = self.backend.key(KEY_V, false);
             let _ = self.backend.key(KEY_LEFTCTRL, false);
             let _ = self.restore(restore);
-            return Err(self.fail(format!("could not inject Ctrl+V: {error}")));
+            return Err(Self::key_failed(format!(
+                "could not inject Ctrl+V: {error}"
+            )));
         }
 
         if !self.restore_delay.is_zero() {
@@ -341,6 +395,19 @@ impl Default for WlClipboard {
     }
 }
 
+/// Decode a selection as UTF-8, refusing to restore mojibake.
+///
+/// `from_utf8_lossy` would replace invalid bytes with U+FFFD and later write
+/// the corrupted string back over the user's clipboard. A selection that is
+/// not valid UTF-8 is treated as unreadable instead, so the restore leaves the
+/// pasted text in place.
+#[cfg(any(target_os = "linux", test))]
+fn text_from_utf8(bytes: &[u8]) -> Result<Option<String>, ClipboardError> {
+    String::from_utf8(bytes.to_vec())
+        .map(Some)
+        .map_err(|_| ClipboardError::new("the clipboard text is not valid UTF-8"))
+}
+
 #[cfg(target_os = "linux")]
 impl Clipboard for WlClipboard {
     fn get_text(&mut self) -> Result<Option<String>, ClipboardError> {
@@ -353,9 +420,15 @@ impl Clipboard for WlClipboard {
                 pipe.read_to_end(&mut bytes).map_err(|error| {
                     ClipboardError::new(format!("could not read the clipboard: {error}"))
                 })?;
-                Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+                text_from_utf8(&bytes)
             }
-            Err(Error::ClipboardEmpty | Error::NoMimeType | Error::NoSeats) => Ok(None),
+            // No selection at all: clear our text after the paste.
+            Err(Error::ClipboardEmpty) => Ok(None),
+            // An image or other non-text selection: we never captured it, so
+            // the restore must leave the pasted text rather than clear it.
+            Err(Error::NoMimeType) => Err(ClipboardError::no_text(
+                "the clipboard holds no text selection",
+            )),
             Err(error) => Err(ClipboardError::new(format!(
                 "could not read the clipboard: {error}"
             ))),
@@ -381,12 +454,17 @@ impl Clipboard for WlClipboard {
     }
 }
 
-/// Whether data-control is usable right now, without transferring data.
+/// Whether data-control is usable right now, without reading the bytes.
 ///
-/// `get_contents` establishes the protocol and returns a pipe; dropping it
-/// before reading proves the compositor supports data-control and avoids
-/// blocking Host startup on a slow selection owner. Empty and non-text
-/// clipboards are still usable.
+/// `get_contents` establishes the protocol and asks the selection owner for
+/// the text MIME, then returns a pipe. Dropping that pipe without reading it
+/// proves the compositor supports data-control and avoids transferring a
+/// potentially large selection. Empty and non-text clipboards are still
+/// usable.
+///
+/// This runs synchronously at Host startup, before the listener is bound; it
+/// is not one of the blocking-pool clipboard calls. The recovery watcher also
+/// calls it from a maintenance task while the route is lost.
 #[cfg(target_os = "linux")]
 pub fn data_control_available() -> bool {
     use wl_clipboard_rs::paste::{ClipboardType, Error, MimeType, Seat, get_contents};
@@ -413,28 +491,6 @@ pub fn data_control_available() -> bool {
 #[cfg(target_os = "linux")]
 pub fn system_clipboard() -> Box<dyn Clipboard> {
     Box::new(WlClipboard::new())
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn system_clipboard() -> Box<dyn Clipboard> {
-    Box::new(UnsupportedClipboard)
-}
-
-/// A clipboard that reports why it cannot work on non-Linux targets.
-pub struct UnsupportedClipboard;
-
-impl Clipboard for UnsupportedClipboard {
-    fn get_text(&mut self) -> Result<Option<String>, ClipboardError> {
-        Err(ClipboardError::new("the wlroots clipboard is Linux-only"))
-    }
-
-    fn set_text(&mut self, _text: &str) -> Result<(), ClipboardError> {
-        Err(ClipboardError::new("the wlroots clipboard is Linux-only"))
-    }
-
-    fn clear(&mut self) -> Result<(), ClipboardError> {
-        Err(ClipboardError::new("the wlroots clipboard is Linux-only"))
-    }
 }
 
 #[cfg(test)]
@@ -560,16 +616,41 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_or_non_text_selection_is_cleared() {
+    fn an_empty_selection_is_cleared() {
         assert_eq!(restore_action(&Ok(None)), RestoreAction::Clear);
+    }
+
+    #[test]
+    fn a_non_text_selection_is_not_cleared() {
+        assert_eq!(
+            restore_action(&Err(ClipboardError::no_text(
+                "the clipboard holds no text selection"
+            ))),
+            RestoreAction::Leave,
+            "an image the Host never captured must not be replaced with nothing"
+        );
     }
 
     #[test]
     fn an_unreadable_selection_is_left_alone() {
         assert_eq!(
-            restore_action(&Err("no protocol".to_owned())),
+            restore_action(&Err(ClipboardError::new("no protocol"))),
             RestoreAction::Leave
         );
+    }
+
+    #[test]
+    fn only_valid_utf8_is_restored() {
+        assert_eq!(
+            text_from_utf8("Привет 🎉".as_bytes()).expect("valid UTF-8"),
+            Some("Привет 🎉".to_owned())
+        );
+        assert_eq!(
+            text_from_utf8(b"").expect("an empty text selection"),
+            Some(String::new())
+        );
+        let error = text_from_utf8(&[0xFF, 0xFE]).expect_err("invalid UTF-8 is not restored");
+        assert!(error.message().contains("UTF-8"), "{error}");
     }
 
     #[test]
@@ -785,6 +866,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_non_text_previous_selection_is_not_cleared() {
+        let (_status, _controller, log, injector) = fake_flow(
+            Err(ClipboardError::no_text(
+                "the clipboard holds no text selection",
+            )),
+            false,
+            false,
+        );
+
+        injector
+            .type_text("hi")
+            .await
+            .expect("the fake flow succeeds");
+
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                "set:hi".to_owned(),
+                format!("key:{KEY_LEFTCTRL}:true"),
+                format!("key:{KEY_V}:true"),
+                format!("key:{KEY_V}:false"),
+                format!("key:{KEY_LEFTCTRL}:false"),
+            ],
+            "an image is not text; never clear a clipboard we did not capture"
+        );
+    }
+
+    #[tokio::test]
     async fn a_failed_clipboard_set_degrades_to_layout_keycodes() {
         let (status, controller, log, injector) = fake_flow(Ok(None), true, false);
 
@@ -804,12 +913,21 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_ctrl_v_releases_the_modifiers_and_restores() {
-        let (status, _controller, log, injector) =
+        let (status, controller, log, injector) =
             fake_flow(Ok(Some("previous".to_owned())), false, true);
 
-        injector.type_text("hi").await.expect_err("the key fails");
+        let error = injector.type_text("hi").await.expect_err("the key fails");
 
-        assert!(!status.snapshot().text_full);
+        assert!(
+            error.to_string().contains("Ctrl+V"),
+            "the failure is reported as a keyboard problem: {error}"
+        );
+        assert!(
+            controller.is_full_text(),
+            "a keyboard failure must not declare the clipboard lost"
+        );
+        assert!(status.snapshot().text_full);
+        assert_eq!(status.snapshot().text_state, TextState::Clipboard);
         assert_eq!(
             *log.lock().unwrap(),
             vec!["set:hi".to_owned(), "set:previous".to_owned()],
