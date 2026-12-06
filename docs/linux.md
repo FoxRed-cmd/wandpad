@@ -1,15 +1,22 @@
 # Installing Wandpad on Linux
 
-Wandpad ships as a `.deb` for Ubuntu/Debian, an `.rpm` for Fedora, an AUR
-package for Arch and an AppImage for any glibc desktop. Every artifact installs
-the same Host binary, desktop entry, icons and systemd **user** unit.
+Wandpad is built as a `.deb` for Ubuntu/Debian, an `.rpm` for Fedora, an
+AppImage for any glibc desktop, and a `wandpad-$version-linux-x86_64.tar.gz`
+with the same files for manual installation. The system packages (`.deb`,
+`.rpm`, Arch package and tarball) also install a systemd **user** unit; the
+AppImage does not.
+
+For Arch there are two recipes in `packaging/aur/`: `wandpad-git` is the VCS
+package that can be published as-is, and `wandpad` is a release template whose
+tarball checksum is filled in after a `v$pkgver` tag exists. Nothing has been
+uploaded to the AUR yet; install from the recipe or from a release artifact.
 
 The wayland-specific details — uinput backends, the RemoteDesktop portal and
 the wlroots clipboard — are in [wayland.md](wayland.md). The short version:
 after installing, run `wandpad setup` once, log out and back in, then start
 Wandpad normally.
 
-## Quick start (all distributions)
+## Quick start (packages and tarball)
 
 ```sh
 wandpad setup            # one pkexec prompt: uinput module, group, udev rule
@@ -19,11 +26,11 @@ wandpad status           # shows the running Host state
 ```
 
 `wandpad setup --dry-run` prints the privileged plan and changes nothing. The
-setup command is idempotent: completed steps are skipped. The package itself
-never touches `/dev/uinput`, udev or group membership, so removing it cannot
-leave a stale udev rule behind. The rule, the `uinput` group and the membership
-belong to `wandpad setup`; remove them explicitly when you want a full rollback
-(see [Uninstall](#uninstall-and-rollback)).
+setup command is idempotent: completed steps are skipped. It records what it
+created in `/var/lib/wandpad/setup-state.json`; `wandpad setup --remove`
+reverses exactly that record. The package pre-remove hooks run the same command
+before the binary is deleted, so removing a package does not leave the rule or
+the memberships behind.
 
 ## Ubuntu / Debian
 
@@ -38,7 +45,10 @@ wandpad setup
 The package declares the Wayland/X11/EGL runtime libraries it needs
 (`libxkbcommon`, `libwayland-client`, `libX11` and friends) and a glibc 2.35
 baseline, matching the Ubuntu 22.04 CI build. On distributions with an older
-glibc, build from source against that system's toolchain.
+glibc, build from source against that system's toolchain. `xdg-desktop-portal`
+is a **Recommends** so full Unicode text on GNOME/KDE is discoverable; install
+the backend for your desktop (`xdg-desktop-portal-gnome` or
+`xdg-desktop-portal-kde`) if it is not already present.
 
 ## Fedora
 
@@ -49,31 +59,35 @@ wandpad setup
 ```
 
 The `.rpm` declares the Fedora names of the same libraries. COPR is not used in
-v1; install the release RPM directly.
+v1; install the release RPM directly. The CI smoke test installs the RPM in a
+Fedora container and checks the file layout and `wandpad --version`.
 
 ## Arch Linux (AUR)
 
-Once the AUR package is published:
+The publishable recipe is `wandpad-git`; the `wandpad` release recipe is a
+template that needs the release tarball checksum. Once published, the VCS
+package installs with:
 
 ```sh
-yay -S wandpad        # or: paru -S wandpad
+yay -S wandpad-git        # or: paru -S wandpad-git
 wandpad setup
 # log out and back in
 ```
 
-To build the checked-in recipe yourself:
+To build either checked-in recipe yourself:
 
 ```sh
-cd packaging/aur
+cd packaging/aur/wandpad-git   # or packaging/aur/wandpad
 makepkg -si
 ```
 
-The `PKGBUILD` builds from the `v$pkgver` source tarball with
-`cargo build --release --locked` and installs the same files as the other
-packages. It does not ship the udev rule and never runs privileged setup
-automatically; the `.install` message repeats the `wandpad setup` step. The
-`sha256sums` placeholder is replaced with the release tarball checksum when the
-tag is published.
+Both use `cargo build --release --locked`, run a `check()` that asserts
+`wandpad --version`, and install the same files as the other packages. They do
+not ship the udev rule and never run privileged setup automatically; the
+`.install` message repeats the `wandpad setup` step, and `pre_remove` runs
+`wandpad setup --remove` before the binary disappears. The release recipe's
+`sha256sums` is a release-time input: a non-VCS source with `SKIP` is rejected
+by `packaging/linux/check-versions.sh`.
 
 ## AppImage
 
@@ -84,13 +98,14 @@ grant itself.
 
 ```sh
 chmod +x Wandpad-<version>-x86_64.AppImage
-./Wandpad-<version>-x86_64.AppImage
-./Wandpad-<version>-x86_64.AppImage setup
+./Wandpad-<version>-x86_64.AppImage setup   # setup first; it returns when done
 # log out and back in
+./Wandpad-<version>-x86_64.AppImage         # now start the GUI
 ```
 
-Use the AppImage path for setup because there is no `wandpad` command on
-`PATH` when the Host is not installed system-wide.
+The binary lives inside the AppImage, so use the AppImage path for setup; there
+is no `wandpad` command on `PATH` when the Host is not installed system-wide.
+`./Wandpad-<version>-x86_64.AppImage setup --remove` reverses it later.
 
 Use the Settings checkbox to enable autostart. When Wandpad runs from an
 AppImage, the autostart entry points at the stable `$APPIMAGE` path, not the
@@ -117,14 +132,14 @@ The packaged binary is the same Linux build that uses:
 - **Lock screen:** input may work while the user session is alive; text falls
   back to layout keycodes. The login greeter is not supported.
 
-Portal backends usually come with the desktop (`xdg-desktop-portal-gnome`,
-`xdg-desktop-portal-kde`). They are optional dependencies of the Arch package
-and are already present on a normal GNOME/KDE installation.
+The backend comes with a normal desktop (`xdg-desktop-portal-gnome`,
+`xdg-desktop-portal-kde`). These are optional dependencies of the Arch package
+and a Recommends of the Debian package; install the one matching your desktop.
 
 ## Autostart and the systemd unit
 
-The packages install `/usr/lib/systemd/user/wandpad.service` (the AppImage does
-not). It is not enabled by default. The Settings checkbox installs a per-user
+The packages install `/usr/lib/systemd/user/wandpad.service`; the AppImage does
+not. It is not enabled by default. The Settings checkbox installs a per-user
 copy under `$XDG_CONFIG_HOME/systemd/user/` and enables it, so Wandpad starts
 minimized at the next graphical login:
 
@@ -133,15 +148,21 @@ systemctl --user status wandpad.service
 systemctl --user disable --now wandpad.service   # turn autostart off
 ```
 
-The packaged unit is the same unit the Settings checkbox writes
+The packaged unit is byte-identical to the unit the Settings checkbox writes
 (`host/src/autostart.rs`) — `After`/`PartOf`/`WantedBy=graphical-session.target`,
-`ExecStart=… --minimized`, `Restart=on-failure` — with one path difference: the
-system copy runs `/usr/bin/wandpad`, while the per-user copy points at the
+`ExecStart=… --minimized`, `Restart=on-failure` — except for the executable:
+the system copy runs `/usr/bin/wandpad`, while the per-user copy points at the
 executable that installed it (and at `$APPIMAGE` for an AppImage). A compositor
 that never starts `graphical-session.target` (some bare wlroots sessions) will
 not autostart; launch Wandpad manually there.
 
 ## Uninstall and rollback
+
+The `.deb`, `.rpm` and Arch `pre_remove` hooks run `wandpad setup --remove`
+before the binary is deleted. It removes the udev rule setup installed, removes
+only the users setup added from the `uinput` group, and deletes the group only
+when it is empty. A group that already existed (a shared `uinput` group) is
+never deleted. All of that is idempotent.
 
 If autostart was enabled, turn it off before removing the binary:
 
@@ -155,37 +176,33 @@ systemctl --user daemon-reload
 Then remove the package or AppImage:
 
 ```sh
-sudo apt remove wandpad                # Ubuntu/Debian
-sudo dnf remove wandpad                # Fedora
-sudo pacman -Rns wandpad               # Arch
-rm Wandpad-<version>-x86_64.AppImage   # AppImage
+sudo apt remove wandpad                          # Ubuntu/Debian
+sudo dnf remove wandpad                          # Fedora
+sudo pacman -Rns wandpad-git                     # Arch
+./Wandpad-<version>-x86_64.AppImage setup --remove   # AppImage, before deleting it
+rm Wandpad-<version>-x86_64.AppImage
 ```
 
-The package did **not** install a udev rule and does not own the `uinput`
-group. Undo the `wandpad setup` changes explicitly, as described in
-[wayland.md § Uninstall / rollback](wayland.md#uninstall--rollback):
+For the AppImage, run the `setup --remove` line first. For packages the hook
+does it automatically; if it reported a failure, run `sudo wandpad setup
+--remove` again while the binary is still installed. The canonical manual
+rollback and the legacy-state fallback are documented once in
+[wayland.md § Uninstall / rollback](wayland.md#uninstall--rollback).
 
-```sh
-sudo rm -f /etc/udev/rules.d/60-wandpad-uinput.rules
-sudo udevadm control --reload-rules
-sudo gpasswd -d "$USER" uinput
-sudo groupdel uinput          # only if nothing else uses it
-```
-
-Then log out and back in. Removing a package therefore never leaves a dangling
-udev rule; the group membership is visible and removable with the commands
-above. The Wandpad configuration in `$XDG_CONFIG_HOME/wandpad/` (Pairings,
+The Wandpad configuration in `$XDG_CONFIG_HOME/wandpad/` (Pairings,
 certificate, restore token) is user data and is not deleted by the package
 manager; remove that directory yourself if you want a full reset.
 
 ## What is verified where
 
-The release workflow builds these artifacts on `ubuntu-22.04` with the pinned
-Rust toolchain, validates the desktop entry and the unit, and attaches the
-`.deb`, `.rpm` and AppImage to the `v*` GitHub Release. The AUR recipe is built
-on Arch by its users.
+The release workflow builds the `.deb`, `.rpm`, AppImage and tarball on
+`ubuntu-22.04` with the pinned Rust toolchain, validates the desktop entry and
+the unit, installs the `.deb` on Ubuntu, and installs the `.rpm` in a Fedora
+container. It also runs `packaging/linux/check-versions.sh`, which keeps
+`Cargo.toml`, both AUR recipes and the AppImage default in agreement.
 
-This repository's development machine is Fedora with GNOME Wayland. The binary,
-unit text, desktop file and icon are checked locally; clean installs on Ubuntu,
-Fedora and Arch, the real portal grant and the real wlroots clipboard still
-need the manual matrix in [wayland.md](wayland.md).
+The AUR recipes are built by their users on Arch, not by this workflow. This
+repository's development machine is Fedora with GNOME Wayland. The binary,
+unit text, desktop file and icon are checked locally; the real portal grant and
+the real wlroots clipboard still need the manual matrix in
+[wayland.md](wayland.md).

@@ -34,11 +34,17 @@ description: |
 
   Run `wandpad setup` once after installing, then log out and back in. The
   command creates the dedicated uinput group, installs the udev rule for
-  /dev/uinput and loads the kernel module. The package itself never modifies
-  udev or group membership, so removing it cannot leave those behind.
+  /dev/uinput and loads the kernel module. Setup records what it created in
+  /var/lib/wandpad/setup-state.json; the pre-remove hook runs
+  `wandpad setup --remove` to delete that rule and those memberships before
+  the package is removed. Full text on GNOME/KDE also needs xdg-desktop-portal
+  and its desktop backend.
 vendor: Wandpad
 homepage: https://github.com/FoxRed-cmd/wandpad
 license: MIT
+
+scripts:
+  preremove: ./packaging/linux/preremove.sh
 
 contents:
   - src: target/release/wandpad
@@ -86,6 +92,8 @@ contents:
 
 overrides:
   deb:
+    recommends:
+      - xdg-desktop-portal
     depends:
       - libc6 (>= 2.35)
       - libgcc-s1

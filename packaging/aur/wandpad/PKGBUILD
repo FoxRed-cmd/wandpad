@@ -1,16 +1,19 @@
 # Maintainer: Kirill Blinov <blinovk955@gmail.com>
 #
-# Builds the Wandpad Host from the v$pkgver source tarball. The same files as
-# the .deb/.rpm are installed: /usr/bin/wandpad, the systemd user unit, the
-# desktop entry and the hicolor icons.
+# Release package TEMPLATE. It is not publishable until the `v$pkgver` tag
+# exists and `sha256sums` holds the real checksum of that tag's tarball:
+#
+#   curl -fsSL -o wandpad-$pkgver.tar.gz \
+#     "https://github.com/FoxRed-cmd/wandpad/archive/refs/tags/v$pkgver.tar.gz"
+#   sha256sum wandpad-$pkgver.tar.gz
+#
+# Put the value in `sha256sums` and remove this paragraph. CI rejects a
+# non-VCS source that still says `SKIP`. Until then use `wandpad-git`.
 #
 # The package deliberately does not ship the udev rule, create the `uinput`
 # group or change group membership. That is `wandpad setup`'s job (one
-# explicit pkexec prompt); see the message in wandpad.install.
-#
-# `sha256sums` is SKIP until the release tag exists; replace it with the tag
-# tarball checksum when publishing the AUR package (the release workflow in
-# .github/workflows/release-linux.yml prints the value).
+# explicit pkexec prompt); the .install hook removes exactly what setup
+# recorded before the binary is deleted.
 
 pkgname=wandpad
 pkgver=0.1.0
@@ -36,14 +39,20 @@ optdepends=(
   'xdg-desktop-portal-gnome: RemoteDesktop portal backend on GNOME'
   'xdg-desktop-portal-kde: RemoteDesktop portal backend on KDE Plasma'
 )
-install="$pkgname.install"
+install=wandpad.install
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('SKIP')
+# Release-time input: the sha256 of the v$pkgver tarball. A literal `SKIP`
+# here is rejected because this is not a VCS source.
+sha256sums=('REPLACE_WITH_RELEASE_TARBALL_SHA256')
 
 build() {
   cd "$pkgname-$pkgver"
   export CARGO_TARGET_DIR="$srcdir/target"
   cargo build --release --locked
+}
+
+check() {
+  "$srcdir/target/release/wandpad" --version | grep -Fqx "wandpad $pkgver"
 }
 
 package() {

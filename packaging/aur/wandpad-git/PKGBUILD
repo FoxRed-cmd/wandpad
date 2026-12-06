@@ -1,0 +1,83 @@
+# Maintainer: Kirill Blinov <blinovk955@gmail.com>
+#
+# VCS package: builds the latest `integration/v1` commit that carries the tag,
+# or the default branch head when no tag exists yet. `sha256sums=('SKIP')` is
+# legitimate for a VCS source; makepkg pins the checkout by commit.
+#
+# This is the AUR package that can be published today. The release package
+# (`../wandpad/PKGBUILD`) is a template whose tarball checksum is filled in at
+# release time, after a `v$pkgver` tag exists.
+#
+# The package deliberately does not ship the udev rule, create the `uinput`
+# group or change group membership. That is `wandpad setup`'s job (one
+# explicit pkexec prompt); the .install hook removes exactly what setup
+# recorded before the binary is deleted.
+
+pkgname=wandpad-git
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Wireless pad, keyboard and media remote Host for Android phones (VCS)"
+arch=('x86_64' 'aarch64')
+url="https://github.com/FoxRed-cmd/wandpad"
+license=('MIT')
+depends=(
+  'libxkbcommon'
+  'libxkbcommon-x11'
+  'wayland'
+  'libx11'
+  'libxcb'
+  'libxcursor'
+  'libxi'
+  'libxrender'
+  'libglvnd'
+)
+makedepends=('cargo' 'git')
+optdepends=(
+  'xdg-desktop-portal: full Unicode text on GNOME and KDE Wayland'
+  'xdg-desktop-portal-gnome: RemoteDesktop portal backend on GNOME'
+  'xdg-desktop-portal-kde: RemoteDesktop portal backend on KDE Plasma'
+)
+provides=('wandpad')
+conflicts=('wandpad')
+install=wandpad.install
+source=("$pkgname::git+$url.git")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd "$pkgname"
+  # No tag is required: a clean checkout still gets a monotonic version.
+  version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+  printf '%s.r%s.g%s' "$version" \
+    "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+build() {
+  cd "$pkgname"
+  export CARGO_TARGET_DIR="$srcdir/target"
+  cargo build --release --locked
+}
+
+check() {
+  cd "$pkgname"
+  version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+  "$srcdir/target/release/wandpad" --version | grep -Fqx "wandpad $version"
+}
+
+package() {
+  cd "$pkgname"
+
+  install -Dm755 "$srcdir/target/release/wandpad" "$pkgdir/usr/bin/wandpad"
+  install -Dm644 packaging/linux/wandpad.service \
+    "$pkgdir/usr/lib/systemd/user/wandpad.service"
+  install -Dm644 packaging/linux/wandpad.desktop \
+    "$pkgdir/usr/share/applications/wandpad.desktop"
+  install -Dm644 packaging/linux/wandpad.svg \
+    "$pkgdir/usr/share/icons/hicolor/scalable/apps/wandpad.svg"
+  install -Dm644 packaging/linux/wandpad-256.png \
+    "$pkgdir/usr/share/icons/hicolor/256x256/apps/wandpad.png"
+
+  install -Dm644 LICENSE-MIT "$pkgdir/usr/share/licenses/wandpad/LICENSE"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/wandpad/README.md"
+  install -Dm644 docs/linux.md "$pkgdir/usr/share/doc/wandpad/linux.md"
+  install -Dm644 docs/wayland.md "$pkgdir/usr/share/doc/wandpad/wayland.md"
+}

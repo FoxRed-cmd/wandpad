@@ -11,18 +11,25 @@ on:
     tags: ["v*"]
   pull_request:
     paths:
-      - "packaging/linux/**"
-      - "packaging/aur/**"
+      - "packaging/**"
       - "docs/linux.md"
+      - "docs/wayland.md"
+      - "README.md"
+      - "host/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
       - ".github/workflows/release-linux.yml"
   workflow_dispatch:
 
 concurrency:
   group: release-linux-${{ github.ref }}
-  cancel-in-progress: true
+  # Never cancel a tag build halfway through a release.
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
 
+# Read-only by default. Only the release job may write to the repository.
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -33,7 +40,7 @@ env:
 
 jobs:
   linux:
-    name: .deb, .rpm and AppImage
+    name: .deb, .rpm, tarball and AppImage
     runs-on: ubuntu-22.04
     timeout-minutes: 45
     steps:
@@ -63,6 +70,9 @@ jobs:
           sudo install -m 0755 "$RUNNER_TEMP/appimagetool" /usr/local/bin/appimagetool
           nfpm --version | head -1
 
+      - name: Check versions and AUR sources
+        run: packaging/linux/check-versions.sh
+
       - name: Build the Host
         run: cargo build --release --locked
 
@@ -82,6 +92,7 @@ jobs:
       - name: Validate the desktop entry and the unit
         run: |
           desktop-file-validate packaging/linux/wandpad.desktop
+          grep -qx 'StartupWMClass=wandpad' packaging/linux/wandpad.desktop
           # Validate the exact shipped ExecStart path by installing the freshly
           # built binary where the package puts it on the disposable runner.
           sudo install -Dm0755 target/release/wandpad /usr/bin/wandpad
@@ -101,6 +112,7 @@ jobs:
           dpkg-deb --contents dist/*.deb
           rpm -qip dist/*.rpm
           rpm -qlp dist/*.rpm
+          dpkg-deb -f dist/*.deb Recommends | grep -q 'xdg-desktop-portal'
           # The packages must not ship the setup-owned udev rule.
           if dpkg-deb --contents dist/*.deb | grep -q '60-wandpad-uinput'; then
             echo "the .deb must not ship the udev rule" >&2
@@ -124,6 +136,36 @@ jobs:
           chmod +x "dist/Wandpad-$VERSION-x86_64.AppImage"
           APPIMAGE_EXTRACT_AND_RUN=1 "dist/Wandpad-$VERSION-x86_64.AppImage" --version
 
+      - name: Build the tarball
+        run: |
+          stage="dist/wandpad-$VERSION-linux-x86_64"
+          install -d \
+            "$stage/usr/bin" \
+            "$stage/usr/lib/systemd/user" \
+            "$stage/usr/share/applications" \
+            "$stage/usr/share/icons/hicolor/scalable/apps" \
+            "$stage/usr/share/icons/hicolor/256x256/apps" \
+            "$stage/usr/share/doc/wandpad" \
+            "$stage/usr/share/licenses/wandpad"
+          install -m 0755 target/release/wandpad "$stage/usr/bin/wandpad"
+          install -m 0644 packaging/linux/wandpad.service \
+            "$stage/usr/lib/systemd/user/wandpad.service"
+          install -m 0644 packaging/linux/wandpad.desktop \
+            "$stage/usr/share/applications/wandpad.desktop"
+          install -m 0644 packaging/linux/wandpad.svg \
+            "$stage/usr/share/icons/hicolor/scalable/apps/wandpad.svg"
+          install -m 0644 packaging/linux/wandpad-256.png \
+            "$stage/usr/share/icons/hicolor/256x256/apps/wandpad.png"
+          install -m 0644 README.md docs/linux.md docs/wayland.md LICENSE-MIT \
+            "$stage/usr/share/doc/wandpad/"
+          install -m 0644 LICENSE-MIT "$stage/usr/share/licenses/wandpad/LICENSE"
+          tar --sort=name --owner=0 --group=0 --numeric-owner \
+            --mtime="@$(git log -1 --format=%ct)" \
+            -C dist -czf "dist/wandpad-$VERSION-linux-x86_64.tar.gz" \
+            "wandpad-$VERSION-linux-x86_64"
+          tar -tzf "dist/wandpad-$VERSION-linux-x86_64.tar.gz" | grep -qx \
+            "wandpad-$VERSION-linux-x86_64/usr/bin/wandpad"
+
       - name: Smoke-test the .deb on Ubuntu
         run: |
           sudo apt-get install -y "./$(ls dist/*.deb | head -1)"
@@ -136,25 +178,54 @@ jobs:
             systemd-analyze --user verify /usr/lib/systemd/user/wandpad.service
           test ! -e /etc/udev/rules.d/60-wandpad-uinput.rules
 
+      - name: Smoke-test the .rpm on Fedora
+        run: |
+          sudo docker run --rm -v "$PWD/dist:/dist:ro" fedora:latest sh -ec '
+            dnf install -y --nogpgcheck /dist/*.rpm
+            wandpad --version
+            test -x /usr/bin/wandpad
+            test -f /usr/lib/systemd/user/wandpad.service
+            test -f /usr/share/applications/wandpad.desktop
+            test -f /usr/share/icons/hicolor/scalable/apps/wandpad.svg
+            test ! -e /etc/udev/rules.d/60-wandpad-uinput.rules
+          '
+
       - name: Write checksums
         run: |
           cd dist
-          sha256sum *.deb *.rpm *.AppImage > SHA256SUMS
+          sha256sum *.deb *.rpm *.tar.gz *.AppImage > SHA256SUMS
           cat SHA256SUMS
 
       - name: Upload the workflow artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: wandpad-linux-${{ env.VERSION }}
+          name: wandpad-linux
           path: |
             dist/*.deb
             dist/*.rpm
+            dist/*.tar.gz
             dist/*.AppImage
             dist/SHA256SUMS
           if-no-files-found: error
 
+  release:
+    name: Attach artifacts to the GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: linux
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v5
+
+      - name: Download the built artifacts
+        uses: actions/download-artifact@v5
+        with:
+          name: wandpad-linux
+          path: dist
+
       - name: Attach the artifacts to the GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -164,5 +235,5 @@ jobs:
               --generate-notes
           fi
           gh release upload "$GITHUB_REF_NAME" \
-            dist/*.deb dist/*.rpm dist/*.AppImage dist/SHA256SUMS \
+            dist/*.deb dist/*.rpm dist/*.tar.gz dist/*.AppImage dist/SHA256SUMS \
             --clobber

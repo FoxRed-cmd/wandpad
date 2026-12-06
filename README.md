@@ -16,6 +16,7 @@ Platform support: Windows 10/11; Linux Wayland (GNOME, KDE, wlroots) and X11; An
 host/        Rust crate: the Host
 client/      Android Gradle project: the Client
 protocol/    shared JSON fixtures used by both sides' tests
+packaging/   nfpm, AUR, AppImage and package-removal scripts
 docs/        spec, ADRs and agent notes
 ```
 
@@ -40,20 +41,22 @@ cargo test --workspace
 
 ## Install on Linux
 
-Release artifacts are a `.deb` (Ubuntu/Debian), `.rpm` (Fedora), AUR package
-(Arch) and an AppImage. Every package installs the Host binary, icons, desktop
-entry and a systemd user unit; then run the one-time permission setup and log
-out and back in:
+Release artifacts are a `.deb` (Ubuntu/Debian), `.rpm` (Fedora), a
+`wandpad-$version-linux-x86_64.tar.gz`, an AppImage, and an AUR `wandpad-git`
+recipe. The system packages install the Host binary, icons, desktop entry and
+a systemd user unit; the AppImage does not install the unit. Then run the
+one-time permission setup and log out and back in:
 
 ```sh
-sudo apt install ./wandpad_<version>-1_amd64.deb   # or dnf / AUR / AppImage
+sudo apt install ./wandpad_<version>-1_amd64.deb   # or dnf / AUR / tarball / AppImage
 wandpad setup
 ```
 
 `wandpad setup` creates the dedicated `uinput` group, installs the udev rule
-for `/dev/uinput` and loads the module through one `pkexec` prompt. Packages do
-not ship the udev rule, so uninstalling cannot leave a stale one. Install
-commands, portal/clipboard notes and uninstall/rollback are in
+for `/dev/uinput` and loads the module through one `pkexec` prompt. It records
+what it created; the package pre-remove hooks run `wandpad setup --remove`,
+which removes that rule and only the memberships setup added. Install commands,
+portal/clipboard notes and uninstall/rollback are in
 [docs/linux.md](docs/linux.md).
 
 ## Build and test the Client

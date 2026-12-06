@@ -4,12 +4,17 @@
 //! that uses `pkexec` to create a dedicated `uinput` group, install a udev
 //! rule, load the module and add the invoking user. Every step is checked
 //! first, so re-running setup is safe. `--dry-run` prints the privileged
-//! commands without running them.
+//! commands without running them. `--remove` reverses exactly what setup
+//! recorded in `/var/lib/wandpad/setup-state.json`; the package hooks run it
+//! before the binary is removed.
 
 use std::fmt;
 use std::fs;
 use std::io::Write;
+use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
+
+use serde::{Deserialize, Serialize};
 
 /// The dedicated group. Never the `input` group, which also grants read
 /// access to every keyboard.
@@ -23,6 +28,72 @@ pub const RULE_PATH: &str = "/etc/udev/rules.d/60-wandpad-uinput.rules";
 /// the access is explicit through group membership.
 pub const RULE: &str = "# Written by `wandpad setup`; safe to re-run.\n\
 KERNEL==\"uinput\", SUBSYSTEM==\"misc\", MODE=\"0660\", GROUP=\"uinput\", OPTIONS+=\"static_node=uinput\"\n";
+
+/// The directory that holds the setup record.
+pub const STATE_DIR: &str = "/var/lib/wandpad";
+
+/// The record of what `wandpad setup` created. `--remove` reverses this
+/// instead of touching every member of a possibly shared `uinput` group.
+pub const STATE_PATH: &str = "/var/lib/wandpad/setup-state.json";
+
+/// What setup created on this machine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SetupState {
+    pub group: String,
+    pub rule_path: String,
+    /// True only when this setup created the group; a group that already
+    /// existed may belong to another tool and is never deleted.
+    pub created_group: bool,
+    /// The users setup added. Removal touches only these accounts.
+    pub added_users: Vec<String>,
+}
+
+impl Default for SetupState {
+    fn default() -> Self {
+        Self {
+            group: GROUP.to_owned(),
+            rule_path: RULE_PATH.to_owned(),
+            created_group: false,
+            added_users: Vec::new(),
+        }
+    }
+}
+
+impl SetupState {
+    /// Read the state file. A missing file is `Ok(None)`; malformed JSON is an
+    /// error so the caller can fall back to the conservative legacy path.
+    pub fn load(path: &Path) -> Result<Option<Self>, String> {
+        match fs::read_to_string(path) {
+            Ok(text) => Self::from_json(&text).map(Some),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(format!("could not read {}: {error}", path.display())),
+        }
+    }
+
+    pub fn from_json(text: &str) -> Result<Self, String> {
+        serde_json::from_str(text).map_err(|error| format!("invalid setup state: {error}"))
+    }
+
+    pub fn to_json(&self) -> String {
+        let mut text = serde_json::to_string_pretty(self).expect("setup state serializes");
+        text.push('\n');
+        text
+    }
+
+    /// Fold one successful setup run into the record: the group is recorded
+    /// as created only if it was absent, and only the invoking user is added.
+    pub fn record(&mut self, user: &str, group_existed: bool, user_in_group: bool) {
+        self.group = GROUP.to_owned();
+        self.rule_path = RULE_PATH.to_owned();
+        if !group_existed {
+            self.created_group = true;
+        }
+        if !user_in_group && !self.added_users.iter().any(|name| name == user) {
+            self.added_users.push(user.to_owned());
+        }
+    }
+}
 
 /// One privileged command, optionally with stdin (used to write the rule).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,8 +196,20 @@ pub struct Step {
     pub command: ElevatedCommand,
 }
 
+/// The non-privileged facts the plan depends on, read once before planning.
+#[derive(Debug, Clone, Default)]
+pub struct Facts {
+    pub group_exists: bool,
+    pub user_in_group: bool,
+    pub prior: Option<SetupState>,
+}
+
 /// Build the idempotent setup plan for `user`.
-pub fn plan(user: &str) -> Vec<Step> {
+pub fn plan(user: &str, facts: &Facts) -> Vec<Step> {
+    let mut state = facts.prior.clone().unwrap_or_default();
+    state.record(user, facts.group_exists, facts.user_in_group);
+    let state_json = state.to_json();
+
     vec![
         Step {
             title: "Load the uinput kernel module".to_owned(),
@@ -174,14 +257,38 @@ pub fn plan(user: &str) -> Vec<Step> {
             },
             command: ElevatedCommand::new("usermod", &["-aG", GROUP, user]),
         },
+        Step {
+            title: format!("Record what setup created in {STATE_DIR}"),
+            check: Check::Always,
+            command: ElevatedCommand::new(
+                "install",
+                &["-d", "-m", "0755", "-o", "0", "-g", "0", STATE_DIR],
+            ),
+        },
+        Step {
+            title: "Write the setup state file".to_owned(),
+            check: Check::Always,
+            // Remove first so a pre-existing symlink is replaced, not followed.
+            command: ElevatedCommand::new(
+                "sh",
+                &[
+                    "-c",
+                    &format!("rm -f {STATE_PATH}; umask 022; exec tee {STATE_PATH}"),
+                ],
+            )
+            .with_stdin(&state_json),
+        },
     ]
 }
 
-/// Read-only checks used to skip completed steps.
+/// Read-only checks used to skip completed steps and to plan a removal.
 pub trait Probe {
     fn group_exists(&self, group: &str) -> bool;
     fn file_matches(&self, path: &str, content: &str) -> bool;
+    fn file_exists(&self, path: &str) -> bool;
     fn user_in_group(&self, user: &str, group: &str) -> bool;
+    /// Supplementary and primary-group members.
+    fn group_members(&self, group: &str) -> Vec<String>;
 }
 
 /// Run privileged commands through `pkexec`.
@@ -223,6 +330,52 @@ impl Probe for SystemProbe {
         fs::read_to_string(path).is_ok_and(|current| current == content)
     }
 
+    fn file_exists(&self, path: &str) -> bool {
+        Path::new(path).exists()
+    }
+
+    fn group_members(&self, group: &str) -> Vec<String> {
+        let Ok(output) = Command::new("getent")
+            .args(["group", group])
+            .stdin(Stdio::null())
+            .output()
+        else {
+            return Vec::new();
+        };
+        if !output.status.success() {
+            return Vec::new();
+        }
+        let entry = String::from_utf8_lossy(&output.stdout);
+        let fields: Vec<&str> = entry.trim_end().split(':').collect();
+        if fields.len() < 4 {
+            return Vec::new();
+        }
+        let gid = fields[2];
+        let mut members: Vec<String> = fields[3]
+            .split(',')
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .collect();
+        // A user whose primary group is `group` does not appear in getent
+        // group's member list, but `groupdel` would still refuse.
+        if let Ok(passwd) = Command::new("getent")
+            .arg("passwd")
+            .stdin(Stdio::null())
+            .output()
+        {
+            for line in String::from_utf8_lossy(&passwd.stdout).lines() {
+                let fields: Vec<&str> = line.split(':').collect();
+                if fields.len() >= 4
+                    && fields[3] == gid
+                    && !members.iter().any(|name| name == fields[0])
+                {
+                    members.push(fields[0].to_owned());
+                }
+            }
+        }
+        members
+    }
+
     fn user_in_group(&self, user: &str, group: &str) -> bool {
         Command::new("id")
             .args(["-nG", user])
@@ -237,36 +390,69 @@ impl Probe for SystemProbe {
     }
 }
 
+/// Spawn one command, optionally through `pkexec`, and capture its output.
+fn invoke_command(
+    command: &ElevatedCommand,
+    elevate: bool,
+) -> Result<std::process::Output, String> {
+    let mut process = if elevate {
+        let mut process = Command::new("pkexec");
+        process.arg(&command.program);
+        process
+    } else {
+        Command::new(&command.program)
+    };
+    let mut child = process
+        .args(&command.args)
+        .stdin(if command.stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("could not start {}: {error}", command.program))?;
+
+    if let Some(input) = &command.stdin {
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        stdin
+            .write_all(input.as_bytes())
+            .and_then(|()| stdin.flush())
+            .map_err(|error| format!("could not write to {} stdin: {error}", command.program))?;
+    }
+
+    child
+        .wait_with_output()
+        .map_err(|error| format!("could not wait for {}: {error}", command.program))
+}
+
 /// The real runner: every command goes through the desktop's `pkexec` prompt.
 #[derive(Debug, Default)]
 pub struct SystemRunner;
 
 impl SystemRunner {
     fn invoke(&self, command: &ElevatedCommand) -> Result<std::process::Output, String> {
-        let mut child = Command::new("pkexec")
-            .arg(&command.program)
-            .args(&command.args)
-            .stdin(if command.stdin.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|error| format!("could not start pkexec: {error}"))?;
+        invoke_command(command, true)
+    }
+}
 
-        if let Some(input) = &command.stdin {
-            let mut stdin = child.stdin.take().expect("piped stdin");
-            stdin
-                .write_all(input.as_bytes())
-                .and_then(|()| stdin.flush())
-                .map_err(|error| format!("could not write to pkexec stdin: {error}"))?;
+/// Runs privileged commands directly. Used by `--remove` when setup is
+/// already running as root, including from the package manager's pre-remove
+/// hook, where no desktop polkit agent exists.
+#[derive(Debug, Default)]
+pub struct DirectRunner;
+
+impl CommandRunner for DirectRunner {
+    fn run(&self, command: &ElevatedCommand) -> Result<(), String> {
+        let output = invoke_command(command, false)?;
+        if output.status.success() {
+            return Ok(());
         }
-
-        child
-            .wait_with_output()
-            .map_err(|error| format!("could not wait for pkexec: {error}"))
+        Err(failure_detail(
+            output.status,
+            &String::from_utf8_lossy(&output.stderr),
+        ))
     }
 }
 
@@ -450,6 +636,105 @@ pub fn execute(
     }
 }
 
+/// A `groupdel` guarded so it only ever deletes an empty group.
+fn groupdel_command(group: &str) -> ElevatedCommand {
+    let script = format!(
+        "if gid=$(getent group {group} | cut -d: -f3); then \
+         if [ -z \"$(getent group {group} | cut -d: -f4)\" ] \
+         && ! getent passwd | cut -d: -f4 | grep -qx \"$gid\"; then \
+         groupdel {group}; fi; fi"
+    );
+    ElevatedCommand::new("sh", &["-c", &script])
+}
+
+/// Build the plan that reverses exactly what setup recorded.
+///
+/// With a state file, only the recorded users are removed from the recorded
+/// group and the group is deleted only if setup created it and it is empty.
+/// Without a state file (a setup run from an older version), the fallback is
+/// deliberately conservative: delete the rule only if its bytes are still
+/// setup's, remove only the invoking user, and leave the group in place when
+/// it still has any member.
+pub fn removal_plan(state: Option<&SetupState>, user: &str, probe: &dyn Probe) -> Vec<Step> {
+    let mut steps = Vec::new();
+
+    let recorded_rule = state.map(|state| state.rule_path.clone());
+    let rule = match &recorded_rule {
+        Some(path) if probe.file_exists(path) => Some(path.clone()),
+        Some(_) => None,
+        None if probe.file_matches(RULE_PATH, RULE) => Some(RULE_PATH.to_owned()),
+        None => None,
+    };
+    if let Some(path) = rule {
+        steps.push(Step {
+            title: format!("Remove the udev rule at {path}"),
+            check: Check::Always,
+            command: ElevatedCommand::new("rm", &["-f", &path]),
+        });
+        steps.push(Step {
+            title: "Reload the udev rules".to_owned(),
+            check: Check::Always,
+            command: ElevatedCommand::new("udevadm", &["control", "--reload-rules"]),
+        });
+        steps.push(Step {
+            title: "Re-apply the kernel default to /dev/uinput".to_owned(),
+            check: Check::Always,
+            command: ElevatedCommand::new("udevadm", &["trigger", "--name-match=uinput"]),
+        });
+    }
+
+    let group = state.map_or(GROUP, |state| state.group.as_str());
+    let recorded_users = state.map(|state| state.added_users.clone());
+    let users: Vec<String> = match recorded_users {
+        Some(recorded) => recorded
+            .into_iter()
+            .filter(|name| probe.user_in_group(name, group))
+            .collect(),
+        None if probe.user_in_group(user, group) => vec![user.to_owned()],
+        None => Vec::new(),
+    };
+    for name in &users {
+        steps.push(Step {
+            title: format!("Remove {name} from the `{group}` group"),
+            check: Check::Always,
+            command: ElevatedCommand::new("gpasswd", &["-d", name, group]),
+        });
+    }
+
+    // A group setup created is deleted only when nothing else is in it. A
+    // group that already existed belongs to someone else and is never
+    // deleted, even when it happens to be empty.
+    let created_group = state.is_none_or(|state| state.created_group);
+    let remaining: Vec<String> = probe
+        .group_members(group)
+        .into_iter()
+        .filter(|name| !users.contains(name))
+        .collect();
+    if created_group && probe.group_exists(group) && remaining.is_empty() {
+        steps.push(Step {
+            title: format!("Delete the empty `{group}` group"),
+            check: Check::Always,
+            command: groupdel_command(group),
+        });
+    }
+
+    if state.is_some() {
+        steps.push(Step {
+            title: format!("Remove the setup state in {STATE_DIR}"),
+            check: Check::Always,
+            command: ElevatedCommand::new(
+                "sh",
+                &[
+                    "-c",
+                    &format!("rm -f {STATE_PATH}; rmdir {STATE_DIR} 2>/dev/null || true"),
+                ],
+            ),
+        });
+    }
+
+    steps
+}
+
 /// A login name safe to pass to `usermod` and embed in a generated script.
 pub(crate) fn validate_user(name: &str) -> bool {
     !name.is_empty()
@@ -483,8 +768,8 @@ fn current_user() -> Option<String> {
     validate_user(name).then(|| name.to_owned())
 }
 
-/// Run `wandpad setup`.
-pub fn run(dry_run: bool) -> ExitCode {
+/// Run `wandpad setup`, or `wandpad setup --remove`.
+pub fn run(dry_run: bool, remove: bool) -> ExitCode {
     if !cfg!(target_os = "linux") {
         return unsupported_platform();
     }
@@ -496,11 +781,114 @@ pub fn run(dry_run: bool) -> ExitCode {
         return ExitCode::FAILURE;
     };
 
+    if remove {
+        run_remove(&user, dry_run)
+    } else {
+        run_apply(&user, dry_run)
+    }
+}
+
+fn load_state() -> Option<SetupState> {
+    match SetupState::load(Path::new(STATE_PATH)) {
+        Ok(state) => state,
+        Err(reason) => {
+            eprintln!(
+                "wandpad: warning: {reason}; falling back to removing only the invoking \
+                 user and a udev rule that still matches setup's."
+            );
+            None
+        }
+    }
+}
+
+fn run_apply(user: &str, dry_run: bool) -> ExitCode {
+    let probe = SystemProbe;
+    let facts = Facts {
+        group_exists: probe.group_exists(GROUP),
+        user_in_group: probe.user_in_group(user, GROUP),
+        prior: load_state(),
+    };
     print_intro(dry_run);
-    let plan = plan(&user);
-    let outcome = execute(&plan, &SystemProbe, &SystemRunner, dry_run);
+    let plan = plan(user, &facts);
+    let outcome = execute(&plan, &probe, &SystemRunner, dry_run);
     print_outcome(&outcome);
     finish(dry_run, &outcome)
+}
+
+fn run_remove(user: &str, dry_run: bool) -> ExitCode {
+    let probe = SystemProbe;
+    let state = load_state();
+    let plan = removal_plan(state.as_ref(), user, &probe);
+    if plan.is_empty() {
+        println!("Nothing to remove: no setup-created udev rule or group membership was found.");
+        return ExitCode::SUCCESS;
+    }
+
+    print_remove_intro(dry_run);
+    let direct = DirectRunner;
+    let system = SystemRunner;
+    let runner: &dyn CommandRunner = if effective_root() { &direct } else { &system };
+    let outcome = execute(&plan, &probe, runner, dry_run);
+    print_outcome(&outcome);
+    finish_remove(dry_run, &outcome, &probe)
+}
+
+/// Whether the process already has root; package hooks run as root and must
+/// not go through `pkexec`.
+#[cfg(unix)]
+fn effective_root() -> bool {
+    // SAFETY: geteuid has no preconditions and does not dereference pointers.
+    unsafe { libc::geteuid() == 0 }
+}
+
+#[cfg(not(unix))]
+fn effective_root() -> bool {
+    false
+}
+
+fn print_remove_intro(dry_run: bool) {
+    println!(
+        "wandpad setup --remove{}: undo the /dev/uinput permission setup",
+        if dry_run { " (dry run)" } else { "" }
+    );
+    println!(
+        "This removes the udev rule and the group memberships setup recorded in {STATE_PATH}. \
+         It never removes accounts it did not add, and deletes the group only when empty."
+    );
+    if dry_run {
+        println!("Dry run: nothing below will be changed.");
+    }
+    println!();
+}
+
+fn finish_remove(dry_run: bool, outcome: &Outcome, probe: &dyn Probe) -> ExitCode {
+    if outcome.failed() {
+        eprintln!();
+        eprintln!(
+            "wandpad setup --remove stopped at the failed step. Fix the reason above and run \
+             it again; completed steps are skipped."
+        );
+        return ExitCode::FAILURE;
+    }
+
+    if dry_run {
+        println!();
+        println!("Dry run only. Run `wandpad setup --remove` to apply these changes.");
+        return ExitCode::SUCCESS;
+    }
+
+    println!();
+    println!("Permission setup removed.");
+    if probe.group_exists(GROUP) && !probe.group_members(GROUP).is_empty() {
+        println!(
+            "The `{GROUP}` group was left in place because it still has other members; \
+             only the memberships setup added were removed."
+        );
+    }
+    println!(
+        "Log out and back in so the removed `{GROUP}` membership stops applying to this session."
+    );
+    ExitCode::SUCCESS
 }
 
 fn unsupported_platform() -> ExitCode {
@@ -637,8 +1025,11 @@ mod tests {
     #[derive(Default)]
     struct FakeProbe {
         group_exists: bool,
+        file_exists: bool,
         rule_matches: bool,
         user_in_group: bool,
+        members: Vec<String>,
+        in_group: Vec<String>,
     }
 
     impl Probe for FakeProbe {
@@ -650,8 +1041,24 @@ mod tests {
             self.rule_matches
         }
 
-        fn user_in_group(&self, _user: &str, _group: &str) -> bool {
-            self.user_in_group
+        fn file_exists(&self, _path: &str) -> bool {
+            self.file_exists
+        }
+
+        fn user_in_group(&self, user: &str, _group: &str) -> bool {
+            self.user_in_group || self.in_group.iter().any(|name| name == user)
+        }
+
+        fn group_members(&self, _group: &str) -> Vec<String> {
+            self.members.clone()
+        }
+    }
+
+    fn planned(probe: &FakeProbe) -> Facts {
+        Facts {
+            group_exists: probe.group_exists,
+            user_in_group: probe.user_in_group,
+            prior: None,
         }
     }
 
@@ -698,7 +1105,8 @@ mod tests {
 
     #[test]
     fn the_plan_covers_the_module_group_rule_and_membership() {
-        let plan = plan("kirill");
+        let facts = Facts::default();
+        let plan = plan("kirill", &facts);
         let programs: Vec<&str> = plan
             .iter()
             .map(|step| step.command.program.as_str())
@@ -718,7 +1126,8 @@ mod tests {
 
     #[test]
     fn every_privileged_step_goes_through_pkexec() {
-        let plan = plan("kirill");
+        let facts = Facts::default();
+        let plan = plan("kirill", &facts);
         for step in &plan {
             assert!(step.command.display().starts_with("pkexec "));
         }
@@ -730,22 +1139,29 @@ mod tests {
             group_exists: true,
             rule_matches: true,
             user_in_group: true,
+            ..FakeProbe::default()
         };
         let runner = FakeRunner::default();
-        let outcome = execute(&plan("kirill"), &probe, &runner, false);
+        let outcome = execute(&plan("kirill", &planned(&probe)), &probe, &runner, false);
 
         for step in &outcome.steps {
-            if step.command.program == "groupadd"
-                || step.command.program == "tee"
-                || step.command.program == "usermod"
+            let rule_write = step.command.program == "tee"
+                && step
+                    .command
+                    .args
+                    .first()
+                    .is_some_and(|path| path == RULE_PATH);
+            if step.command.program == "groupadd" || rule_write || step.command.program == "usermod"
             {
                 assert_eq!(step.status, StepStatus::Skipped, "{}", step.title);
             }
         }
         assert!(
-            runner.calls().iter().all(|call| call.program != "groupadd"
-                && call.program != "tee"
-                && call.program != "usermod"),
+            runner.calls().iter().all(|call| {
+                let rule_write = call.program == "tee"
+                    && call.args.first().is_some_and(|path| path == RULE_PATH);
+                call.program != "groupadd" && !rule_write && call.program != "usermod"
+            }),
             "completed steps must not run a second time"
         );
     }
@@ -756,9 +1172,10 @@ mod tests {
             group_exists: true,
             rule_matches: true,
             user_in_group: true,
+            ..FakeProbe::default()
         };
         let runner = FakeRunner::default();
-        execute(&plan("kirill"), &probe, &runner, false);
+        execute(&plan("kirill", &planned(&probe)), &probe, &runner, false);
 
         let programs: Vec<String> = runner
             .calls()
@@ -774,7 +1191,7 @@ mod tests {
     fn a_dry_run_changes_nothing_and_shows_the_commands() {
         let probe = FakeProbe::default();
         let runner = FakeRunner::default();
-        let outcome = execute(&plan("kirill"), &probe, &runner, true);
+        let outcome = execute(&plan("kirill", &planned(&probe)), &probe, &runner, true);
 
         assert!(runner.calls().is_empty(), "dry-run must not execute");
         assert!(outcome.steps.iter().any(|step| {
@@ -788,9 +1205,10 @@ mod tests {
             group_exists: true,
             rule_matches: true,
             user_in_group: false,
+            ..FakeProbe::default()
         };
         let runner = FakeRunner::default();
-        let outcome = execute(&plan("kirill"), &probe, &runner, true);
+        let outcome = execute(&plan("kirill", &planned(&probe)), &probe, &runner, true);
 
         assert!(runner.calls().is_empty(), "dry-run must not execute");
         let usermod = outcome
@@ -850,8 +1268,9 @@ mod tests {
 
     #[test]
     fn the_relogin_notice_only_follows_a_real_membership_change() {
+        let probe = FakeProbe::default();
         let changed = execute(
-            &plan("kirill"),
+            &plan("kirill", &planned(&probe)),
             &FakeProbe::default(),
             &FakeRunner::default(),
             false,
@@ -860,11 +1279,12 @@ mod tests {
         assert!(relogin_notice(true).is_some());
 
         let already_member = execute(
-            &plan("kirill"),
+            &plan("kirill", &planned(&probe)),
             &FakeProbe {
                 group_exists: true,
                 rule_matches: true,
                 user_in_group: true,
+                ..FakeProbe::default()
             },
             &FakeRunner::default(),
             false,
@@ -898,7 +1318,12 @@ mod tests {
             fail_program: Some("groupadd".to_owned()),
             ..FakeRunner::default()
         };
-        let outcome = execute(&plan("kirill"), &FakeProbe::default(), &runner, false);
+        let outcome = execute(
+            &plan("kirill", &Facts::default()),
+            &FakeProbe::default(),
+            &runner,
+            false,
+        );
 
         assert!(outcome.failed());
         let failed = outcome
@@ -921,7 +1346,12 @@ mod tests {
     #[test]
     fn a_complete_run_applies_every_missing_step() {
         let runner = FakeRunner::default();
-        let outcome = execute(&plan("kirill"), &FakeProbe::default(), &runner, false);
+        let outcome = execute(
+            &plan("kirill", &Facts::default()),
+            &FakeProbe::default(),
+            &runner,
+            false,
+        );
 
         assert!(!outcome.failed());
         assert!(
@@ -936,5 +1366,254 @@ mod tests {
                 .iter()
                 .any(|step| step.status == StepStatus::Applied)
         );
+    }
+
+    fn written_state(plan: &[Step]) -> SetupState {
+        let step = plan
+            .iter()
+            .find(|step| {
+                step.command.stdin.is_some()
+                    && step.command.args.iter().any(|arg| arg.contains(STATE_PATH))
+            })
+            .expect("the plan writes the setup state");
+        SetupState::from_json(step.command.stdin.as_deref().expect("state content"))
+            .expect("the written state is valid JSON")
+    }
+
+    #[test]
+    fn the_state_file_round_trips_and_fills_legacy_defaults() {
+        let state = SetupState {
+            group: "uinput".to_owned(),
+            rule_path: RULE_PATH.to_owned(),
+            created_group: true,
+            added_users: vec!["alice".to_owned()],
+        };
+        assert_eq!(
+            SetupState::from_json(&state.to_json()).expect("round trip"),
+            state
+        );
+
+        // A state file from a version before a field existed still loads.
+        let legacy = SetupState::from_json(r#"{"created_group": true}"#).expect("legacy state");
+        assert_eq!(legacy.group, GROUP);
+        assert_eq!(legacy.rule_path, RULE_PATH);
+        assert!(legacy.created_group);
+        assert!(legacy.added_users.is_empty());
+    }
+
+    #[test]
+    fn a_malformed_state_file_is_an_error_not_a_panic() {
+        assert!(SetupState::from_json("{not json").is_err());
+    }
+
+    #[test]
+    fn setup_records_only_the_group_rule_and_user_it_added() {
+        let facts = Facts {
+            group_exists: false,
+            user_in_group: false,
+            prior: None,
+        };
+        let state = written_state(&plan("alice", &facts));
+        assert!(state.created_group, "setup created the group");
+        assert_eq!(state.added_users, vec!["alice"]);
+
+        // A group that already existed is not recorded as setup's.
+        let shared = written_state(&plan(
+            "bob",
+            &Facts {
+                group_exists: true,
+                user_in_group: false,
+                ..Facts::default()
+            },
+        ));
+        assert!(!shared.created_group);
+        assert_eq!(shared.added_users, vec!["bob"]);
+
+        // Re-running setup neither duplicates the user nor forgets the group.
+        let prior = SetupState {
+            created_group: true,
+            added_users: vec!["alice".to_owned()],
+            ..SetupState::default()
+        };
+        let rerun = written_state(&plan(
+            "alice",
+            &Facts {
+                group_exists: true,
+                user_in_group: true,
+                prior: Some(prior),
+            },
+        ));
+        assert!(rerun.created_group);
+        assert_eq!(rerun.added_users, vec!["alice"]);
+    }
+
+    fn removal_commands(plan: &[Step]) -> Vec<Vec<String>> {
+        plan.iter().map(|step| step.command.args.clone()).collect()
+    }
+
+    #[test]
+    fn removal_reverses_exactly_the_recorded_changes() {
+        let state = SetupState {
+            created_group: true,
+            added_users: vec!["alice".to_owned()],
+            ..SetupState::default()
+        };
+        let probe = FakeProbe {
+            group_exists: true,
+            file_exists: true,
+            in_group: vec!["alice".to_owned()],
+            members: vec!["alice".to_owned()],
+            ..FakeProbe::default()
+        };
+        let plan = removal_plan(Some(&state), "alice", &probe);
+        let commands = removal_commands(&plan);
+
+        assert!(commands.contains(&vec!["-f".to_owned(), RULE_PATH.to_owned()]));
+        assert!(commands.iter().any(|args| {
+            args.len() == 3 && args[0] == "-d" && args[1] == "alice" && args[2] == GROUP
+        }));
+        assert!(
+            plan.iter()
+                .any(|step| step.command.args.iter().any(|arg| arg.contains("groupdel"))),
+            "the empty created group is deleted"
+        );
+        assert!(
+            plan.iter().any(|step| step
+                .command
+                .args
+                .iter()
+                .any(|arg| arg.contains(&format!("rm -f {STATE_PATH}")))),
+            "the state file is cleaned up"
+        );
+        assert!(
+            commands
+                .iter()
+                .all(|args| !args.contains(&"bob".to_owned())),
+            "users setup did not add are untouched"
+        );
+    }
+
+    #[test]
+    fn a_shared_group_with_other_members_is_left_in_place() {
+        let state = SetupState {
+            created_group: true,
+            added_users: vec!["alice".to_owned()],
+            ..SetupState::default()
+        };
+        let probe = FakeProbe {
+            group_exists: true,
+            file_exists: true,
+            in_group: vec!["alice".to_owned()],
+            members: vec!["alice".to_owned(), "bob".to_owned()],
+            ..FakeProbe::default()
+        };
+        let plan = removal_plan(Some(&state), "alice", &probe);
+        assert!(
+            !plan
+                .iter()
+                .any(|step| step.command.args.iter().any(|arg| arg.contains("groupdel"))),
+            "a group with another member must survive"
+        );
+        assert!(
+            plan.iter().any(|step| step.command.program == "gpasswd"),
+            "the recorded member is still removed"
+        );
+    }
+
+    #[test]
+    fn a_group_setup_did_not_create_is_never_deleted() {
+        let state = SetupState {
+            created_group: false,
+            added_users: vec!["alice".to_owned()],
+            ..SetupState::default()
+        };
+        let probe = FakeProbe {
+            group_exists: true,
+            file_exists: true,
+            in_group: vec!["alice".to_owned()],
+            members: Vec::new(),
+            ..FakeProbe::default()
+        };
+        let plan = removal_plan(Some(&state), "alice", &probe);
+        assert!(
+            !plan
+                .iter()
+                .any(|step| step.command.args.iter().any(|arg| arg.contains("groupdel"))),
+            "a pre-existing group belongs to someone else"
+        );
+    }
+
+    #[test]
+    fn a_second_removal_is_idempotent() {
+        let state = SetupState {
+            created_group: true,
+            added_users: vec!["alice".to_owned()],
+            ..SetupState::default()
+        };
+        let probe = FakeProbe::default();
+        let plan = removal_plan(Some(&state), "alice", &probe);
+        assert!(
+            !plan.iter().any(|step| step.command.program == "gpasswd"),
+            "an absent membership is not removed twice"
+        );
+        assert!(
+            !plan.iter().any(|step| step.command.program == "rm"),
+            "an absent rule is not removed twice"
+        );
+
+        let runner = FakeRunner::default();
+        let outcome = execute(&plan, &probe, &runner, false);
+        assert!(!outcome.failed());
+
+        assert!(removal_plan(None, "alice", &probe).is_empty());
+    }
+
+    #[test]
+    fn a_legacy_state_falls_back_to_the_matching_rule_and_invoking_user() {
+        let probe = FakeProbe {
+            group_exists: true,
+            rule_matches: true,
+            user_in_group: true,
+            members: vec!["alice".to_owned(), "bob".to_owned()],
+            ..FakeProbe::default()
+        };
+        let plan = removal_plan(None, "alice", &probe);
+        let commands = removal_commands(&plan);
+
+        assert!(commands.contains(&vec!["-f".to_owned(), RULE_PATH.to_owned()]));
+        assert!(commands.iter().any(|args| {
+            args.len() == 3 && args[0] == "-d" && args[1] == "alice" && args[2] == GROUP
+        }));
+        assert!(
+            !plan
+                .iter()
+                .any(|step| step.command.args.iter().any(|arg| arg.contains("groupdel"))),
+            "a non-empty shared group is not deleted"
+        );
+
+        // A rule this tool did not write (different bytes) is not touched.
+        let foreign = FakeProbe {
+            rule_matches: false,
+            ..FakeProbe::default()
+        };
+        assert!(removal_plan(None, "alice", &foreign).is_empty());
+    }
+
+    #[test]
+    fn apply_records_the_state_only_after_the_membership_step() {
+        let facts = Facts::default();
+        let plan = plan("alice", &facts);
+        let usermod = plan
+            .iter()
+            .position(|step| step.command.program == "usermod")
+            .expect("a membership step");
+        let state = plan
+            .iter()
+            .position(|step| {
+                step.command.stdin.is_some()
+                    && step.command.args.iter().any(|arg| arg.contains(STATE_PATH))
+            })
+            .expect("a state step");
+        assert!(state > usermod, "a failed usermod must not claim the user");
     }
 }

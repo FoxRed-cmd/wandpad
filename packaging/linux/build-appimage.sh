@@ -55,7 +55,8 @@ fi
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/wandpad-appimage.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT INT TERM
 
-APPDIR=$WORK/Wandpad.AppDir
+# The AppDir name must match the desktop file and the application id.
+APPDIR=$WORK/wandpad.AppDir
 install -d "$APPDIR/usr/bin" \
     "$APPDIR/usr/share/applications" \
     "$APPDIR/usr/share/icons/hicolor/256x256/apps" \
