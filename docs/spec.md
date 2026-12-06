@@ -147,10 +147,10 @@ Notifications: Session started / reconnected / taken over while the window is hi
 | Platform | Artifact |
 | --- | --- |
 | Windows 10/11 | NSIS per-user installer in `%LOCALAPPDATA%`, HKCU autostart, no code signing (SmartScreen warning), firewall via the standard Windows prompt |
-| Ubuntu/Debian | `.deb` + tarball; `wandpad setup` for group/udev; systemd `--user` unit |
-| Fedora | `.rpm` + tarball; same setup; COPR later if wanted |
-| Arch | AUR (source + binary) |
-| Any Linux | AppImage with `wandpad setup` for permissions |
+| Ubuntu/Debian | `.deb`; `wandpad setup` for group/udev; systemd `--user` unit |
+| Fedora | `.rpm`; same setup; COPR later if wanted |
+| Arch | AUR `wandpad-git` (VCS, publishable now) and a release `wandpad` template whose checksum is filled in after the tag |
+| Any Linux | `wandpad-$version-linux-x86_64.tar.gz` (binary, unit, desktop, icons, docs) and AppImage with `wandpad setup` for permissions; neither installs the unit automatically |
 | Android | Signed APK on GitHub Releases; F-Droid later; no Play Store, no Play Services |
 
 No auto-update: a version check and a link. No Flatpak/Snap (uinput). Support: Windows 10/11; Linux Wayland on GNOME, KDE and wlroots; X11; Ubuntu LTS, Fedora and Arch. Everything else best effort.
@@ -161,11 +161,12 @@ No auto-update: a version check and a link. No Flatpak/Snap (uinput). Support: W
 host/        Rust crate: src/{net,pairing,proto,input,text,ui,config,cli}
 client/      Android Gradle project
 protocol/    fixtures (JSON) used by both sides' tests
+packaging/   nfpm.yaml, AUR recipes, AppImage builder and removal hooks
 docs/        spec.md, adr/, protocol notes as they grow
 GLOSSARY.md  LICENSE-MIT  README.md
 ```
 
-CI: `cargo fmt --check`, clippy `-D warnings`, tests on Linux and Windows; `./gradlew assembleDebug test lint` with JDK 21; protocol fixtures validated on both sides. Release workflow builds Linux (glibc baseline) and Windows binaries, `.deb`, `.rpm`, AppImage, NSIS and the APK. Host and Client share one `vX.Y.Z` tag; wire protocol stays `proto: 1`.
+CI: `cargo fmt --check`, clippy `-D warnings`, tests on Linux and Windows; `./gradlew assembleDebug test lint` with JDK 21; protocol fixtures validated on both sides. Release workflow builds Linux (glibc baseline) and Windows binaries, `.deb`, `.rpm`, the Linux tarball, AppImage, NSIS and the APK; AUR recipes are built by users. Host and Client share one `vX.Y.Z` tag; wire protocol stays `proto: 1`.
 
 ## 11. Milestones
 

@@ -20,6 +20,7 @@ Grab `Wandpad-<version>-setup.exe` from a GitHub Release and run it; it installs
 host/        Rust crate: the Host
 client/      Android Gradle project: the Client
 protocol/    shared JSON fixtures used by both sides' tests
+packaging/   nfpm, AUR, AppImage and package-removal scripts
 docs/        spec, ADRs and agent notes
 ```
 
@@ -42,6 +43,26 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
+## Install on Linux
+
+Release artifacts are a `.deb` (Ubuntu/Debian), `.rpm` (Fedora), a
+`wandpad-$version-linux-x86_64.tar.gz`, an AppImage, and an AUR `wandpad-git`
+recipe. The system packages install the Host binary, icons, desktop entry and
+a systemd user unit; the AppImage does not install the unit. Then run the
+one-time permission setup and log out and back in:
+
+```sh
+sudo apt install ./wandpad_<version>-1_amd64.deb   # or dnf / AUR / tarball / AppImage
+wandpad setup
+```
+
+`wandpad setup` creates the dedicated `uinput` group, installs the udev rule
+for `/dev/uinput` and loads the module through one `pkexec` prompt. It records
+what it created; the package pre-remove hooks run `wandpad setup --remove`,
+which removes that rule and only the memberships setup added. Install commands,
+portal/clipboard notes and uninstall/rollback are in
+[docs/linux.md](docs/linux.md).
+
 ## Build and test the Client
 
 ```sh
@@ -53,12 +74,43 @@ cd client
 
 The unit tests read the shared fixtures from `protocol/fixtures`; Gradle passes their location to the tests, so no extra setup is needed.
 
+## Install the Android Client
+
+Every [GitHub Release](https://github.com/FoxRed-cmd/wandpad/releases) carries a signed
+`app-release.apk`.
+
+1. On the phone, open the release page and download `app-release.apk`.
+2. Allow installs from that source: Android 8.0+ asks once under **Install unknown
+   apps**; enable it for the browser or file manager you use.
+3. Open the downloaded file and install it. The Client needs Android 8.0 or newer.
+   It does **not** need Google Play Services, a Play Store account or any Google
+   app.
+4. First run: open **Pair** in the Host window, scan the QR code, then approve the
+   request at the Host. Without a camera, enter the Host address and the 6-digit
+   code by hand and compare the fingerprint shown at both ends.
+
+Updates are manual downloads. The app asks GitHub for the latest release and, when
+it is newer, shows a non-blocking **Open release** link. The check is owned by the
+application and a successful answer is cached for the process, so rotating or
+reopening the Activity does not query GitHub again; failures are retried. The
+banner can be dismissed for that version. The app never downloads or installs an
+APK on its own. The Client contains no telemetry and no analytics SDK, and does
+not depend on Google Play Services.
+
 ## CI
 
 `.github/workflows/ci.yml` runs on every push to `main` and every pull request:
 
 - Host: `cargo fmt --check`, clippy with warnings denied and tests, on Linux and Windows.
-- Client: `assembleDebug`, unit tests and lint with JDK 21.
+- Client: `assembleDebug`, unit tests and lint with JDK 21, plus gates that fail
+  on Play Services/Firebase/analytics/Crashlytics in the release runtime
+  classpath or merged manifest.
+
+`.github/workflows/release-android.yml` builds and signs the APK for a strict
+`vMAJOR.MINOR.PATCH` tag (or a manual `workflow_dispatch` run), requires the tag
+to match `wandpad.version`, asserts `minSdk` 26 / `targetSdk` 36, and attaches the
+APK to the GitHub Release. The signing secrets are documented in
+[docs/release-android.md](docs/release-android.md).
 
 ## License
 

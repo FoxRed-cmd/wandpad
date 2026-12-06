@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Wandpad
+GenericName=Wireless Remote
+Comment=Control this computer from an Android phone on the local network
+Exec=wandpad
+Icon=wandpad
+Terminal=false
+StartupWMClass=wandpad
+Categories=Utility;
+Keywords=remote;keyboard;touchpad;pointer;media;
+StartupNotify=true
