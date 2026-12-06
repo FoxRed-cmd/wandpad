@@ -20,7 +20,7 @@ Grab `Wandpad-<version>-setup.exe` from a GitHub Release and run it; it installs
 host/        Rust crate: the Host
 client/      Android Gradle project: the Client
 protocol/    shared JSON fixtures used by both sides' tests
-packaging/   nfpm, AUR, AppImage and package-removal scripts
+packaging/   NSIS installer; nfpm, AUR, AppImage and package-removal scripts
 docs/        spec, ADRs and agent notes
 ```
 

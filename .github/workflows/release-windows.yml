@@ -1,9 +1,9 @@
 name: Windows release
 
-# Windows-only for now. #21 unifies the Linux, Windows and Android release
-# workflows and owns creating the GitHub Release. This workflow validates the
-# tag, builds the Host and NSIS installer, and uploads the installer artifact;
-# it has no write token and must not publish anything itself.
+# Windows-only for now; the unified release workflow will own creating the
+# GitHub Release. This workflow validates the tag, builds the Host and NSIS
+# installer, and uploads the installer artifact; it has no write token and
+# must not publish anything itself.
 on:
   push:
     tags: ["v*"]
