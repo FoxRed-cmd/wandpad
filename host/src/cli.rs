@@ -142,17 +142,19 @@ fn host(port_override: Option<u16>, input: BackendChoice) -> ExitCode {
     // their `text` Commands go straight to the backend on the same ordered
     // path. A backend that cannot type must not claim full text.
     let backend_capabilities = selection.backend.capabilities();
+    let backend = selection.backend;
     let (text, text_injector) = text_controller(
         &runtime,
         status.clone(),
         selection.kind,
         backend_capabilities,
+        Arc::clone(&backend),
     );
     let (server, address) = match bind_listener(
         &runtime,
         port,
         &status,
-        selection.backend,
+        backend,
         text_injector,
         identity,
         Arc::clone(&pairing),
@@ -207,6 +209,8 @@ enum TextPath {
     Native,
     /// The Wayland portal worker types it and publishes the grant state.
     Portal,
+    /// The wlroots clipboard injector types it and publishes `text_full`.
+    Clipboard,
     /// No backend can type arbitrary Unicode right now.
     Unavailable,
 }
@@ -217,9 +221,22 @@ enum TextPath {
 /// capability is usable: an X11 keymap that cannot carry Wandpad's keys would
 /// reject the `text` Command with `capability_denied`, so it must advertise
 /// `text_full: false` instead.
-fn text_path(kind: BackendKind, capabilities: Capabilities) -> TextPath {
+///
+/// The Wayland uinput backend uses the clipboard only on a wlroots-like
+/// desktop with data-control; every other Wayland desktop keeps the existing
+/// portal route unchanged.
+fn text_path(
+    kind: BackendKind,
+    capabilities: Capabilities,
+    wayland: crate::text::ClipboardRoute,
+) -> TextPath {
     match kind {
-        BackendKind::Uinput => TextPath::Portal,
+        BackendKind::Uinput if capabilities.keyboard => match wayland {
+            crate::text::ClipboardRoute::Clipboard => TextPath::Clipboard,
+            crate::text::ClipboardRoute::Portal => TextPath::Portal,
+            crate::text::ClipboardRoute::LayoutOnly => TextPath::Unavailable,
+        },
+        BackendKind::Uinput => TextPath::Unavailable,
         BackendKind::X11 | BackendKind::Windows if capabilities.keyboard => TextPath::Native,
         BackendKind::X11 | BackendKind::Windows | BackendKind::Fake => TextPath::Unavailable,
     }
@@ -230,8 +247,15 @@ fn text_controller(
     status: StatusHandle,
     kind: BackendKind,
     capabilities: Capabilities,
+    backend: Arc<dyn InputBackend>,
 ) -> (TextController, Option<Arc<dyn TextInjector>>) {
-    match text_path(kind, capabilities) {
+    let wayland = if kind == BackendKind::Uinput {
+        crate::text::clipboard_route()
+    } else {
+        crate::text::ClipboardRoute::Portal
+    };
+    match text_path(kind, capabilities, wayland) {
+        TextPath::Clipboard => crate::text::start_clipboard(status, backend),
         TextPath::Portal => {
             let controller =
                 crate::text::start_wayland(runtime.handle(), status, TokenStore::in_config_dir());
@@ -241,6 +265,10 @@ fn text_controller(
         TextPath::Native => (TextController::native(status), None),
         TextPath::Unavailable => {
             let reason = match kind {
+                BackendKind::Uinput => {
+                    "the wlroots compositor has no data-control protocol; \
+                     only layout keycodes are available"
+                }
                 BackendKind::Fake => "the fake backend records Commands instead of typing",
                 BackendKind::Windows => {
                     "the Windows keyboard backend is not usable; full text is unavailable"
@@ -347,6 +375,8 @@ fn serve_listener(
 mod tests {
     use super::*;
     use crate::config::DEFAULT_PORT;
+    use crate::input::FakeBackend;
+    use crate::text::ClipboardRoute;
     use clap::CommandFactory;
     use clap::error::ErrorKind;
 
@@ -420,19 +450,44 @@ mod tests {
     #[test]
     fn native_text_backends_bypass_the_portal_injector() {
         assert_eq!(
-            text_path(BackendKind::X11, Capabilities::ALL),
+            text_path(BackendKind::X11, Capabilities::ALL, ClipboardRoute::Portal),
             TextPath::Native
         );
         assert_eq!(
-            text_path(BackendKind::Windows, Capabilities::ALL),
+            text_path(
+                BackendKind::Windows,
+                Capabilities::ALL,
+                ClipboardRoute::Portal
+            ),
             TextPath::Native
         );
         assert_eq!(
-            text_path(BackendKind::Uinput, Capabilities::ALL),
+            text_path(
+                BackendKind::Uinput,
+                Capabilities::ALL,
+                ClipboardRoute::Portal
+            ),
             TextPath::Portal
         );
         assert_eq!(
-            text_path(BackendKind::Fake, Capabilities::ALL),
+            text_path(
+                BackendKind::Uinput,
+                Capabilities::ALL,
+                ClipboardRoute::Clipboard
+            ),
+            TextPath::Clipboard
+        );
+        assert_eq!(
+            text_path(
+                BackendKind::Uinput,
+                Capabilities::ALL,
+                ClipboardRoute::LayoutOnly
+            ),
+            TextPath::Unavailable,
+            "a wlroots compositor without data-control must fall back, not claim the portal"
+        );
+        assert_eq!(
+            text_path(BackendKind::Fake, Capabilities::ALL, ClipboardRoute::Portal),
             TextPath::Unavailable
         );
     }
@@ -440,11 +495,27 @@ mod tests {
     #[test]
     fn an_unusable_keyboard_cannot_claim_native_text() {
         assert_eq!(
-            text_path(BackendKind::X11, Capabilities::MOUSE_ONLY),
+            text_path(
+                BackendKind::X11,
+                Capabilities::MOUSE_ONLY,
+                ClipboardRoute::Portal
+            ),
             TextPath::Unavailable
         );
         assert_eq!(
-            text_path(BackendKind::Windows, Capabilities::MOUSE_ONLY),
+            text_path(
+                BackendKind::Windows,
+                Capabilities::MOUSE_ONLY,
+                ClipboardRoute::Portal
+            ),
+            TextPath::Unavailable
+        );
+        assert_eq!(
+            text_path(
+                BackendKind::Uinput,
+                Capabilities::MOUSE_ONLY,
+                ClipboardRoute::Clipboard
+            ),
             TextPath::Unavailable
         );
     }
@@ -459,6 +530,7 @@ mod tests {
             status.clone(),
             BackendKind::X11,
             Capabilities::ALL,
+            Arc::new(FakeBackend::new()),
         );
 
         assert!(injector.is_none(), "native text has no portal injector");
@@ -477,6 +549,7 @@ mod tests {
             status.clone(),
             BackendKind::X11,
             Capabilities::MOUSE_ONLY,
+            Arc::new(FakeBackend::new()),
         );
 
         assert!(injector.is_none());

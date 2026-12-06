@@ -1107,6 +1107,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_lost_wlroots_clipboard_falls_back_in_order_and_keeps_the_session() {
+        use crate::text::TextController;
+        use crate::text::clipboard::{ClipboardInjector, FakeClipboard};
+
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let backend = Arc::new(OrderBackend { log: log.clone() });
+        let status = StatusHandle::new(17321);
+        let controller = TextController::clipboard(status.clone());
+        let injector: Arc<dyn TextInjector> = Arc::new(ClipboardInjector::new(
+            controller,
+            Box::new(FakeClipboard::failing_set(log.clone())),
+            backend.clone(),
+            Duration::ZERO,
+        ));
+        let (errors, _failures) = mpsc::unbounded_channel();
+        let queue = queue_with_commands([
+            Command::Text {
+                text: "Привет".to_owned(),
+            },
+            Command::Key {
+                code: 30,
+                down: true,
+            },
+        ]);
+
+        inject_commands(
+            queue,
+            backend,
+            Some(injector),
+            Arc::new(LatencyRecorder::new()),
+            errors,
+        )
+        .await;
+
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                "set:failed".to_owned(),
+                "layout:Привет".to_owned(),
+                "key:30".to_owned(),
+            ],
+            "the layout fallback stays in order and the Session is still alive"
+        );
+        assert!(!status.snapshot().text_full);
+        let notice = status.snapshot().text_notice.unwrap_or_default();
+        assert!(notice.contains("clipboard"), "{notice}");
+    }
+
+    #[tokio::test]
     async fn without_a_live_grant_text_stays_on_the_layout_path() {
         let log = Arc::new(std::sync::Mutex::new(Vec::new()));
         let injector = Arc::new(RecordingText {

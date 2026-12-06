@@ -21,6 +21,7 @@
 //! used only for text: motion, buttons, keys and media stay on uinput
 //! (ADR-0001).
 
+pub mod clipboard;
 pub mod controller;
 pub mod keysym;
 pub mod policy;
@@ -34,6 +35,10 @@ mod portal;
 #[cfg(test)]
 pub(crate) mod test_support;
 
+pub use clipboard::{
+    ClipboardError, ClipboardInjector, ClipboardRoute, Compositor, PASTE_RESTORE_DELAY,
+    restore_action, route,
+};
 pub use controller::{
     LockProbe, PortalError, PortalErrorKind, PortalEvent, PortalFactory, PortalGrant,
     PortalTransport, TextController,
@@ -72,6 +77,67 @@ pub fn start_wayland(
     TextController::without_portal(
         status,
         "the RemoteDesktop portal is only used by the Linux Wayland Host",
+    )
+}
+
+/// The pure route decision for this machine's desktop.
+///
+/// Non-Linux builds have no wlroots clipboard, so they keep the portal
+/// answer; the route is only consulted for the Wayland uinput backend.
+pub fn clipboard_route() -> ClipboardRoute {
+    #[cfg(target_os = "linux")]
+    {
+        let compositor = Compositor::current();
+        // Do not touch data-control on GNOME/KDE: they keep the portal, and a
+        // failed probe would only add a misleading startup warning.
+        let data_control = compositor == Compositor::Wlroots && clipboard::data_control_available();
+        route(compositor, data_control)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        ClipboardRoute::Portal
+    }
+}
+
+/// Start the wlroots clipboard text path on a Linux Host.
+///
+/// Returns no injector on non-Linux targets, so the caller publishes the
+/// layout-only state instead of claiming full text.
+#[cfg(target_os = "linux")]
+pub fn start_clipboard(
+    status: crate::status::StatusHandle,
+    backend: std::sync::Arc<dyn crate::input::InputBackend>,
+) -> (
+    TextController,
+    Option<std::sync::Arc<dyn crate::input::TextInjector>>,
+) {
+    let controller = TextController::clipboard(status);
+    let injector = ClipboardInjector::new(
+        controller.clone(),
+        clipboard::system_clipboard(),
+        backend,
+        PASTE_RESTORE_DELAY,
+    );
+    (
+        controller,
+        Some(std::sync::Arc::new(injector) as std::sync::Arc<dyn crate::input::TextInjector>),
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn start_clipboard(
+    status: crate::status::StatusHandle,
+    _backend: std::sync::Arc<dyn crate::input::InputBackend>,
+) -> (
+    TextController,
+    Option<std::sync::Arc<dyn crate::input::TextInjector>>,
+) {
+    (
+        TextController::without_portal(
+            status,
+            "the wlroots clipboard text path is only available on Linux",
+        ),
+        None,
     )
 }
 

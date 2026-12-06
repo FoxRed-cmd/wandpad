@@ -4849,6 +4849,7 @@ dependencies = [
  "tungstenite 0.29.0",
  "windows 0.101.0",
  "windows-sys 0.61.2",
+ "wl-clipboard-rs",
  "x11rb 0.14.0",
  "xkeysym",
 ]

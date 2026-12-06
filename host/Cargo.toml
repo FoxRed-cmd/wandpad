@@ -52,6 +52,8 @@ ashpd = { version = "0.13", features = ["remote_desktop", "screencast"] }
 evdev = "0.13"
 # The portal watcher owns the `Session.Closed` signal stream.
 futures-util = "0.3"
+# wlroots clipboard text (data-control) for the Sway/Hyprland path (#15).
+wl-clipboard-rs = "0.9"
 x11rb = { version = "0.14", features = ["xtest"] }
 
 [target.'cfg(unix)'.dependencies]

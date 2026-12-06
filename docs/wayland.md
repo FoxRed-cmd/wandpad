@@ -8,9 +8,10 @@ or consumer-control device. There is no root daemon, no ydotool dependency and
 no per-event IPC.
 
 The Host uses uinput only for input. Text is a separate problem: on GNOME and
-KDE Wayland full Unicode goes through the RemoteDesktop portal (#14, see
-[Text](#text) below); the wlroots clipboard path remains #15. When the portal
-is unavailable or denied, layout keycodes keep the Session usable.
+KDE Wayland full Unicode goes through the RemoteDesktop portal (#14); on
+wlroots-like compositors (Sway, Hyprland, …) it goes through the clipboard and
+Ctrl+V (#15). When neither is available, layout keycodes keep the Session
+usable.
 
 ## Runtime selection
 
@@ -161,6 +162,39 @@ only while the backend's keyboard capability is usable: an X11 keymap that
 cannot carry Wandpad's keys reports `text_full: false` and `unavailable`,
 because a `text` Command would be rejected as `capability_denied`.
 
+### wlroots clipboard (Sway, Hyprland)
+
+Sway, Hyprland and other wlroots-like compositors implement `wlr-data-control`
+or `ext-data-control`, so a window-less process can own the clipboard. On
+those desktops the Host:
+
+1. reads the current clipboard text, if it can, so it can restore it later;
+2. writes the whole `text` Command to the clipboard with `wl-clipboard-rs`;
+3. injects Ctrl+V through the existing uinput keyboard — Ctrl down, V down,
+   V up, Ctrl up — as evdev keycodes, so the active RU/EN layout does not
+   matter;
+4. waits 150 ms for the focused application to fetch the selection;
+5. restores the previous text, or clears the clipboard if it held no text. A
+   selection that could not be read is left as the pasted text rather than
+   overwritten with a guess.
+
+The 150 ms settle window is a trade-off: restoring immediately can race the
+application's clipboard request and paste the *old* selection. A clipboard
+manager can still win the race and replace the clipboard after Wandpad; that
+is documented and accepted (spec §13). All clipboard calls happen on the
+blocking pool, and the whole text operation is awaited by the one ordered
+injection path, so a `key` that follows `text` cannot overtake the paste.
+
+The route is selected from the desktop environment, not the build: a
+wlroots-like compositor (`XDG_CURRENT_DESKTOP`/`DESKTOP_SESSION`, `SWAYSOCK`
+or `HYPRLAND_INSTANCE_SIGNATURE`) with a usable data-control probe uses the
+clipboard; the same compositor without data-control stays on layout keycodes
+with a logged warning and `text_full: false`; every other desktop keeps the
+portal route byte-for-byte. The probe reads no clipboard data (it opens and
+drops the transfer pipe), so startup cannot hang on a slow selection owner.
+No clipboard **Capability** is exposed to the Client: text is still enforced
+under `keyboard`, and the wire capabilities are unchanged.
+
 ### Grant and restore flow
 
 - **Explicit grant.** The Host window shows the state, a banner on every page
@@ -204,11 +238,14 @@ The state shown by the window and `wandpad status` is one of:
 | `needs grant` | no token yet, or the user denied/cancelled | `false` |
 | `restore failed` | a token existed but restore or the live session failed | `false` |
 | `unavailable` | probing, no portal, or the screen is locked | `false` |
+| `clipboard` | wlroots data-control clipboard is usable (no grant) | `true` |
 
 This table describes the Wayland portal. The X11 and Windows backends show
 `native` and keep `text_full: true` while their keyboard capability is usable;
 they never offer a portal action. An unusable X11 keymap shows `unavailable`
-with a keyboard-mapping notice instead.
+with a keyboard-mapping notice instead. A wlroots clipboard Host shows
+`clipboard` and, if the clipboard disappears mid-Session, `unavailable` with
+the clipboard reason; it never offers a portal grant.
 
 The grant policy is the only place that decides `text_full`; `StatusHandle`
 stores the policy's value and the protocol reads that one live value at send
@@ -267,6 +304,11 @@ device: play/pause, next, previous, volume up/down and mute.
   the session's `Closed` signal.
 - `host/src/text/lock.rs` — logind `LockedHint` polling for the lock-screen
   fallback.
+- `host/src/text/clipboard.rs` — the wlroots clipboard path: a pure
+  compositor/route policy, restore decision and Ctrl+V order, a `Clipboard`
+  seam with a fake, the `ClipboardInjector` over the uinput key path, and the
+  Linux `wl-clipboard-rs` adapter. The real compositor probe is an ignored
+  test that is expected to fail on GNOME/KDE (no data-control).
 - `host/src/input/unicode.rs` — the pure Unicode → event plan shared by
   Windows (UTF-16 units, surrogate pairs) and X11 (keysyms); newlines become
   Return, tabs Tab and CRLF one Return. `windows_batches` puts every 128-record
@@ -282,8 +324,9 @@ device: play/pause, next, previous, volume up/down and mute.
   `text_full` updates to attached Sessions.
 
 Layout-keycode routing lives in `host/src/input/wayland/backend.rs`; the
-portal is chosen by the injection worker, so the Wayland backend's `text`
-there is always the configured layout (the fallback). On X11 and Windows there
+portal or clipboard injector is chosen by the injection worker, so the
+Wayland backend's `text` there is always the configured layout (the fallback).
+On X11 and Windows there
 is no injector: the same worker hands `text` to the backend, which types
 Unicode directly (and the fake backend records it). The backend selection and
 `--input` behaviour are unchanged.
@@ -291,13 +334,25 @@ Unicode directly (and the fake backend records it). The backend selection and
 ## Manual checks still needed
 
 The encoding, backend selection, EACCES mapping, setup plan, keysym policy,
-token permissions and the fake-portal flow are automated. The real portal
-grant and typing still need a human on the named desktop:
+token permissions and the fake-portal and fake-clipboard flows are automated.
+The real portal grant, the real wlroots clipboard and typing still need a
+human on the named desktop:
 
 - [ ] KDE Plasma 6 Wayland: pointer, all three buttons, vertical and
       horizontal wheel, a key combination, media keys.
 - [ ] Sway/wlroots: the same list, plus a compositor restart with the Host
       still running.
+- [ ] Sway/Hyprland clipboard text: type `Привет, hello 🎉` into a real
+      application, confirm the mixed scripts and one emoji glyph arrive in
+      order with RU and EN layouts active, and that the previous clipboard
+      text comes back afterwards. `wandpad status` should say `clipboard`
+      with `text_full: true`.
+- [ ] Sway/Hyprland without data-control (for example a build without the
+      protocol): confirm the startup warning, `text_full: false` and that
+      layout keycodes still type.
+- [ ] Sway/Hyprland clipboard race: with a clipboard manager running,
+      confirm the documented best-effort restore and whether the manager
+      wins; note it instead of treating it as a bug.
 - [ ] GNOME 50 lock screen: move, click, type a password and unlock; confirm
       the greeter remains unsupported after logout.
 - [ ] X11 regression: `--input auto` still chooses XTest and native X11
@@ -342,6 +397,13 @@ dialog):
 cargo test -p wandpad --lib text::portal::tests::the_remote_desktop_portal_is_reachable -- --ignored
 ```
 
+The real clipboard probe is ignored because it needs Sway/Hyprland; on this
+GNOME development machine it fails by design (no data-control):
+
+```sh
+cargo test -p wandpad --lib text::clipboard::tests::the_real_clipboard_round_trips_text_and_restores_it -- --ignored
+```
+
 ## Uninstall / rollback
 
 ```sh
@@ -373,6 +435,13 @@ through this machine's existing `uaccess` ACL:
   is reachable. This check only connects to the proxy; it does **not** open a
   dialog, create a session or grant anything, so the grant, keysym typing and
   restore rows below still need a human click.
+
+The wlroots clipboard path is **not verified on a real compositor** here:
+this machine runs GNOME, which has no data-control. The fake-clipboard flow
+(text → set → Ctrl+V → restore, failure → layout fallback with a warning and
+`text_full: false`) is automated, but the real `wl-clipboard-rs` probe is the
+ignored test above and is expected to fail on GNOME. The Sway/Hyprland rows
+in the checklist still need a human.
 
 This is evidence that uinput accepted the devices and writes on this GNOME
 machine. It is not evidence that libinput/the compositor consumed them, and

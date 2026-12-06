@@ -588,10 +588,12 @@ impl UiShell {
             ui.label("State:");
             ui.strong(text_state.label());
         });
-        if text_state == TextState::Native {
-            ui.label(
-                "This backend types arbitrary Unicode directly; no desktop portal grant is needed.",
-            );
+        if text_state == TextState::Native || text_state == TextState::Clipboard {
+            ui.label(if text_state == TextState::Clipboard {
+                "This wlroots compositor types arbitrary Unicode through the clipboard and Ctrl+V; no desktop portal grant is needed."
+            } else {
+                "This backend types arbitrary Unicode directly; no desktop portal grant is needed."
+            });
         } else {
             ui.label(GRANT_EXPLANATION);
             if full_text_action(ui, text_state.offers_regrant(), can_restore).clicked() {
@@ -721,6 +723,7 @@ mod tests {
         assert_eq!(TextState::RestoreFailed.label(), "restore failed");
         assert_eq!(TextState::Unavailable.label(), "unavailable");
         assert_eq!(TextState::Native.label(), "native");
+        assert_eq!(TextState::Clipboard.label(), "clipboard");
     }
 
     #[test]

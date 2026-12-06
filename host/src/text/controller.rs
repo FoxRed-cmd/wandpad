@@ -229,6 +229,26 @@ impl TextController {
         Self { shared, requests }
     }
 
+    /// A controller for the wlroots data-control clipboard path.
+    ///
+    /// The clipboard needs no grant, so `text_full` is true while it is
+    /// usable; [`TextController::clipboard_lost`] flips it to false and keeps
+    /// the Session on layout keycodes. The worker channel stays closed.
+    pub fn clipboard(status: StatusHandle) -> Self {
+        let shared = Arc::new(Shared {
+            policy: Mutex::new(GrantPolicy::new()),
+            status,
+        });
+        shared.apply(Event::ClipboardReady);
+        let (requests, _receiver) = mpsc::unbounded_channel();
+        Self { shared, requests }
+    }
+
+    /// Report that the clipboard stopped working and degrade the live value.
+    pub fn clipboard_lost(&self, reason: impl Into<String>) {
+        self.shared.apply(Event::ClipboardLost(reason.into()));
+    }
+
     /// Start the worker on `runtime`.
     ///
     /// The worker probes the portal first and publishes a truthful state. A
