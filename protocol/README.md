@@ -23,6 +23,15 @@ Session. `auth_ok` and `pair_result` carry the stored `capabilities` intersected
 with the backend, so a Client that does not see `keyboard` keeps pinch disabled
 rather than sending keys a mouse-only backend will reject.
 
+One Session owns a Host at a time. A second Client that completes the HMAC
+proof receives `busy{reason}` naming the active Client and the socket stays
+open; `takeover{request:true}` asks the person at the Host window to confirm.
+An Allow ends the old Session with `evicted{reason}` (for example
+`taken over by Pixel`) and only then sends `auth_ok` to the requester; a Deny
+leaves the old Session untouched and answers the requester with another
+`busy{reason}` before closing. Requests are rate-limited per Pairing, and the
+HMAC proof is still required before any of this: takeover cannot bypass it.
+
 `text_full` is the Host's live full-text capability. `hello_ok` reads it when
 the frame is sent; while a Session is attached the Host also pushes
 `{"t":"text_full","v":bool}` whenever it flips (a grant is made, denied, lost

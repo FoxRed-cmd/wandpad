@@ -42,6 +42,8 @@ pub enum AuthStep {
     Authenticated {
         /// The pairing that proved itself, used for targeted revocation.
         pairing_id: String,
+        /// The name the Host window shows for this Pairing.
+        client_name: String,
         /// What this pairing may send.
         granted: Capabilities,
         /// The `auth_ok` to send.
@@ -176,7 +178,7 @@ impl ConnectionAuth {
                 match outcome {
                     pairing::AuthOutcome::Allowed {
                         pairing_id,
-                        client_name: _,
+                        client_name,
                         capabilities,
                     } => {
                         self.last_seen = now;
@@ -184,6 +186,7 @@ impl ConnectionAuth {
                         let granted = pairing::intersect_capabilities(&capabilities, &backend);
                         AuthStep::Authenticated {
                             pairing_id,
+                            client_name,
                             granted: pairing::to_input_capabilities(&granted),
                             reply: Message::AuthOk(AuthOk {
                                 capabilities: granted,
@@ -215,6 +218,12 @@ impl ConnectionAuth {
     /// True when the handshake has been silent for at least the timeout.
     pub fn timed_out(&self, now: Instant) -> bool {
         now.saturating_duration_since(self.last_seen) >= self.config.silence_timeout
+    }
+
+    /// Treat this connection as alive while it waits for a Host-window
+    /// decision after authentication (the busy/takeover path).
+    pub fn keep_alive(&mut self, now: Instant) {
+        self.last_seen = now;
     }
 
     /// Apply the window's decision to a connection that is waiting.

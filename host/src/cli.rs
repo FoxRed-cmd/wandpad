@@ -166,6 +166,7 @@ fn host(port_override: Option<u16>, input: BackendChoice) -> ExitCode {
         }
     };
     let disconnects = server.disconnect_handle();
+    let arbiter = server.arbiter();
     let shutdown = serve_listener(&runtime, server);
 
     println!(
@@ -184,6 +185,7 @@ fn host(port_override: Option<u16>, input: BackendChoice) -> ExitCode {
         disconnects,
         control,
         pairing,
+        arbiter,
         capabilities: backend_capabilities,
         port_override,
         text,

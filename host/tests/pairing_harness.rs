@@ -310,8 +310,14 @@ async fn a_second_paired_client_is_told_the_host_is_busy() {
         panic!("busy");
     };
     assert!(busy.reason.contains("active Session"));
-    expect_close(&mut second).await;
+    // The socket stays open so the Client can ask for a confirmed takeover.
+    send(&mut second, r#"{"t":"ping","id":1,"ts":0}"#).await;
+    assert!(
+        matches!(next_message(&mut second).await, Some(Message::Pong(_))),
+        "a busy Client keeps its socket for a takeover request"
+    );
 
+    drop(second);
     drop(first);
     host.stop().await;
 }

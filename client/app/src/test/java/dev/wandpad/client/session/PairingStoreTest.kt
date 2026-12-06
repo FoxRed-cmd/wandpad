@@ -113,6 +113,50 @@ class PairingStoreTest {
         assertTrue(failure.isFailure)
         assertNull(store.current())
     }
+
+    @Test
+    fun savedHostsListShowsEveryPairingMostRecentlyUsedFirst() = runBlocking {
+        val store = PairingStore(MapMetadataStorage(), MapSecretStore())
+        store.save(metadata("one"), ByteArray(PairingStore.SECRET_BYTES))
+        store.save(metadata("two"), ByteArray(PairingStore.SECRET_BYTES))
+        store.save(metadata("three"), ByteArray(PairingStore.SECRET_BYTES))
+
+        store.setCurrent("one", at = 3_000L)
+
+        assertEquals(
+            listOf("one", "two", "three"),
+            store.list().map { it.pairingId },
+        )
+    }
+
+    @Test
+    fun aSuccessfulSessionRecordsLastSeenWithoutTouchingTheSecret() = runBlocking {
+        val secrets = MapSecretStore()
+        val store = PairingStore(MapMetadataStorage(), secrets)
+        store.save(metadata("one"), ByteArray(PairingStore.SECRET_BYTES))
+
+        store.markSeen("one", at = 42_000L)
+
+        val metadata = store.list().single()
+        assertEquals(42_000L, metadata.lastSeenAt)
+        assertEquals(42_000L, metadata.lastUsedAt)
+        assertArrayEquals(ByteArray(PairingStore.SECRET_BYTES), store.load("one")?.secret)
+    }
+
+    @Test
+    fun switchingHostChangesTheAutoConnectTargetAndForgetSelectsAnother() = runBlocking {
+        val store = PairingStore(MapMetadataStorage(), MapSecretStore())
+        store.save(metadata("one"), ByteArray(PairingStore.SECRET_BYTES))
+        store.save(metadata("two"), ByteArray(PairingStore.SECRET_BYTES))
+
+        assertTrue(store.setCurrent("one"))
+        assertEquals("one", store.currentId())
+
+        store.forget("one")
+
+        assertEquals("two", store.currentId())
+        assertEquals(listOf("two"), store.list().map { it.pairingId })
+    }
 }
 
 private class MapMetadataStorage : PairingMetadataStorage {

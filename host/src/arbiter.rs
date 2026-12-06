@@ -1,0 +1,667 @@
+//! Who owns the one live Session, and confirmed takeover.
+//!
+//! The Host allows exactly one authenticated Session at a time. A second
+//! paired Client is told the Host is busy; it may ask to take over, but only
+//! the person at the Host window can allow that. Allowing ends the current
+//! Session with an [`Eviction`] carrying a human-readable reason, and only
+//! then admits the requester. Denying leaves the old Session untouched.
+//!
+//! This module is transport-free on purpose: the WebSocket server in
+//! [`crate::net`] drives the handshake and the state, and the window in
+//! [`crate::ui`] resolves pending requests. Nothing here touches a socket.
+
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use tokio::sync::{Notify, broadcast};
+
+/// How far back takeover attempts count for the per-Pairing rate limit.
+pub const TAKEOVER_WINDOW: Duration = Duration::from_secs(60);
+/// Requests one Pairing may make inside [`TAKEOVER_WINDOW`].
+pub const MAX_TAKEOVER_REQUESTS: usize = 3;
+/// How long the Host window has to answer one request.
+pub const TAKEOVER_DECISION_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a Client may sit on `busy` and then ask for a takeover.
+pub const BUSY_WAIT: Duration = Duration::from_secs(60);
+
+/// A Session that currently owns the Host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveSession {
+    /// Unique for this process; a reconnecting Client gets a new value.
+    pub id: u64,
+    /// The persisted Pairing behind this Session.
+    pub pairing_id: String,
+    /// The Client name the Host window shows.
+    pub client_name: String,
+}
+
+/// What a freshly authenticated connection may do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Admission {
+    /// It owns the Host and must be released when its socket ends.
+    Admitted { session_id: u64 },
+    /// Another Session is active; the Client is told why and may ask to take
+    /// over.
+    Busy {
+        active_client: String,
+        reason: String,
+    },
+}
+
+/// The outcome of one `takeover{request:true}`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RequestOutcome {
+    /// The Host window is now asking the user.
+    Pending {
+        request_id: String,
+        expires_at: Instant,
+    },
+    /// The request was refused before the window saw it (rate limit or a
+    /// different request already waiting).
+    Denied { reason: String },
+}
+
+/// A request waiting for Allow/Deny in the Host window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TakeoverRequest {
+    /// Opaque id used by Allow/Deny.
+    pub id: String,
+    /// The Pairing asking for the Host.
+    pub pairing_id: String,
+    /// The name shown in the window.
+    pub client_name: String,
+    /// Where the request came from, for the window.
+    pub remote: IpAddr,
+    /// Who currently owns the Host, so the window can say who would be lost.
+    pub active_client: String,
+}
+
+/// What the waiting connection observes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TakeoverDecision {
+    /// The old Session must end with `reason` and this Session may start.
+    Allowed { session_id: u64, reason: String },
+    /// The old Session stays; the requester is told `reason`.
+    Denied { reason: String },
+}
+
+/// A targeted "your Session is over" notice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Eviction {
+    /// The Session that must end.
+    pub session_id: u64,
+    /// Why, shown to the evicted Client and in the Host log.
+    pub reason: String,
+}
+
+#[derive(Debug)]
+struct PendingTakeover {
+    request: TakeoverRequest,
+    expires_at: Instant,
+}
+
+#[derive(Debug, Default)]
+struct Attempts {
+    at: Vec<Instant>,
+}
+
+#[derive(Debug, Default)]
+struct State {
+    next_session: u64,
+    active: Option<ActiveSession>,
+    pending: Option<PendingTakeover>,
+    decisions: HashMap<String, TakeoverDecision>,
+    attempts: HashMap<String, Attempts>,
+}
+
+/// The Host's one-Session policy and takeover arbitration.
+pub struct Arbiter {
+    state: Mutex<State>,
+    decided: Notify,
+    evictions: broadcast::Sender<Eviction>,
+}
+
+impl Default for Arbiter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for Arbiter {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = self.lock();
+        formatter
+            .debug_struct("Arbiter")
+            .field("active", &state.active)
+            .field("pending", &state.pending.as_ref().map(|p| &p.request))
+            .finish()
+    }
+}
+
+impl Arbiter {
+    /// An arbiter with no Session and no pending request.
+    pub fn new() -> Self {
+        let (evictions, _) = broadcast::channel(16);
+        Self {
+            state: Mutex::new(State::default()),
+            decided: Notify::new(),
+            evictions,
+        }
+    }
+
+    /// Admit a connection that already proved its Pairing secret.
+    pub fn admit(&self, pairing_id: &str, client_name: &str) -> Admission {
+        let mut state = self.lock();
+        if let Some(active) = &state.active {
+            return Admission::Busy {
+                active_client: active.client_name.clone(),
+                reason: format!(
+                    "the Host already has an active Session from {}",
+                    active.client_name
+                ),
+            };
+        }
+        state.next_session += 1;
+        let session_id = state.next_session;
+        state.active = Some(ActiveSession {
+            id: session_id,
+            pairing_id: pairing_id.to_owned(),
+            client_name: client_name.to_owned(),
+        });
+        Admission::Admitted { session_id }
+    }
+
+    /// The Session that currently owns the Host, if any.
+    pub fn active(&self) -> Option<ActiveSession> {
+        self.lock().active.clone()
+    }
+
+    /// Whether `session_id` still owns the Host.
+    pub fn is_active(&self, session_id: u64) -> bool {
+        self.lock()
+            .active
+            .as_ref()
+            .is_some_and(|active| active.id == session_id)
+    }
+
+    /// Ask the window to allow `client_name` to replace the active Session.
+    pub fn request_takeover(
+        &self,
+        pairing_id: &str,
+        client_name: &str,
+        remote: IpAddr,
+        now: Instant,
+    ) -> RequestOutcome {
+        let mut state = self.lock();
+        let Some(active) = state.active.clone() else {
+            return RequestOutcome::Denied {
+                reason: "the Host is no longer busy".to_owned(),
+            };
+        };
+
+        // A repeated request from the same Pairing is the same pending
+        // question; it must not spam the window or consume the budget.
+        if let Some(pending) = &state.pending {
+            if pending.request.pairing_id == pairing_id {
+                return RequestOutcome::Pending {
+                    request_id: pending.request.id.clone(),
+                    expires_at: pending.expires_at,
+                };
+            }
+            return RequestOutcome::Denied {
+                reason: "another takeover request is already waiting in the Host window".to_owned(),
+            };
+        }
+
+        let attempts = state.attempts.entry(pairing_id.to_owned()).or_default();
+        attempts
+            .at
+            .retain(|at| now.saturating_duration_since(*at) < TAKEOVER_WINDOW);
+        if attempts.at.len() >= MAX_TAKEOVER_REQUESTS {
+            return RequestOutcome::Denied {
+                reason: "too many takeover requests; wait a minute and try again".to_owned(),
+            };
+        }
+        attempts.at.push(now);
+
+        let request = TakeoverRequest {
+            id: crate::pairing::fresh_nonce(),
+            pairing_id: pairing_id.to_owned(),
+            client_name: client_name.to_owned(),
+            remote,
+            active_client: active.client_name,
+        };
+        let expires_at = now + TAKEOVER_DECISION_TIMEOUT;
+        state.pending = Some(PendingTakeover {
+            request: request.clone(),
+            expires_at,
+        });
+        self.decided.notify_waiters();
+        RequestOutcome::Pending {
+            request_id: request.id,
+            expires_at,
+        }
+    }
+
+    /// The request currently shown in the Host window.
+    pub fn pending(&self) -> Option<TakeoverRequest> {
+        self.lock()
+            .pending
+            .as_ref()
+            .map(|pending| pending.request.clone())
+    }
+
+    /// Allow a waiting request: the old Session is evicted and the requester
+    /// becomes the active Session.
+    pub fn allow(&self, request_id: &str) -> Result<TakeoverDecision, String> {
+        let mut state = self.lock();
+        let Some(pending) = state.pending.take() else {
+            return Err("the takeover request is no longer waiting".to_owned());
+        };
+        if pending.request.id != request_id {
+            state.pending = Some(pending);
+            return Err("the takeover request is no longer waiting".to_owned());
+        }
+        let Some(old) = state.active.clone() else {
+            let decision = TakeoverDecision::Denied {
+                reason: "the Host is no longer busy".to_owned(),
+            };
+            state
+                .decisions
+                .insert(request_id.to_owned(), decision.clone());
+            self.decided.notify_waiters();
+            return Ok(decision);
+        };
+
+        let reason = format!("taken over by {}", pending.request.client_name);
+        state.next_session += 1;
+        let session_id = state.next_session;
+        state.active = Some(ActiveSession {
+            id: session_id,
+            pairing_id: pending.request.pairing_id,
+            client_name: pending.request.client_name,
+        });
+        let decision = TakeoverDecision::Allowed {
+            session_id,
+            reason: reason.clone(),
+        };
+        state
+            .decisions
+            .insert(request_id.to_owned(), decision.clone());
+        drop(state);
+        let _ = self.evictions.send(Eviction {
+            session_id: old.id,
+            reason,
+        });
+        self.decided.notify_waiters();
+        Ok(decision)
+    }
+
+    /// Deny a waiting request; the active Session is untouched.
+    pub fn deny(&self, request_id: &str, reason: &str) -> bool {
+        let mut state = self.lock();
+        let Some(pending) = state.pending.take() else {
+            return false;
+        };
+        if pending.request.id != request_id {
+            state.pending = Some(pending);
+            return false;
+        }
+        let reason = if reason.trim().is_empty() {
+            "the Host denied the takeover request"
+        } else {
+            reason.trim()
+        };
+        state.decisions.insert(
+            request_id.to_owned(),
+            TakeoverDecision::Denied {
+                reason: reason.to_owned(),
+            },
+        );
+        self.decided.notify_waiters();
+        true
+    }
+
+    /// Deny a request because its decision deadline passed.
+    pub fn expire_pending(&self, request_id: &str, reason: &str) {
+        let mut state = self.lock();
+        let Some(pending) = state.pending.take() else {
+            return;
+        };
+        if pending.request.id != request_id {
+            state.pending = Some(pending);
+            return;
+        }
+        state.decisions.insert(
+            request_id.to_owned(),
+            TakeoverDecision::Denied {
+                reason: reason.to_owned(),
+            },
+        );
+        self.decided.notify_waiters();
+    }
+
+    /// Wait for Allow/Deny. The caller applies its own deadline.
+    pub async fn wait_for_decision(&self, request_id: &str) -> TakeoverDecision {
+        loop {
+            let decision = self.lock().decisions.remove(request_id);
+            if let Some(decision) = decision {
+                return decision;
+            }
+            self.decided.notified().await;
+        }
+    }
+
+    /// The active Session ended. A pending request loses its target and is
+    /// denied rather than silently admitted.
+    pub fn release(&self, session_id: u64) {
+        let mut state = self.lock();
+        if !state
+            .active
+            .as_ref()
+            .is_some_and(|active| active.id == session_id)
+        {
+            return;
+        }
+        state.active = None;
+        let Some(pending) = state.pending.take() else {
+            return;
+        };
+        state.decisions.insert(
+            pending.request.id,
+            TakeoverDecision::Denied {
+                reason: "the Host is no longer busy".to_owned(),
+            },
+        );
+        self.decided.notify_waiters();
+    }
+
+    /// Subscribe to targeted eviction notices.
+    pub fn subscribe_evictions(&self) -> broadcast::Receiver<Eviction> {
+        self.evictions.subscribe()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().expect("arbiter state lock")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn remote() -> IpAddr {
+        "192.168.1.50".parse().expect("test address")
+    }
+
+    fn admitted(arbiter: &Arbiter, pairing: &str, name: &str) -> u64 {
+        match arbiter.admit(pairing, name) {
+            Admission::Admitted { session_id } => session_id,
+            other => panic!("expected admission, got {other:?}"),
+        }
+    }
+
+    fn request(arbiter: &Arbiter, now: Instant) -> (String, Instant) {
+        match arbiter.request_takeover("pair-2", "Phone B", remote(), now) {
+            RequestOutcome::Pending {
+                request_id,
+                expires_at,
+            } => (request_id, expires_at),
+            other => panic!("expected a pending request, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_first_authenticated_client_owns_the_host() {
+        let arbiter = Arbiter::new();
+
+        let session = admitted(&arbiter, "pair-1", "Phone A");
+
+        assert_eq!(
+            arbiter.active(),
+            Some(ActiveSession {
+                id: session,
+                pairing_id: "pair-1".to_owned(),
+                client_name: "Phone A".to_owned(),
+            })
+        );
+        assert!(arbiter.is_active(session));
+    }
+
+    #[test]
+    fn a_second_client_is_told_who_is_using_the_host() {
+        let arbiter = Arbiter::new();
+        admitted(&arbiter, "pair-1", "Phone A");
+
+        match arbiter.admit("pair-2", "Phone B") {
+            Admission::Busy {
+                active_client,
+                reason,
+            } => {
+                assert_eq!(active_client, "Phone A");
+                assert!(reason.contains("Phone A"), "{reason}");
+            }
+            other => panic!("expected busy, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn allowing_a_takeover_evicts_the_old_session_and_admits_the_new_one() {
+        let arbiter = Arbiter::new();
+        let old = admitted(&arbiter, "pair-1", "Phone A");
+        let mut evictions = arbiter.subscribe_evictions();
+        let now = Instant::now();
+        let (request_id, _) = request(&arbiter, now);
+
+        let decision = arbiter.allow(&request_id).expect("allow");
+
+        let TakeoverDecision::Allowed { session_id, reason } = decision else {
+            panic!("expected an allowance");
+        };
+        assert_eq!(reason, "taken over by Phone B");
+        assert_ne!(session_id, old);
+        assert_eq!(
+            arbiter.active().map(|active| active.client_name),
+            Some("Phone B".to_owned()),
+            "the requester now owns the Host"
+        );
+        assert!(!arbiter.is_active(old), "the old Session lost the Host");
+        let eviction = evictions.try_recv().expect("a targeted eviction");
+        assert_eq!(
+            eviction,
+            Eviction {
+                session_id: old,
+                reason: "taken over by Phone B".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn denying_a_takeover_leaves_the_old_session_untouched() {
+        let arbiter = Arbiter::new();
+        let old = admitted(&arbiter, "pair-1", "Phone A");
+        let mut evictions = arbiter.subscribe_evictions();
+        let (request_id, _) = request(&arbiter, Instant::now());
+
+        assert!(arbiter.deny(&request_id, "not now"));
+
+        assert!(arbiter.is_active(old));
+        assert_eq!(
+            arbiter.active().map(|active| active.client_name),
+            Some("Phone A".to_owned())
+        );
+        assert!(
+            evictions.try_recv().is_err(),
+            "a denied takeover must not evict anyone"
+        );
+    }
+
+    #[test]
+    fn the_requester_observes_the_window_decision_once() {
+        let arbiter = Arbiter::new();
+        admitted(&arbiter, "pair-1", "Phone A");
+        let (request_id, _) = request(&arbiter, Instant::now());
+        arbiter.deny(&request_id, "the owner said no");
+
+        let decision = futures_block_on(arbiter.wait_for_decision(&request_id));
+        assert_eq!(
+            decision,
+            TakeoverDecision::Denied {
+                reason: "the owner said no".to_owned()
+            }
+        );
+        assert!(
+            arbiter.lock().decisions.is_empty(),
+            "a decision is consumed once"
+        );
+    }
+
+    #[test]
+    fn takeover_requests_are_rate_limited_per_pairing() {
+        let arbiter = Arbiter::new();
+        admitted(&arbiter, "pair-1", "Phone A");
+        let now = Instant::now();
+
+        for attempt in 0..MAX_TAKEOVER_REQUESTS {
+            let (id, _) = request(&arbiter, now);
+            assert!(arbiter.deny(&id, "no"), "request {attempt}");
+        }
+
+        match arbiter.request_takeover("pair-2", "Phone B", remote(), now) {
+            RequestOutcome::Denied { reason } => {
+                assert!(reason.contains("too many"), "{reason}");
+            }
+            other => panic!("expected the rate limit, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_attempt_budget_recovers_after_the_window() {
+        let arbiter = Arbiter::new();
+        admitted(&arbiter, "pair-1", "Phone A");
+        let now = Instant::now();
+        for _ in 0..MAX_TAKEOVER_REQUESTS {
+            let (id, _) = request(&arbiter, now);
+            arbiter.deny(&id, "no");
+        }
+
+        match arbiter.request_takeover("pair-2", "Phone B", remote(), now + TAKEOVER_WINDOW) {
+            RequestOutcome::Pending { .. } => {}
+            other => panic!("expected a fresh budget, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_repeated_request_from_the_same_pairing_keeps_one_prompt() {
+        let arbiter = Arbiter::new();
+        admitted(&arbiter, "pair-1", "Phone A");
+        let now = Instant::now();
+        let (first, _) = request(&arbiter, now);
+
+        match arbiter.request_takeover("pair-2", "Phone B", remote(), now) {
+            RequestOutcome::Pending { request_id, .. } => assert_eq!(request_id, first),
+            other => panic!("expected the same prompt, got {other:?}"),
+        }
+        assert_eq!(
+            arbiter.pending().map(|pending| pending.client_name),
+            Some("Phone B".to_owned())
+        );
+    }
+
+    #[test]
+    fn one_pending_request_at_a_time_is_reported_clearly() {
+        let arbiter = Arbiter::new();
+        admitted(&arbiter, "pair-1", "Phone A");
+        let now = Instant::now();
+        request(&arbiter, now);
+
+        match arbiter.request_takeover("pair-3", "Phone C", remote(), now) {
+            RequestOutcome::Denied { reason } => assert!(reason.contains("already waiting")),
+            other => panic!("expected a denial, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn releasing_the_active_session_denies_a_pending_request() {
+        let arbiter = Arbiter::new();
+        let old = admitted(&arbiter, "pair-1", "Phone A");
+        let (request_id, _) = request(&arbiter, Instant::now());
+
+        arbiter.release(old);
+
+        assert!(arbiter.active().is_none());
+        let decision = futures_block_on(arbiter.wait_for_decision(&request_id));
+        assert_eq!(
+            decision,
+            TakeoverDecision::Denied {
+                reason: "the Host is no longer busy".to_owned()
+            },
+            "a request must never be silently admitted"
+        );
+    }
+
+    #[test]
+    fn releasing_an_old_session_after_a_takeover_keeps_the_new_owner() {
+        let arbiter = Arbiter::new();
+        let old = admitted(&arbiter, "pair-1", "Phone A");
+        let (request_id, _) = request(&arbiter, Instant::now());
+        let TakeoverDecision::Allowed { session_id, .. } =
+            arbiter.allow(&request_id).expect("allow")
+        else {
+            panic!("expected an allowance");
+        };
+
+        arbiter.release(old);
+
+        assert!(arbiter.is_active(session_id));
+    }
+
+    #[test]
+    fn allowing_a_request_whose_target_ended_is_a_denial() {
+        let arbiter = Arbiter::new();
+        let old = admitted(&arbiter, "pair-1", "Phone A");
+        let (request_id, _) = request(&arbiter, Instant::now());
+        arbiter.release(old);
+
+        // release already denied it; the window's late Allow finds nothing.
+        assert!(arbiter.allow(&request_id).is_err());
+    }
+
+    #[test]
+    fn an_expired_request_is_denied_and_clears_the_window() {
+        let arbiter = Arbiter::new();
+        admitted(&arbiter, "pair-1", "Phone A");
+        let (request_id, expires_at) = request(&arbiter, Instant::now());
+
+        arbiter.expire_pending(&request_id, "the Host did not answer in time");
+
+        assert!(arbiter.pending().is_none());
+        assert!(expires_at > Instant::now());
+        assert_eq!(
+            futures_block_on(arbiter.wait_for_decision(&request_id)),
+            TakeoverDecision::Denied {
+                reason: "the Host did not answer in time".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn no_takeover_can_be_requested_when_nobody_is_active() {
+        let arbiter = Arbiter::new();
+
+        match arbiter.request_takeover("pair-2", "Phone B", remote(), Instant::now()) {
+            RequestOutcome::Denied { reason } => assert!(reason.contains("no longer busy")),
+            other => panic!("expected a denial, got {other:?}"),
+        }
+    }
+
+    fn futures_block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime")
+            .block_on(future)
+    }
+}

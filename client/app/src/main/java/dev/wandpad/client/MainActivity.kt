@@ -24,8 +24,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -75,8 +77,11 @@ import dev.wandpad.client.protocol.Capability
 import dev.wandpad.client.session.AndroidKeystoreSecretStore
 import dev.wandpad.client.session.DataStorePairingStorage
 import dev.wandpad.client.session.HostAddress
+import dev.wandpad.client.session.HostAgeBucket
 import dev.wandpad.client.session.PairingCode
 import dev.wandpad.client.session.PairingLink
+import dev.wandpad.client.session.PairingMetadata
+import dev.wandpad.client.session.hostAge
 import dev.wandpad.client.session.PairingLinkResult
 import dev.wandpad.client.session.PairingRequest
 import dev.wandpad.client.session.PairingStore
@@ -139,19 +144,29 @@ class MainActivity : ComponentActivity() {
                     AndroidKeystoreSecretStore(applicationContext),
                 )
             }
-            var hasStoredPairing by remember { mutableStateOf(false) }
-            LaunchedEffect(Unit) {
-                hasStoredPairing = runCatching { store.current() != null }.getOrDefault(false)
+            var hosts by remember { mutableStateOf<List<PairingMetadata>>(emptyList()) }
+            var currentId by remember { mutableStateOf<String?>(null) }
+            val binder = sessionBinder
+            val revisionFlow = remember(binder) {
+                binder?.savedHostsRevision ?: kotlinx.coroutines.flow.MutableStateFlow(0)
+            }
+            val revision by revisionFlow.collectAsState()
+            LaunchedEffect(binder, revision) {
+                hosts = runCatching { store.list() }.getOrDefault(emptyList())
+                currentId = runCatching { store.currentId() }.getOrNull()
             }
             MaterialTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
                     SessionScreen(
-                        binder = sessionBinder,
-                        hasPairing = hasStoredPairing,
+                        binder = binder,
+                        hosts = hosts,
+                        currentId = currentId,
                         pairingMessage = pairingMessage,
                         onScan = ::scan,
                         onManualPair = ::manualPair,
                         onReconnect = ::startSession,
+                        onSelectHost = { id -> binder?.switchHost(id) },
+                        onForgetHost = { id -> binder?.forgetHost(id) },
                     )
                 }
             }
@@ -276,11 +291,14 @@ private fun SessionModeToggle(
 @Composable
 fun SessionScreen(
     binder: SessionService.LocalBinder?,
-    hasPairing: Boolean,
+    hosts: List<PairingMetadata>,
+    currentId: String?,
     pairingMessage: String?,
     onScan: () -> Unit,
     onManualPair: (String, String) -> Boolean,
     onReconnect: () -> Unit,
+    onSelectHost: (String) -> Unit,
+    onForgetHost: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val state = if (binder == null) {
@@ -288,12 +306,8 @@ fun SessionScreen(
     } else {
         binder.sessionState.collectAsState().value
     }
-    var hasPaired by rememberSaveable { mutableStateOf(hasPairing) }
-    LaunchedEffect(state, hasPairing) {
-        if (hasPairing || state is SessionState.Connected) {
-            hasPaired = true
-        }
-    }
+    var showHosts by rememberSaveable { mutableStateOf(false) }
+    val hasPaired = hosts.isNotEmpty() || currentId != null
     var mode by rememberSaveable { mutableStateOf(SessionMode.PAD) }
     val context = LocalContext.current
     val padSettings = remember(context) { PadSettings.from(context) }
@@ -357,7 +371,14 @@ fun SessionScreen(
             .fillMaxSize()
             .systemBarsPadding(),
     ) {
-        StatusRow(state)
+        StatusRow(
+            state,
+            onHosts = if (state is SessionState.Connected || state is SessionState.Busy) {
+                { showHosts = true }
+            } else {
+                null
+            },
+        )
         // A key/button/scroll/media failure is not a text problem: show it
         // beside the Session, not in the text field.
         val sessionNotice = (state as? SessionState.Connected)?.notice
@@ -370,7 +391,22 @@ fun SessionScreen(
             )
         }
         when (state) {
-            is SessionState.Connected -> {
+            is SessionState.Connected -> if (showHosts) {
+                HostsScreen(
+                    hosts = hosts,
+                    currentId = currentId,
+                    isConnected = true,
+                    pairingMessage = pairingMessage,
+                    onScan = onScan,
+                    onManualPair = onManualPair,
+                    onSelect = {
+                        showHosts = false
+                        onSelectHost(it)
+                    },
+                    onForget = onForgetHost,
+                    onBack = { showHosts = false },
+                )
+            } else {
                 val keyboardAvailable = Capability.KEYBOARD in state.capabilities
                 if (keyboardAvailable) {
                     SessionModeToggle(
@@ -435,23 +471,71 @@ fun SessionScreen(
                 )
             }
 
-            is SessionState.Disconnected -> Centered {
-                Text(
-                    text = state.message,
-                    style = MaterialTheme.typography.bodyLarge,
-                    textAlign = TextAlign.Center,
-                )
-                if (hasPaired) {
-                    Button(onClick = onReconnect) {
-                        Text(stringResource(R.string.session_reconnect))
-                    }
-                }
-                PairingForm(
-                    message = pairingMessage,
+            is SessionState.Busy -> if (showHosts) {
+                HostsScreen(
+                    hosts = hosts,
+                    currentId = currentId,
+                    isConnected = false,
+                    pairingMessage = pairingMessage,
                     onScan = onScan,
                     onManualPair = onManualPair,
+                    onSelect = {
+                        showHosts = false
+                        onSelectHost(it)
+                    },
+                    onForget = onForgetHost,
+                    onBack = { showHosts = false },
                 )
+            } else {
+                Centered {
+                    Text(
+                        text = stringResource(R.string.session_busy_title, state.hostName),
+                        style = MaterialTheme.typography.titleMedium,
+                        textAlign = TextAlign.Center,
+                    )
+                    Text(
+                        text = stringResource(R.string.session_busy_reason, state.reason),
+                        style = MaterialTheme.typography.bodyMedium,
+                        textAlign = TextAlign.Center,
+                    )
+                    if (state.denied) {
+                        Text(
+                            text = stringResource(R.string.session_busy_denied),
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodySmall,
+                            textAlign = TextAlign.Center,
+                        )
+                    }
+                    if (state.requesting) {
+                        CircularProgressIndicator()
+                        Text(
+                            text = stringResource(R.string.session_busy_requesting),
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    } else {
+                        Button(onClick = { binder?.requestTakeover() }) {
+                            Text(stringResource(R.string.session_busy_request))
+                        }
+                    }
+                    TextButton(onClick = { showHosts = true }) {
+                        Text(stringResource(R.string.session_hosts_button))
+                    }
+                }
             }
+
+            is SessionState.Disconnected -> HostsScreen(
+                hosts = hosts,
+                currentId = currentId,
+                isConnected = false,
+                message = state.message,
+                canReconnect = hasPaired && state.end != dev.wandpad.client.session.SessionEnd.REJECTED,
+                pairingMessage = pairingMessage,
+                onScan = onScan,
+                onManualPair = onManualPair,
+                onReconnect = onReconnect,
+                onSelect = onSelectHost,
+                onForget = onForgetHost,
+            )
 
             is SessionState.ConfirmIdentity -> Centered {
                 Text(
@@ -482,6 +566,152 @@ fun SessionScreen(
             }
         }
     }
+}
+
+/**
+ * The Hosts screen: saved Pairings, last-seen state, capabilities, switch and
+ * forget. Adding a Host is the same QR/manual pairing flow as #8; a successful
+ * pair writes the new record and the list reloads.
+ */
+@Composable
+private fun HostsScreen(
+    hosts: List<PairingMetadata>,
+    currentId: String?,
+    isConnected: Boolean,
+    pairingMessage: String?,
+    onScan: () -> Unit,
+    onManualPair: (String, String) -> Boolean,
+    onSelect: (String) -> Unit,
+    onForget: (String) -> Unit,
+    message: String? = null,
+    canReconnect: Boolean = false,
+    onReconnect: () -> Unit = {},
+    onBack: (() -> Unit)? = null,
+) {
+    val now = System.currentTimeMillis()
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = stringResource(R.string.hosts_title),
+                style = MaterialTheme.typography.titleLarge,
+            )
+            Spacer(Modifier.weight(1f))
+            if (onBack != null) {
+                TextButton(onClick = onBack) {
+                    Text(stringResource(R.string.pair_identity_cancel))
+                }
+            }
+        }
+        if (message != null) {
+            Text(
+                text = message,
+                style = MaterialTheme.typography.bodyMedium,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+        if (canReconnect) {
+            Button(onClick = onReconnect, modifier = Modifier.fillMaxWidth()) {
+                Text(stringResource(R.string.session_reconnect))
+            }
+        }
+        if (hosts.isEmpty()) {
+            Text(
+                text = stringResource(R.string.hosts_empty),
+                style = MaterialTheme.typography.bodyMedium,
+            )
+        }
+        for (host in hosts) {
+            val connected = isConnected && host.pairingId == currentId
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = host.hostName,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Spacer(Modifier.weight(1f))
+                    when {
+                        connected -> Text(
+                            text = stringResource(R.string.hosts_connected),
+                            color = Color(0xFF3DDC84),
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        host.pairingId == currentId -> Text(
+                            text = stringResource(R.string.hosts_current),
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                }
+                Text(
+                    text = "${host.host}:${host.port}",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace,
+                )
+                Text(
+                    text = lastSeenText(host.lastSeenAt, now),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Text(
+                    text = stringResource(
+                        R.string.hosts_capabilities,
+                        host.capabilities.joinToString(", ") { it.name.lowercase() },
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Button(
+                        onClick = { onSelect(host.pairingId) },
+                        enabled = !connected,
+                    ) {
+                        Text(
+                            stringResource(
+                                if (connected) R.string.hosts_connected else R.string.hosts_connect,
+                            ),
+                        )
+                    }
+                    TextButton(onClick = { onForget(host.pairingId) }) {
+                        Text(stringResource(R.string.hosts_forget))
+                    }
+                }
+            }
+        }
+        Text(
+            text = stringResource(R.string.hosts_add),
+            style = MaterialTheme.typography.titleMedium,
+            modifier = Modifier.padding(top = 8.dp),
+        )
+        PairingForm(
+            message = pairingMessage,
+            onScan = onScan,
+            onManualPair = onManualPair,
+        )
+    }
+}
+
+@Composable
+private fun lastSeenText(lastSeenAt: Long?, now: Long): String {
+    val age = hostAge(lastSeenAt, now)
+    val relative = when (age.bucket) {
+        HostAgeBucket.NEVER -> stringResource(R.string.hosts_seen_never)
+        HostAgeBucket.JUST_NOW -> stringResource(R.string.hosts_seen_just_now)
+        HostAgeBucket.MINUTES -> stringResource(R.string.hosts_seen_minutes, age.amount)
+        HostAgeBucket.HOURS -> stringResource(R.string.hosts_seen_hours, age.amount)
+        HostAgeBucket.DAYS -> stringResource(R.string.hosts_seen_days, age.amount)
+    }
+    return stringResource(R.string.hosts_last_seen, relative)
 }
 
 @Composable
@@ -568,10 +798,11 @@ private fun PairingForm(
 }
 
 @Composable
-private fun StatusRow(state: SessionState) {
+private fun StatusRow(state: SessionState, onHosts: (() -> Unit)? = null) {
     val color = when (state) {
         is SessionState.Connected -> Color(0xFF3DDC84)
         is SessionState.Connecting -> Color(0xFFFFB300)
+        is SessionState.Busy -> Color(0xFFFFB300)
         is SessionState.ConfirmIdentity -> Color(0xFFFFB300)
         is SessionState.Disconnected -> Color(0xFFFF5252)
     }
@@ -583,6 +814,7 @@ private fun StatusRow(state: SessionState) {
         }
 
         is SessionState.Connecting -> stringResource(R.string.session_connecting)
+        is SessionState.Busy -> stringResource(R.string.session_busy_title, state.hostName)
         is SessionState.ConfirmIdentity -> stringResource(R.string.pair_identity_status)
         is SessionState.Disconnected -> stringResource(R.string.session_disconnected)
     }
@@ -601,6 +833,12 @@ private fun StatusRow(state: SessionState) {
                 .background(color),
         )
         Text(text = text, style = MaterialTheme.typography.bodyMedium)
+        if (onHosts != null) {
+            Spacer(Modifier.weight(1f))
+            TextButton(onClick = onHosts) {
+                Text(stringResource(R.string.session_hosts_button))
+            }
+        }
     }
 }
 
@@ -732,11 +970,14 @@ private fun SessionScreenPreview() {
     MaterialTheme {
         SessionScreen(
             binder = null,
-            hasPairing = false,
+            hosts = emptyList(),
+            currentId = null,
             pairingMessage = null,
             onScan = {},
             onManualPair = { _, _ -> true },
             onReconnect = {},
+            onSelectHost = {},
+            onForgetHost = {},
         )
     }
 }

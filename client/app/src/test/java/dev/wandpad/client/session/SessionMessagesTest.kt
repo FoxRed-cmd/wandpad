@@ -67,6 +67,27 @@ class SessionMessagesTest {
     }
 
     @Test
+    fun aTakeoverRequestIsAProtocolTakeover() {
+        val json = fields(takeoverMessage())
+
+        assertEquals("takeover", json.getValue("t").jsonPrimitive.content)
+        assertEquals("true", json.getValue("request").jsonPrimitive.content)
+    }
+
+    @Test
+    fun busyAndEvictedCarryTheHostReason() {
+        val busy = Protocol.decode(
+            """{"t":"busy","reason":"the Host is in use"}""",
+        ) as dev.wandpad.client.protocol.Busy
+        assertEquals("the Host is in use", busy.reason)
+
+        val evicted = Protocol.decode(
+            """{"t":"evicted","reason":"taken over by Pixel"}""",
+        ) as dev.wandpad.client.protocol.Evicted
+        assertEquals("taken over by Pixel", evicted.reason)
+    }
+
+    @Test
     fun helloAnnouncesProtocolOneAndAndroid() {
         val hello = helloMessage(clientName = "Pixel", version = "0.1.0")
 

@@ -6,6 +6,7 @@
 //! the native window shell and the full-text portal worker exist. The tray
 //! arrives in a later slice.
 
+pub mod arbiter;
 pub mod auth;
 pub mod cli;
 pub mod config;

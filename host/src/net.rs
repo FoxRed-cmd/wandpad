@@ -19,20 +19,21 @@ use axum::response::Response;
 use axum::routing::any;
 use axum::serve::{Listener, ListenerExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc};
+use tokio::sync::{Semaphore, broadcast, mpsc};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{MissedTickBehavior, sleep_until, timeout};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 use tungstenite::error::Error as TungsteniteError;
 
+use crate::arbiter::{Admission, Arbiter, BUSY_WAIT, Eviction, RequestOutcome, TakeoverDecision};
 use crate::auth::{AuthStep, ConnectionAuth};
 use crate::config::DEFAULT_PORT;
 use crate::identity::HostIdentity;
-use crate::input::{self, Command, InputBackend, TextInjector};
+use crate::input::{self, Capabilities, Command, InputBackend, TextInjector};
 use crate::latency::LatencyRecorder;
 use crate::pairing::{PairDecision, PairingManager};
-use crate::proto::{self, Message, TextFullUpdate, error_code};
+use crate::proto::{self, Busy, Evicted, Message, Rejection, Takeover, TextFullUpdate, error_code};
 use crate::session::{CommandQueueHandle, Session, SessionConfig, Step, TimedCommand};
 use crate::status::StatusHandle;
 
@@ -53,8 +54,8 @@ struct AppState {
     status: StatusHandle,
     disconnect: broadcast::Sender<()>,
     pairing: Arc<PairingManager>,
-    /// One Session at a time; takeover is a later slice.
-    session_slots: Arc<Semaphore>,
+    /// One Session at a time, plus confirmed takeover.
+    arbiter: Arc<Arbiter>,
 }
 
 /// Asks every live Session to end, releasing held input through the normal
@@ -81,6 +82,7 @@ pub struct Server {
     status: StatusHandle,
     disconnect: broadcast::Sender<()>,
     pairing: Arc<PairingManager>,
+    arbiter: Arc<Arbiter>,
 }
 
 impl Server {
@@ -131,6 +133,7 @@ impl Server {
             status,
             disconnect,
             pairing,
+            arbiter: Arc::new(Arbiter::new()),
         })
     }
 
@@ -139,6 +142,11 @@ impl Server {
         DisconnectHandle {
             signal: self.disconnect.clone(),
         }
+    }
+
+    /// The one-Session policy shared with the Host window.
+    pub fn arbiter(&self) -> Arc<Arbiter> {
+        Arc::clone(&self.arbiter)
     }
 
     /// The address the endpoint is actually bound to (useful with port 0).
@@ -159,7 +167,7 @@ impl Server {
             status: self.status,
             disconnect: self.disconnect,
             pairing: self.pairing,
-            session_slots: Arc::new(Semaphore::new(1)),
+            arbiter: self.arbiter,
         };
         let app = Router::new().route("/", any(ws_handler)).with_state(state);
         // `tap_io` is the axum-supported way for a custom Listener to feed the
@@ -325,6 +333,20 @@ impl Drop for ActiveSession {
     }
 }
 
+/// A paired Client that was told `busy` and may now ask to take over.
+struct BusyWait {
+    pairing_id: String,
+    client_name: String,
+    remote: IpAddr,
+    granted: Capabilities,
+    /// The `auth_ok` that was held back until the Host admits this Client.
+    reply: Message,
+    /// When the wait (or a pending request) stops being useful.
+    deadline: Instant,
+    /// The request currently shown in the Host window.
+    request_id: Option<String>,
+}
+
 async fn handle_socket(mut socket: WebSocket, state: AppState, remote: IpAddr) {
     // A TCP/WebSocket connection is not a Session until a stored pairing
     // secret has been proved. `hello` only gets a fresh challenge.
@@ -336,7 +358,9 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, remote: IpAddr) {
     );
     let mut session: Option<Session> = None;
     let mut active_session: Option<ActiveSession> = None;
-    let mut slot: Option<OwnedSemaphorePermit> = None;
+    let mut session_id: Option<u64> = None;
+    let mut evictions: Option<broadcast::Receiver<Eviction>> = None;
+    let mut busy: Option<BusyWait> = None;
     let mut pairing_id: Option<String> = None;
     let mut commands: Option<CommandQueueHandle> = None;
     let mut worker: Option<JoinHandle<()>> = None;
@@ -358,14 +382,56 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, remote: IpAddr) {
     heartbeat.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
     let terminal = 'session: loop {
+        let pending_request = busy.as_ref().and_then(|waiting| waiting.request_id.clone());
         tokio::select! {
             incoming = socket.recv() => {
                 match incoming {
                     Some(Ok(WsMessage::Text(text))) => {
                         if let Some(open) = session.as_mut() {
+                            // A takeover may have moved ownership between two
+                            // frames. The old Session must not inject anything
+                            // after Allow, even before the eviction branch runs.
+                            if let Some(id) = session_id
+                                && !state.arbiter.is_active(id)
+                            {
+                                let reason = evictions
+                                    .as_mut()
+                                    .and_then(|evictions| evictions.try_recv().ok())
+                                    .map(|eviction| eviction.reason)
+                                    .unwrap_or_else(|| {
+                                        "another Client took over the Host".to_owned()
+                                    });
+                                let _ = send_message(
+                                    &mut socket,
+                                    Message::Evicted(Evicted {
+                                        reason: reason.clone(),
+                                    }),
+                                )
+                                .await;
+                                break 'session Some(Terminal {
+                                    code: CLOSE_NORMAL,
+                                    reason: "evicted",
+                                });
+                            }
                             let step = open.on_text(text.as_str(), Instant::now());
                             if let Some(terminal) = handle_step(&mut socket, step).await {
                                 break 'session Some(terminal);
+                            }
+                            continue;
+                        }
+                        if let Some(waiting) = busy.as_mut() {
+                            match on_busy_text(
+                                &mut socket,
+                                waiting,
+                                text.as_str(),
+                                &state.arbiter,
+                                &mut auth,
+                                Instant::now(),
+                            )
+                            .await
+                            {
+                                BusyStep::Continue => {}
+                                BusyStep::Close(terminal) => break 'session Some(terminal),
                             }
                             continue;
                         }
@@ -399,48 +465,58 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, remote: IpAddr) {
                             }
                             AuthStep::Authenticated {
                                 pairing_id: id,
+                                client_name,
                                 granted,
                                 reply,
                             } => {
                                 // One Session per Host. A second paired Client
-                                // is told the Host is busy (takeover is #9).
-                                let permit = match state.session_slots.clone().try_acquire_owned() {
-                                    Ok(permit) => permit,
-                                    Err(_) => {
+                                // is told who is using it and may ask to take
+                                // over; nothing is stolen without the window.
+                                match state.arbiter.admit(&id, &client_name) {
+                                    Admission::Admitted {
+                                        session_id: admitted,
+                                    } => {
+                                        if let Message::AuthOk(ok) = &reply {
+                                            advertised_text_full = ok.text_full;
+                                        }
+                                        send_message(&mut socket, reply).await;
+                                        let now = Instant::now();
+                                        let open =
+                                            Session::authenticated(state.config.clone(), now, granted);
+                                        let queue = open.commands();
+                                        worker = Some(tokio::spawn(inject_commands(
+                                            queue.clone(),
+                                            state.backend.clone(),
+                                            state.text.clone(),
+                                            Arc::clone(&latency),
+                                            injection_errors.clone(),
+                                        )));
+                                        commands = Some(queue);
+                                        session = Some(open);
+                                        session_id = Some(admitted);
+                                        evictions = Some(state.arbiter.subscribe_evictions());
+                                        pairing_id = Some(id);
+                                        active_session =
+                                            Some(ActiveSession::new(state.status.clone()));
+                                    }
+                                    Admission::Busy { reason, .. } => {
                                         send_message(
                                             &mut socket,
-                                            proto::Message::Busy(proto::Busy {
-                                                reason: "the Host already has an active Session"
-                                                    .to_owned(),
-                                            }),
+                                            Message::Busy(Busy { reason }),
                                         )
                                         .await;
-                                        break 'session Some(Terminal {
-                                            code: CLOSE_NORMAL,
-                                            reason: "busy",
+                                        pairing_id = Some(id.clone());
+                                        busy = Some(BusyWait {
+                                            pairing_id: id,
+                                            client_name,
+                                            remote,
+                                            granted,
+                                            reply,
+                                            deadline: Instant::now() + BUSY_WAIT,
+                                            request_id: None,
                                         });
                                     }
-                                };
-                                slot = Some(permit);
-                                if let Message::AuthOk(ok) = &reply {
-                                    advertised_text_full = ok.text_full;
                                 }
-                                send_message(&mut socket, reply).await;
-                                let now = Instant::now();
-                                let open =
-                                    Session::authenticated(state.config.clone(), now, granted);
-                                let queue = open.commands();
-                                worker = Some(tokio::spawn(inject_commands(
-                                    queue.clone(),
-                                    state.backend.clone(),
-                                    state.text.clone(),
-                                    Arc::clone(&latency),
-                                    injection_errors.clone(),
-                                )));
-                                commands = Some(queue);
-                                session = Some(open);
-                                pairing_id = Some(id);
-                                active_session = Some(ActiveSession::new(state.status.clone()));
                             }
                             AuthStep::AwaitPairing { id, expires_at } => {
                                 let decision = await_pairing_decision(
@@ -528,9 +604,86 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, remote: IpAddr) {
                     Err(_) => watch_text = false,
                 }
             }
+            decision = state.arbiter.wait_for_decision(pending_request.as_deref().unwrap_or("")),
+                if pending_request.is_some() =>
+            {
+                let waiting = busy.take().expect("a decision belongs to a busy wait");
+                match decision {
+                    TakeoverDecision::Allowed {
+                        session_id: admitted,
+                        reason,
+                    } => {
+                        if let Message::AuthOk(ok) = &waiting.reply {
+                            advertised_text_full = ok.text_full;
+                        }
+                        send_message(&mut socket, waiting.reply).await;
+                        let now = Instant::now();
+                        let open = Session::authenticated(
+                            state.config.clone(),
+                            now,
+                            waiting.granted,
+                        );
+                        let queue = open.commands();
+                        worker = Some(tokio::spawn(inject_commands(
+                            queue.clone(),
+                            state.backend.clone(),
+                            state.text.clone(),
+                            Arc::clone(&latency),
+                            injection_errors.clone(),
+                        )));
+                        commands = Some(queue);
+                        session = Some(open);
+                        session_id = Some(admitted);
+                        evictions = Some(state.arbiter.subscribe_evictions());
+                        pairing_id = Some(waiting.pairing_id);
+                        active_session = Some(ActiveSession::new(state.status.clone()));
+                        println!(
+                            "wandpad: {} took over the Session ({reason})",
+                            waiting.client_name
+                        );
+                    }
+                    TakeoverDecision::Denied { reason } => {
+                        send_message(
+                            &mut socket,
+                            Message::Busy(Busy {
+                                reason: reason.clone(),
+                            }),
+                        )
+                        .await;
+                        break 'session Some(Terminal {
+                            code: CLOSE_NORMAL,
+                            reason: "takeover denied",
+                        });
+                    }
+                }
+            }
             _ = heartbeat.tick() => {
                 let now = Instant::now();
-                if let Some(open) = session.as_ref() {
+                if let Some(waiting) = busy.as_mut() {
+                    // A Client waiting on busy is not a Session yet, but the
+                    // handshake timer must not close it while the person at
+                    // the Host decides.
+                    auth.keep_alive(now);
+                    if now >= waiting.deadline {
+                        if let Some(request_id) = waiting.request_id.take() {
+                            state.arbiter.expire_pending(
+                                &request_id,
+                                "the Host did not answer the takeover request in time",
+                            );
+                        }
+                        send_message(
+                            &mut socket,
+                            Message::Busy(Busy {
+                                reason: "the Host did not answer the takeover request".to_owned(),
+                            }),
+                        )
+                        .await;
+                        break 'session Some(Terminal {
+                            code: CLOSE_NORMAL,
+                            reason: "takeover timed out",
+                        });
+                    }
+                } else if let Some(open) = session.as_ref() {
                     if open.timed_out(now) {
                         break 'session Some(Terminal {
                             code: CLOSE_NORMAL,
@@ -548,6 +701,33 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, remote: IpAddr) {
                         code: CLOSE_PROTOCOL_ERROR,
                         reason: "handshake timeout",
                     });
+                }
+            }
+            evicted = async {
+                evictions
+                    .as_mut()
+                    .expect("the eviction branch is enabled only for a Session")
+                    .recv()
+                    .await
+            }, if evictions.is_some() => {
+                match evicted {
+                    Ok(eviction) if Some(eviction.session_id) == session_id => {
+                        let _ = send_message(
+                            &mut socket,
+                            Message::Evicted(Evicted {
+                                reason: eviction.reason.clone(),
+                            }),
+                        )
+                        .await;
+                        println!("wandpad: Session evicted: {}", eviction.reason);
+                        break 'session Some(Terminal {
+                            code: CLOSE_NORMAL,
+                            reason: "evicted",
+                        });
+                    }
+                    Ok(_) => {}
+                    // The arbiter is gone; the Server is shutting down.
+                    Err(_) => break 'session None,
                 }
             }
             signal = disconnect.recv() => {
@@ -603,7 +783,17 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, remote: IpAddr) {
         let _ = worker.await;
         log_latency(&latency);
     }
-    drop(slot);
+    if let Some(id) = session_id {
+        state.arbiter.release(id);
+    }
+    // A requester that vanished must not leave a ghost Allow/Deny prompt.
+    if let Some(waiting) = busy.take()
+        && let Some(request_id) = waiting.request_id
+    {
+        state
+            .arbiter
+            .expire_pending(&request_id, "the Client disconnected");
+    }
     // Held until the Session has fully torn down so the status count stays
     // accurate through the release/injection path.
     drop(active_session);
@@ -612,6 +802,136 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, remote: IpAddr) {
         let _ = socket
             .send(close_message(terminal.code, terminal.reason))
             .await;
+    }
+}
+
+enum BusyStep {
+    Continue,
+    Close(Terminal),
+}
+
+/// One frame from a paired Client that was told `busy`.
+///
+/// Only `takeover` and heartbeat messages are meaningful here. A takeover is
+/// forwarded to the Host window; it never bypasses the HMAC proof that
+/// produced the `busy`, and it never admits the Client on its own.
+async fn on_busy_text(
+    socket: &mut WebSocket,
+    waiting: &mut BusyWait,
+    frame: &str,
+    arbiter: &Arbiter,
+    auth: &mut ConnectionAuth,
+    now: Instant,
+) -> BusyStep {
+    let message = match proto::decode(frame) {
+        Ok(message) => message,
+        Err(error) => {
+            let _ = handle_step(socket, Step::Reject(Rejection::from(error))).await;
+            return BusyStep::Close(Terminal {
+                code: CLOSE_PROTOCOL_ERROR,
+                reason: "protocol error",
+            });
+        }
+    };
+
+    match message {
+        Message::Takeover(Takeover { request: true }) => {
+            if waiting.request_id.is_some() {
+                send_message(
+                    socket,
+                    Message::Busy(Busy {
+                        reason: "the takeover request is already waiting for the Host".to_owned(),
+                    }),
+                )
+                .await;
+                return BusyStep::Continue;
+            }
+            match arbiter.request_takeover(
+                &waiting.pairing_id,
+                &waiting.client_name,
+                waiting.remote,
+                now,
+            ) {
+                RequestOutcome::Pending {
+                    request_id,
+                    expires_at,
+                } => {
+                    waiting.request_id = Some(request_id);
+                    waiting.deadline = expires_at;
+                    send_message(
+                        socket,
+                        Message::Busy(Busy {
+                            reason: "waiting for the Host to confirm the takeover".to_owned(),
+                        }),
+                    )
+                    .await;
+                    BusyStep::Continue
+                }
+                RequestOutcome::Denied { reason } => {
+                    send_message(
+                        socket,
+                        Message::Busy(Busy {
+                            reason: reason.clone(),
+                        }),
+                    )
+                    .await;
+                    BusyStep::Close(Terminal {
+                        code: CLOSE_NORMAL,
+                        reason: "takeover denied",
+                    })
+                }
+            }
+        }
+        Message::Takeover(Takeover { request: false }) => {
+            send_message(
+                socket,
+                Message::Busy(Busy {
+                    reason: "the Host is busy; send takeover{request:true} to ask".to_owned(),
+                }),
+            )
+            .await;
+            BusyStep::Continue
+        }
+        Message::Ping(ping) => {
+            auth.keep_alive(now);
+            send_message(
+                socket,
+                Message::Pong(proto::Pong {
+                    id: ping.id,
+                    ts: ping.ts,
+                }),
+            )
+            .await;
+            BusyStep::Continue
+        }
+        Message::Pong(_) => {
+            auth.keep_alive(now);
+            BusyStep::Continue
+        }
+        Message::Bye(_) => BusyStep::Close(Terminal {
+            code: CLOSE_NORMAL,
+            reason: "bye",
+        }),
+        other => {
+            let _ = handle_step(
+                socket,
+                Step::Reject(proto::Rejection {
+                    error: proto::Error {
+                        code: error_code::UNEXPECTED_MESSAGE.to_owned(),
+                        message: format!(
+                            "the Host is busy; {} is not accepted before admission",
+                            other.type_name()
+                        ),
+                    },
+                    close: proto::CloseDecision::AfterError,
+                }),
+            )
+            .await;
+            BusyStep::Close(Terminal {
+                code: CLOSE_PROTOCOL_ERROR,
+                reason: "protocol error",
+            })
+        }
     }
 }
 
