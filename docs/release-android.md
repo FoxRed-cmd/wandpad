@@ -64,13 +64,21 @@ Verify what was produced:
 APK=client/app/build/outputs/apk/release/app-release.apk
 "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$APK"
 "$ANDROID_HOME/build-tools/36.0.0/aapt2" dump badging "$APK" |
-  grep -E "package:|sdkVersion:|targetSdkVersion:"
+  grep -E "package:|minSdkVersion:|targetSdkVersion:"
+"$ANDROID_HOME/build-tools/36.0.0/aapt2" dump badging "$APK" |
+  grep -q "minSdkVersion:'26'"
+"$ANDROID_HOME/build-tools/36.0.0/aapt2" dump badging "$APK" |
+  grep -q "targetSdkVersion:'36'"
 ```
 
 ## Cutting a release
 
-1. Set the matching `versionName` (and bump `versionCode`) in
-   `client/app/build.gradle.kts`.
+The version has one source of truth: `wandpad.version` in
+`client/gradle.properties`, which `client/app/build.gradle.kts` turns into
+`versionName`/`BuildConfig.VERSION_NAME`.
+
+1. Set `wandpad.version=MAJOR.MINOR.PATCH` in `client/gradle.properties` (and
+   bump `versionCode` in `client/app/build.gradle.kts` when needed).
 2. Merge the change; confirm CI is green.
 3. Tag the same commit on the integration branch and push the tag:
 
@@ -79,25 +87,35 @@ APK=client/app/build/outputs/apk/release/app-release.apk
    git push origin v0.1.0
    ```
 
-4. The tag triggers `release-android.yml`, which builds, signature-checks and
-   attaches `app-release.apk` to the GitHub Release with
-   `docs/release-notes/android.md` as the body.
+4. The tag triggers `release-android.yml`. The tag must match strict
+   `vMAJOR.MINOR.PATCH` (no leading zeroes, no prerelease suffix), and its
+   version must equal `wandpad.version`; otherwise the job fails before
+   building. A green job builds,
+   signature-checks, asserts `minSdk` 26 / `targetSdk` 36, gates the merged
+   manifest for forbidden SDKs, and attaches `app-release.apk` to the GitHub
+   Release with `docs/release-notes/android.md` as the body.
 5. To rebuild an existing tag without moving it, run the workflow manually
    (`workflow_dispatch`) and pass the existing tag.
 
-The app's in-process update check reads
-`https://api.github.com/repos/FoxRed-cmd/wandpad/releases/latest`, compares
-`tag_name` (without `v`) to `BuildConfig.VERSION_NAME` and only links to
-`html_url`. It never downloads or installs anything.
+The app's application-scoped update check reads
+`https://api.github.com/repos/FoxRed-cmd/wandpad/releases/latest`, caches a
+successful answer for the process, and retries failures. It compares `tag_name`
+(without `v`) to `BuildConfig.VERSION_NAME` and only accepts an
+`https://github.com/FoxRed-cmd/wandpad/releases/...` URL. The banner can be
+dismissed per version. It never downloads or installs anything.
 
 ## No Play Services
 
 The Client depends on CameraX-free embedded ZXing for QR scanning, OkHttp for
 the Session and update check, Conscrypt for TLS 1.3 on API 26–28, and AndroidX.
-Audit after any dependency change:
+CI hard-gates both surfaces: `client/scripts/check-no-play-services.sh` fails
+when the resolved `releaseRuntimeClasspath` contains `play-services`, `firebase`,
+`analytics` or `crashlytics`, and the `:app:checkNoPlayServices` task fails when
+the merged release manifest does. To audit by hand after a dependency change:
 
 ```sh
 cd client
+./gradlew --no-daemon :app:checkNoPlayServices
 ./gradlew --no-daemon :app:dependencies --configuration releaseRuntimeClasspath |
   grep -Ei 'play-services|firebase|analytics|crashlytics' && echo 'FOUND' || echo 'clean'
 ```

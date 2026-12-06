@@ -82,6 +82,7 @@
     <string name="session_input_error">Ввод не доставлен: %1$s</string>
     <string name="update_available">Доступна версия Wandpad %1$s</string>
     <string name="update_open_release">Открыть релиз</string>
+    <string name="update_dismiss">Скрыть</string>
     <string name="media_tab">Медиа</string>
     <string name="media_prev">Предыдущий</string>
     <string name="media_play_pause">Воспроизведение / пауза</string>

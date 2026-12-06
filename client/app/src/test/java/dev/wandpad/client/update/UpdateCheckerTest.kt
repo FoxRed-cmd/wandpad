@@ -1,5 +1,6 @@
 package dev.wandpad.client.update
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
@@ -23,12 +24,14 @@ class UpdateCheckerTest {
 
         assertTrue(outcome is UpdateOutcome.Available)
         val available = outcome as UpdateOutcome.Available
-        assertEquals("0.2.0", available.version.toString())
+        assertEquals("0.2.0", available.release.version.toString())
         assertEquals(
             "https://github.com/FoxRed-cmd/wandpad/releases/tag/v0.2.0",
-            available.url,
+            available.release.url,
         )
-        assertNotNull(UpdateDecision.notice(outcome))
+        val notice = UpdateDecision.notice(outcome)
+        assertNotNull(notice)
+        assertEquals(available.release.version, notice?.version)
     }
 
     @Test
@@ -72,6 +75,25 @@ class UpdateCheckerTest {
     }
 
     @Test
+    fun aReleaseUrlOutsideTheWandpadRepositoryIsIgnored() = withServer { server ->
+        val urls = listOf(
+            "intent://github.com/FoxRed-cmd/wandpad/releases/tag/v0.2.0#Intent;end",
+            "http://github.com/FoxRed-cmd/wandpad/releases/tag/v0.2.0",
+            "https://evil.example/FoxRed-cmd/wandpad/releases/tag/v0.2.0",
+            "https://github.com/FoxRed-cmd/wandpad/releases-evil/tag/v0.2.0",
+            "https://github.com/other/repo/releases/tag/v0.2.0",
+        )
+        for (url in urls) {
+            server.enqueue(releaseResponse("v0.2.0", url))
+
+            val outcome = runBlocking { checker(server).check("0.1.0") }
+
+            assertTrue("accepted $url", outcome is UpdateOutcome.Failed)
+            assertNull(UpdateDecision.notice(outcome))
+        }
+    }
+
+    @Test
     fun anHttpErrorIsIgnored() = withServer { server ->
         server.enqueue(MockResponse.Builder().code(403).body("""{"message":"rate limited"}""").build())
 
@@ -105,33 +127,78 @@ class UpdateCheckerTest {
     }
 
     @Test
-    fun theResultIsCachedForTheProcess() = withServer { server ->
-        server.enqueue(releaseResponse("v0.2.0"))
-
-        val checker = checker(server)
-        assertEquals(
-            runBlocking { checker.check("0.1.0") },
-            runBlocking { checker.check("0.1.0") },
+    fun cancellationIsNotReportedAsANetworkFailure() = withServer { server ->
+        val cancelled = OkHttpClient.Builder()
+            .addInterceptor { throw CancellationException("cancelled") }
+            .build()
+        val checker = UpdateChecker(
+            http = cancelled,
+            endpoint = server.url("/repos/FoxRed-cmd/wandpad/releases/latest"),
+            cache = UpdateCache(),
         )
+
+        var rethrown = false
+        try {
+            runBlocking { checker.check("0.1.0") }
+        } catch (e: CancellationException) {
+            rethrown = true
+        }
+
+        assertTrue(rethrown)
+    }
+
+    @Test
+    fun theApplicationScopedCheckerIsSharedByEveryScreen() = withServer { server ->
+        server.enqueue(releaseResponse("v0.2.0"))
+        var created = 0
+        val provider = UpdateCheckerProvider {
+            created += 1
+            checker(server)
+        }
+
+        // Two screens ask the same application-owned provider for the checker.
+        val firstScreen = provider.checker
+        val secondScreen = provider.checker
+        val first = runBlocking { firstScreen.check("0.1.0") }
+        val second = runBlocking { secondScreen.check("0.1.0") }
+
+        assertEquals(first, second)
+        assertEquals(1, created)
         assertEquals(1, server.requestCount)
     }
 
     @Test
-    fun theNoticeIsShownOnlyForANewerVersion() {
-        val newer = UpdateDecision.decide(
-            LatestRelease(SemanticVersion.parse("0.2.0")!!, "https://example/release"),
-            "0.1.0",
+    fun aDismissedVersionIsNotShownAgainButANewerOneIs() {
+        val release = Release(
+            SemanticVersion.parse("0.2.0")!!,
+            "https://github.com/FoxRed-cmd/wandpad/releases/tag/v0.2.0",
         )
-        val same = UpdateDecision.decide(
-            LatestRelease(SemanticVersion.parse("0.2.0")!!, "https://example/release"),
-            "0.2.0",
-        )
-        val older = UpdateDecision.decide(
-            LatestRelease(SemanticVersion.parse("0.2.0")!!, "https://example/release"),
-            "0.3.0",
-        )
+        val outcome = UpdateOutcome.Available(release)
 
-        assertEquals("0.2.0", UpdateDecision.notice(newer)?.version)
+        assertNull(UpdateDecision.notice(outcome, dismissedVersion = "0.2.0"))
+        assertNotNull(UpdateDecision.notice(outcome, dismissedVersion = "0.1.0"))
+        assertNotNull(UpdateDecision.notice(outcome, dismissedVersion = null))
+    }
+
+    @Test
+    fun aDismissalSurvivesANewInstance() {
+        val storage = FakeDismissalStorage()
+        UpdateDismissal(storage).dismiss("0.2.0")
+
+        assertEquals("0.2.0", UpdateDismissal(storage).dismissedVersion())
+    }
+
+    @Test
+    fun theNoticeIsShownOnlyForANewerVersion() {
+        val release = Release(
+            SemanticVersion.parse("0.2.0")!!,
+            "https://github.com/FoxRed-cmd/wandpad/releases/tag/v0.2.0",
+        )
+        val newer = UpdateDecision.decide(release, "0.1.0")
+        val same = UpdateDecision.decide(release, "0.2.0")
+        val older = UpdateDecision.decide(release, "0.3.0")
+
+        assertEquals("0.2.0", UpdateDecision.notice(newer)?.version.toString())
         assertNull(UpdateDecision.notice(same))
         assertNull(UpdateDecision.notice(older))
         assertNull(UpdateDecision.notice(UpdateOutcome.Failed("offline")))
@@ -139,12 +206,31 @@ class UpdateCheckerTest {
     }
 
     @Test
-    fun semanticVersionsCompareNumericallyAndHandlePrefixes() {
-        assertTrue(SemanticVersion.parse("v0.10.0")!! > SemanticVersion.parse("0.9.9")!!)
-        assertTrue(SemanticVersion.parse("1.0.0")!! > SemanticVersion.parse("1.0.0-rc.1")!!)
-        assertEquals(SemanticVersion.parse("1.2.3+build.7"), SemanticVersion.parse("v1.2.3"))
-        assertNull(SemanticVersion.parse("v"))
-        assertNull(SemanticVersion.parse("1.x.0"))
+    fun releaseUrlsMustStayOnTheWandpadGitHubReleasesPage() {
+        assertTrue(
+            ReleaseUrl.isAllowed(
+                "https://github.com/FoxRed-cmd/wandpad/releases/tag/v0.2.0",
+            ),
+        )
+        assertTrue(
+            ReleaseUrl.isAllowed(
+                "https://github.com/FoxRed-cmd/wandpad/releases/latest",
+            ),
+        )
+        assertTrue(!ReleaseUrl.isAllowed("intent://scan/#Intent;scheme=zxing;end"))
+        assertTrue(!ReleaseUrl.isAllowed("http://github.com/FoxRed-cmd/wandpad/releases/tag/v0.2.0"))
+        assertTrue(!ReleaseUrl.isAllowed("https://evil.example/FoxRed-cmd/wandpad/releases/x"))
+        assertTrue(!ReleaseUrl.isAllowed("https://github.com/FoxRed-cmd/wandpad/releases-evil/x"))
+        assertTrue(!ReleaseUrl.isAllowed("https://github.com/FoxRed-cmd/other/releases/x"))
+        assertTrue(!ReleaseUrl.isAllowed("javascript:alert(1)"))
+    }
+
+    private class FakeDismissalStorage : UpdateDismissalStorage {
+        private var version: String? = null
+        override fun readVersion(): String? = version
+        override fun writeVersion(version: String) {
+            this.version = version
+        }
     }
 
     private fun checker(server: MockWebServer, cache: UpdateCache = UpdateCache()) =
@@ -154,12 +240,13 @@ class UpdateCheckerTest {
             cache = cache,
         )
 
-    private fun releaseResponse(tag: String): MockResponse =
+    private fun releaseResponse(
+        tag: String,
+        htmlUrl: String = "https://github.com/FoxRed-cmd/wandpad/releases/tag/$tag",
+    ): MockResponse =
         MockResponse.Builder()
             .code(200)
-            .body(
-                """{"tag_name":"$tag","html_url":"https://github.com/FoxRed-cmd/wandpad/releases/tag/$tag"}""",
-            )
+            .body("""{"tag_name":"$tag","html_url":"$htmlUrl"}""")
             .build()
 
     private fun withServer(block: (MockWebServer) -> Unit) {

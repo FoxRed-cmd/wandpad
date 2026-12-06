@@ -80,6 +80,7 @@
     <string name="session_input_error">Input was not delivered: %1$s</string>
     <string name="update_available">Wandpad %1$s is available</string>
     <string name="update_open_release">Open release</string>
+    <string name="update_dismiss">Dismiss</string>
     <string name="media_tab">Media</string>
     <string name="media_prev">Previous</string>
     <string name="media_play_pause">Play / pause</string>

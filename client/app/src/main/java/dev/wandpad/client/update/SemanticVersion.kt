@@ -25,7 +25,10 @@ data class SemanticVersion(
     }
 
     companion object {
-        /** Parse `v1.2.3`, `1.2.3-rc.1` or a bare `1.2`; null when malformed. */
+        /**
+         * Parse `v1.2.3` or `1.2.3-rc.1`; null unless it is full semver.
+         * Requires exactly three numeric components and rejects leading zeroes.
+         */
         fun parse(raw: String): SemanticVersion? {
             val trimmed = raw.trim().removePrefix("v").removePrefix("V")
             if (trimmed.isEmpty()) {
@@ -38,22 +41,32 @@ data class SemanticVersion(
             } else {
                 emptyList()
             }
-            if (preRelease.any { it.isEmpty() }) {
+            if (preRelease.any { it.isEmpty() || !it.isIdentifier() }) {
                 return null
             }
             val numbers = core.split('.').map { part ->
-                part.toIntOrNull()?.takeIf { it >= 0 } ?: return null
+                if (part.isEmpty() || !part.all { it in '0'..'9' }) {
+                    return null
+                }
+                part.toIntOrNull()?.takeIf { !part.isNumericWithLeadingZero() } ?: return null
             }
-            if (numbers.size !in 1..3) {
+            if (numbers.size != 3) {
                 return null
             }
             return SemanticVersion(
                 major = numbers[0],
-                minor = numbers.getOrElse(1) { 0 },
-                patch = numbers.getOrElse(2) { 0 },
+                minor = numbers[1],
+                patch = numbers[2],
                 preRelease = preRelease,
             )
         }
+
+        private fun String.isIdentifier(): Boolean =
+            all { it in '0'..'9' || it in 'a'..'z' || it in 'A'..'Z' || it == '-' } &&
+                !isNumericWithLeadingZero()
+
+        private fun String.isNumericWithLeadingZero(): Boolean =
+            length > 1 && this[0] == '0' && all { it.isDigit() }
 
         private fun comparePreRelease(left: List<String>, right: List<String>): Int {
             // A release outranks any of its pre-releases.

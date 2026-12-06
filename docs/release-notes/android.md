@@ -12,5 +12,5 @@ Download `app-release.apk` below and install it on Android 8.0 or newer.
 - **Updates are manual:** the app checks for a newer release and shows an
   **Open release** link. It never downloads or installs an APK by itself.
 
-The APK is signed. CI verifies the signature with `apksigner` and checks the
-`minSdk`/`targetSdk` values before attaching it here.
+The APK is signed. CI verifies the signature with `apksigner` and fails unless
+`minSdk` is 26 and `targetSdk` is 36 before attaching it here.

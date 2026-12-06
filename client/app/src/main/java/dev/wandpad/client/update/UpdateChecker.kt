@@ -1,57 +1,77 @@
 package dev.wandpad.client.update
 
 import java.io.IOException
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.HttpUrl.Companion.toHttpUrl
-import java.util.concurrent.TimeUnit
 
-/** The newest published release, before it is compared with the installed app. */
-data class LatestRelease(
+/** A published release: its version and the release page the Client may open. */
+data class Release(
     val version: SemanticVersion,
     val url: String,
 )
 
 /** What the update check found. Failures never reach the UI as a banner. */
 sealed interface UpdateOutcome {
-    data class Available(val version: SemanticVersion, val url: String) : UpdateOutcome
+    data class Available(val release: Release) : UpdateOutcome
     data class UpToDate(val version: SemanticVersion) : UpdateOutcome
     data object NoRelease : UpdateOutcome
     data class Failed(val reason: String) : UpdateOutcome
 }
 
-/** The row the UI may show. It only ever links to the release page. */
-data class UpdateNotice(
-    val version: String,
-    val url: String,
-)
+/**
+ * The only release URL the Client accepts. Parsing this before the UI sees the
+ * release keeps `intent:`, custom schemes and other repositories out.
+ */
+object ReleaseUrl {
+    private const val RELEASES_PATH = "/FoxRed-cmd/wandpad/releases/"
+
+    fun isAllowed(raw: String): Boolean {
+        val url = raw.toHttpUrlOrNull() ?: return false
+        return url.scheme == "https" &&
+            url.host == "github.com" &&
+            url.port == 443 &&
+            url.username.isEmpty() &&
+            url.password.isEmpty() &&
+            url.encodedPath.startsWith(RELEASES_PATH)
+    }
+}
 
 /**
  * Pure UI decision: show a link only for a release newer than the installed
- * `VERSION_NAME`. Everything else stays silent and non-blocking.
+ * `VERSION_NAME` and not dismissed for that version. Everything else stays
+ * silent and non-blocking.
  */
 object UpdateDecision {
-    fun decide(latest: LatestRelease?, currentVersion: String): UpdateOutcome {
+    fun decide(latest: Release?, currentVersion: String): UpdateOutcome {
         if (latest == null) {
             return UpdateOutcome.NoRelease
         }
         val current = SemanticVersion.parse(currentVersion)
             ?: return UpdateOutcome.Failed("malformed current version")
         return if (latest.version > current) {
-            UpdateOutcome.Available(latest.version, latest.url)
+            UpdateOutcome.Available(latest)
         } else {
             UpdateOutcome.UpToDate(latest.version)
         }
     }
 
-    fun notice(outcome: UpdateOutcome): UpdateNotice? = when (outcome) {
-        is UpdateOutcome.Available -> UpdateNotice(outcome.version.toString(), outcome.url)
+    fun notice(
+        outcome: UpdateOutcome,
+        dismissedVersion: String? = null,
+    ): Release? = when (outcome) {
+        is UpdateOutcome.Available ->
+            outcome.release.takeUnless { it.version.toString() == dismissedVersion }
+
         else -> null
     }
 }
@@ -59,7 +79,7 @@ object UpdateDecision {
 /**
  * Process-wide cache. A successful check (including "no newer release") is
  * kept so rotating or reopening the app does not hit the GitHub API again.
- * Failures are not cached: the next process can retry.
+ * Failures are not cached: the next check can retry.
  */
 class UpdateCache {
     @Volatile
@@ -75,6 +95,17 @@ class UpdateCache {
 }
 
 /**
+ * Owns the one checker for the process. [dev.wandpad.client.WandpadApplication]
+ * keeps a single instance; the factory exists so tests can point that same
+ * application-scoped path at a MockWebServer.
+ */
+class UpdateCheckerProvider(
+    private val factory: () -> UpdateChecker = { UpdateChecker() },
+) {
+    val checker: UpdateChecker by lazy(factory)
+}
+
+/**
  * Checks `releases/latest` on GitHub with the same OkHttp stack as the rest of
  * the Client. There is no SDK and no telemetry: one HTTPS GET, parsed locally.
  *
@@ -82,9 +113,9 @@ class UpdateCache {
  * installs an APK; the UI only opens the release page in a browser.
  */
 class UpdateChecker(
-    private val http: OkHttpClient = defaultHttpClient(),
+    private val http: OkHttpClient = processHttpClient,
     private val endpoint: HttpUrl = DEFAULT_ENDPOINT,
-    private val cache: UpdateCache = UpdateCache(),
+    private val cache: UpdateCache = processCache,
 ) {
     suspend fun check(currentVersion: String): UpdateOutcome {
         cache.get()?.let { return it }
@@ -114,6 +145,8 @@ class UpdateChecker(
                     }
                 }
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: IOException) {
             UpdateOutcome.Failed("network unavailable")
         } catch (e: Exception) {
@@ -121,15 +154,15 @@ class UpdateChecker(
         }
     }
 
-    private fun parseRelease(body: String): LatestRelease? {
+    private fun parseRelease(body: String): Release? {
         val dto = runCatching {
             JSON.decodeFromString<LatestReleaseDto>(body)
         }.getOrNull() ?: return null
         val version = SemanticVersion.parse(dto.tagName) ?: return null
-        if (dto.htmlUrl.isBlank()) {
+        if (!ReleaseUrl.isAllowed(dto.htmlUrl)) {
             return null
         }
-        return LatestRelease(version, dto.htmlUrl)
+        return Release(version, dto.htmlUrl)
     }
 
     @Serializable
@@ -143,6 +176,10 @@ class UpdateChecker(
             "https://api.github.com/repos/FoxRed-cmd/wandpad/releases/latest"
         val DEFAULT_ENDPOINT: HttpUrl = DEFAULT_ENDPOINT_TEXT.toHttpUrl()
         val JSON = Json { ignoreUnknownKeys = true }
+
+        /** One cache and one HTTP client for the process, not per Activity. */
+        val processCache = UpdateCache()
+        val processHttpClient: OkHttpClient by lazy(::defaultHttpClient)
 
         fun defaultHttpClient(): OkHttpClient =
             OkHttpClient.Builder()

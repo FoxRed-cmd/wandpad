@@ -10,6 +10,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -92,9 +93,11 @@ import dev.wandpad.client.session.SessionEnd
 import dev.wandpad.client.session.SessionService
 import dev.wandpad.client.session.SessionState
 import dev.wandpad.client.session.TakeoverPhase
-import dev.wandpad.client.update.UpdateChecker
+import dev.wandpad.client.update.Release
+import dev.wandpad.client.update.ReleaseUrl
 import dev.wandpad.client.update.UpdateDecision
-import dev.wandpad.client.update.UpdateNotice
+import dev.wandpad.client.update.UpdateDismissal
+import dev.wandpad.client.update.UpdateOutcome
 import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
@@ -350,13 +353,21 @@ fun SessionScreen(
         }
     }
 
-    // One non-blocking check per process; the result is cached by UpdateCache.
-    // The app never downloads or installs an APK: the banner only opens the
-    // GitHub release page in the user's browser.
-    val updateChecker = remember { UpdateChecker() }
-    var updateNotice by remember { mutableStateOf<UpdateNotice?>(null) }
-    LaunchedEffect(Unit) {
-        updateNotice = UpdateDecision.notice(updateChecker.check(BuildConfig.VERSION_NAME))
+    // The checker belongs to the Application, not to this screen: rotating or
+    // recreating the Activity reuses the same cache and OkHttp client. The app
+    // never downloads or installs an APK; the banner only opens the GitHub
+    // release page in the user's browser.
+    val app = context.applicationContext as? WandpadApplication
+    val updateChecker = remember(app) { app?.updateCheckerProvider?.checker }
+    val dismissal = remember(context) { UpdateDismissal.from(context) }
+    var dismissedVersion by remember { mutableStateOf(dismissal.dismissedVersion()) }
+    var updateNotice by remember { mutableStateOf<Release?>(null) }
+    LaunchedEffect(updateChecker) {
+        val outcome = updateChecker?.check(BuildConfig.VERSION_NAME) ?: return@LaunchedEffect
+        if (outcome is UpdateOutcome.Failed) {
+            Log.w("WandpadUpdate", "Update check failed: ${outcome.reason}")
+        }
+        updateNotice = UpdateDecision.notice(outcome, dismissedVersion)
     }
 
     // One description of the saved-Hosts surface, shared by the Connected,
@@ -439,11 +450,21 @@ fun SessionScreen(
             UpdateBanner(
                 notice = notice,
                 onOpen = {
-                    runCatching {
-                        context.startActivity(
-                            Intent(Intent.ACTION_VIEW, Uri.parse(notice.url)),
-                        )
+                    // Defence in depth: the checker already rejected anything
+                    // but the Wandpad GitHub releases page.
+                    if (ReleaseUrl.isAllowed(notice.url)) {
+                        runCatching {
+                            context.startActivity(
+                                Intent(Intent.ACTION_VIEW, Uri.parse(notice.url)),
+                            )
+                        }
                     }
+                },
+                onDismiss = {
+                    val version = notice.version.toString()
+                    dismissal.dismiss(version)
+                    dismissedVersion = version
+                    updateNotice = null
                 },
             )
         }
@@ -878,9 +899,16 @@ private fun PairingForm(
     }
 }
 
-/** A non-blocking "newer release exists" row; it only opens the release page. */
+/**
+ * A non-blocking "newer release exists" row; it only opens the release page.
+ * Dismissing remembers this version so the outdated build stops nagging.
+ */
 @Composable
-private fun UpdateBanner(notice: UpdateNotice, onOpen: () -> Unit) {
+private fun UpdateBanner(
+    notice: Release,
+    onOpen: () -> Unit,
+    onDismiss: () -> Unit,
+) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -890,12 +918,15 @@ private fun UpdateBanner(notice: UpdateNotice, onOpen: () -> Unit) {
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Text(
-            text = stringResource(R.string.update_available, notice.version),
+            text = stringResource(R.string.update_available, notice.version.toString()),
             style = MaterialTheme.typography.bodySmall,
             modifier = Modifier.weight(1f),
         )
         TextButton(onClick = onOpen) {
             Text(stringResource(R.string.update_open_release))
+        }
+        TextButton(onClick = onDismiss) {
+            Text(stringResource(R.string.update_dismiss))
         }
     }
 }
