@@ -140,7 +140,7 @@ egui window: status (port, active Session, full-text grant state), Pair (QR, cod
 
 Tray (Windows, KDE, XFCE, Ubuntu GNOME with AppIndicator, wlroots bars): Open, Disconnect, Quit; icon reflects an active Session. On GNOME without a tray, the window is the only surface; closing it keeps the Host running and `wandpad` reopens it via a single-instance socket.
 
-Notifications: Session started / taken over while the window is hidden. CLI: `wandpad`, `wandpad status`, `wandpad disconnect`, `wandpad pair`, `wandpad setup`, `wandpad --version`.
+Notifications: Session started / reconnected / taken over while the window is hidden, and a takeover request (which also raises the window so Allow/Deny is visible). CLI: `wandpad`, `wandpad status`, `wandpad disconnect`, `wandpad pair`, `wandpad setup`, `wandpad --version`. `status` prints `not running` and exits zero; `disconnect`/`pair` print the Host's own reply and exit zero, or print `not running` and exit non-zero when no Host is running (start Wandpad first). An idle `disconnect` prints `no active Session`, never a false success.
 
 ## 9. Packaging and support matrix
 

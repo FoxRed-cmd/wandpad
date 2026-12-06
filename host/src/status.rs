@@ -12,10 +12,30 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
 
 use crate::identity::Fingerprint;
 use crate::text::TextState;
+
+/// A Session lifecycle moment other surfaces may react to.
+///
+/// The window writes it through [`StatusHandle::session_started_with`]; the
+/// notifier listens on [`StatusHandle::subscribe_events`]. The event carries
+/// only the client name, never input or secrets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionEvent {
+    /// A Client authenticated and started its first Session.
+    Started { client_name: String },
+    /// The same Pairing reconnected and superseded its stale Session.
+    Reconnected { client_name: String },
+    /// A Client replaced the previous Session after the Host allowed it.
+    Takeover { client_name: String },
+    /// Another Client asked to take over while the window was not showing.
+    ///
+    /// The publisher only emits this when the window was not visible (hidden
+    /// or minimized), so it always deserves a notification.
+    TakeoverRequested { client_name: String },
+}
 
 /// One immutable view of the Host at a point in time.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,11 +135,19 @@ pub fn session_summary(active_sessions: usize) -> String {
 pub struct StatusHandle {
     inner: Arc<Mutex<HostStatus>>,
     text_full: TextFull,
+    events: broadcast::Sender<SessionEvent>,
+    /// True only while the window is shown and not minimized.
+    ///
+    /// The window updates it on every UI pass; the net layer and the notifier
+    /// read it to decide whether a notification is the only way to reach the
+    /// user.
+    window_visible: Arc<AtomicBool>,
 }
 
 impl StatusHandle {
     /// A handle that is not listening yet and knows nothing about full text.
     pub fn new(port: u16) -> Self {
+        let (events, _) = broadcast::channel(16);
         Self {
             inner: Arc::new(Mutex::new(HostStatus {
                 port,
@@ -131,6 +159,8 @@ impl StatusHandle {
                 identity_fingerprint: None,
             })),
             text_full: TextFull::new(false),
+            events,
+            window_visible: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -177,10 +207,46 @@ impl StatusHandle {
         status.active_sessions += 1;
     }
 
+    /// Record that a Session began and publish the lifecycle event.
+    ///
+    /// The count and the event move together, so a notifier can never report a
+    /// Session that the status does not know about.
+    pub fn session_started_with(&self, event: SessionEvent) {
+        self.session_started();
+        self.publish_event(event);
+    }
+
+    /// Publish a lifecycle event without touching the Session count.
+    ///
+    /// Used for a takeover request, which is a question rather than a Session.
+    pub fn publish_event(&self, event: SessionEvent) {
+        let _ = self.events.send(event);
+    }
+
     /// Record that a Session ended.
     pub fn session_ended(&self) {
         let mut status = self.lock();
         status.active_sessions = status.active_sessions.saturating_sub(1);
+    }
+
+    /// Whether at least one Client currently owns the Host.
+    pub fn is_active(&self) -> bool {
+        self.lock().active_sessions > 0
+    }
+
+    /// Record whether the window is shown and not minimized.
+    pub fn set_window_visible(&self, visible: bool) {
+        self.window_visible.store(visible, Ordering::SeqCst);
+    }
+
+    /// Whether the window is shown and not minimized right now.
+    pub fn window_visible(&self) -> bool {
+        self.window_visible.load(Ordering::SeqCst)
+    }
+
+    /// Observe Session start and takeover events.
+    pub fn subscribe_events(&self) -> broadcast::Receiver<SessionEvent> {
+        self.events.subscribe()
     }
 
     /// A consistent copy of the current state.
@@ -365,6 +431,70 @@ mod tests {
         clone.session_started();
 
         assert_eq!(status.snapshot().active_sessions, 1);
+    }
+
+    #[test]
+    fn session_start_reconnect_and_takeover_publish_lifecycle_events() {
+        let status = StatusHandle::new(P);
+        let mut events = status.subscribe_events();
+
+        status.session_started_with(SessionEvent::Started {
+            client_name: "Phone A".to_owned(),
+        });
+        status.session_started_with(SessionEvent::Reconnected {
+            client_name: "Phone A".to_owned(),
+        });
+        status.session_started_with(SessionEvent::Takeover {
+            client_name: "Phone B".to_owned(),
+        });
+        status.publish_event(SessionEvent::TakeoverRequested {
+            client_name: "Phone C".to_owned(),
+        });
+
+        assert_eq!(
+            events.try_recv().expect("the start event"),
+            SessionEvent::Started {
+                client_name: "Phone A".to_owned()
+            }
+        );
+        assert_eq!(
+            events.try_recv().expect("the reconnect event"),
+            SessionEvent::Reconnected {
+                client_name: "Phone A".to_owned()
+            }
+        );
+        assert_eq!(
+            events.try_recv().expect("the takeover event"),
+            SessionEvent::Takeover {
+                client_name: "Phone B".to_owned()
+            }
+        );
+        assert_eq!(
+            events.try_recv().expect("the takeover request event"),
+            SessionEvent::TakeoverRequested {
+                client_name: "Phone C".to_owned()
+            }
+        );
+        assert_eq!(status.snapshot().active_sessions, 3);
+        assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn active_and_window_visibility_are_shared_booleans() {
+        let status = StatusHandle::new(P);
+        let clone = status.clone();
+
+        assert!(!status.is_active());
+        assert!(!status.window_visible());
+
+        clone.session_started();
+        clone.set_window_visible(true);
+
+        assert!(status.is_active());
+        assert!(status.window_visible());
+
+        clone.set_window_visible(false);
+        assert!(!status.window_visible());
     }
 
     #[test]
