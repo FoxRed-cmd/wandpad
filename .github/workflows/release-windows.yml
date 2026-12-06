@@ -1,0 +1,77 @@
+name: Windows release
+
+# Windows-only for now. #21 unifies the Linux, Windows and Android release
+# workflows and owns creating the release itself; this workflow already
+# produces the installer artifact so the packaging path is tested on every
+# change to it.
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - ".github/workflows/release-windows.yml"
+      - "packaging/windows/**"
+      - "host/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+  workflow_dispatch:
+
+concurrency:
+  group: release-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  installer:
+    name: NSIS installer
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write # attach the artifact to a v* release
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v5
+
+      - name: Install the pinned Rust toolchain
+        run: rustup show
+
+      - name: Build the Host
+        run: cargo build --release -p wandpad
+
+      - name: Install NSIS
+        run: |
+          choco install nsis --no-progress -y
+          "C:\Program Files (x86)\NSIS" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Build the installer
+        shell: pwsh
+        run: |
+          $metadata = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+          $version = ($metadata.packages | Where-Object { $_.name -eq "wandpad" }).version
+          if (-not $version) { throw "Could not read the wandpad package version" }
+          Write-Host "Building Wandpad $version installer"
+          # NSIS resolves relative File/Icon paths against the script's
+          # directory, so pass the script as an absolute path.
+          $script = (Resolve-Path "packaging/windows/wandpad.nsi").Path
+          makensis /V3 "/DVERSION=$version" "/DSRCDIR=$($env:GITHUB_WORKSPACE)\target\release" $script
+          if (-not (Test-Path "packaging/windows/Wandpad-$version-setup.exe")) {
+            throw "makensis did not produce the expected installer"
+          }
+          "WANDPAD_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Upload the installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: wandpad-windows-installer
+          path: packaging/windows/Wandpad-${{ env.WANDPAD_VERSION }}-setup.exe
+          if-no-files-found: error
+
+      - name: Attach the installer to the GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: packaging/windows/Wandpad-${{ env.WANDPAD_VERSION }}-setup.exe
+          fail_on_unmatched_files: true
