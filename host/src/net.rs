@@ -19,7 +19,7 @@ use axum::response::Response;
 use axum::routing::any;
 use axum::serve::{Listener, ListenerExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{MissedTickBehavior, sleep_until, timeout};
 use tokio_rustls::TlsAcceptor;
@@ -339,6 +339,10 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, remote: IpAddr) {
     let mut commands: Option<CommandQueueHandle> = None;
     let mut worker: Option<JoinHandle<()>> = None;
     let latency = Arc::new(LatencyRecorder::new());
+    // Injection failures are about one Command, not the Session: the worker
+    // reports them to the socket loop, which forwards an `error` frame and
+    // keeps reading.
+    let (injection_errors, mut injection_failures) = mpsc::unbounded_channel();
     let mut disconnect = state.disconnect.subscribe();
     let mut revocations = state.pairing.subscribe_revocations();
     // `text_full` is a live handle: the handshake reads it at send time and
@@ -346,6 +350,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, remote: IpAddr) {
     let mut text_updates = state.status.text_full().subscribe();
     let mut watch_text = true;
     let mut advertised_text_full = state.status.text_full().get();
+    let mut errors_open = true;
 
     let mut heartbeat = tokio::time::interval(state.config.heartbeat_interval);
     heartbeat.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -428,6 +433,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, remote: IpAddr) {
                                     state.backend.clone(),
                                     state.text.clone(),
                                     Arc::clone(&latency),
+                                    injection_errors.clone(),
                                 )));
                                 commands = Some(queue);
                                 session = Some(open);
@@ -551,6 +557,16 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, remote: IpAddr) {
                 }
                 // The Server was dropped; shutdown handles the sockets.
                 break 'session None;
+            }
+            failure = injection_failures.recv(), if errors_open => {
+                match failure {
+                    Some(error) => {
+                        let _ = send_error(&mut socket, &error.code, error.message).await;
+                    }
+                    // The injection worker ended (the queue was closed); no
+                    // more failures can arrive for this Session.
+                    None => errors_open = false,
+                }
             }
             revoked = revocations.recv() => {
                 match revoked {
@@ -698,6 +714,7 @@ async fn inject_commands(
     backend: Arc<dyn InputBackend>,
     text: Option<Arc<dyn TextInjector>>,
     latency: Arc<LatencyRecorder>,
+    errors: mpsc::UnboundedSender<proto::Error>,
 ) {
     loop {
         commands.wait_for_work().await;
@@ -721,7 +738,13 @@ async fn inject_commands(
             };
 
             // Everything queued before the text must reach the desktop first.
-            inject_batch(std::mem::take(&mut plain), backend.clone(), latency.clone()).await;
+            inject_batch(
+                std::mem::take(&mut plain),
+                backend.clone(),
+                latency.clone(),
+                errors.clone(),
+            )
+            .await;
             match injector.type_text(&string).await {
                 Ok(()) => latency.record(timed.received.elapsed()),
                 Err(error) => {
@@ -738,13 +761,14 @@ async fn inject_commands(
                         }],
                         backend.clone(),
                         latency.clone(),
+                        errors.clone(),
                     )
                     .await;
                 }
             }
         }
 
-        inject_batch(plain, backend.clone(), latency.clone()).await;
+        inject_batch(plain, backend.clone(), latency.clone(), errors.clone()).await;
         if commands.is_closed() && !had_work {
             break;
         }
@@ -756,6 +780,7 @@ async fn inject_batch(
     batch: Vec<TimedCommand>,
     backend: Arc<dyn InputBackend>,
     latency: Arc<LatencyRecorder>,
+    errors: mpsc::UnboundedSender<proto::Error>,
 ) {
     if batch.is_empty() {
         return;
@@ -770,10 +795,14 @@ async fn inject_batch(
                 Ok(()) => latency.record(timed.received.elapsed()),
                 Err(error) => {
                     // The Session stays open, but this Command did not reach
-                    // the desktop. A runtime EACCES already contains the
-                    // setup/re-login remediation from the backend, so surface
-                    // it verbatim instead of discarding it.
+                    // the desktop. Tell the Client; a runtime EACCES already
+                    // contains the setup/re-login remediation from the
+                    // backend, so pass it through verbatim.
                     eprintln!("wandpad: input injection failed: {error}");
+                    let _ = errors.send(proto::Error {
+                        code: proto::error_code::INJECTION_FAILED.to_owned(),
+                        message: error.to_string(),
+                    });
                 }
             }
         }
@@ -893,12 +922,14 @@ mod tests {
     #[tokio::test]
     async fn a_refused_apply_is_not_recorded_as_latency() {
         let latency = Arc::new(LatencyRecorder::new());
+        let (errors, _failures) = mpsc::unbounded_channel();
 
         inject_commands(
             queue_with(Command::Move { dx: 1.0, dy: 0.0 }),
             Arc::new(RefusingBackend),
             None,
             latency.clone(),
+            errors,
         )
         .await;
 
@@ -911,12 +942,14 @@ mod tests {
     #[tokio::test]
     async fn an_applied_command_is_recorded_once() {
         let latency = Arc::new(LatencyRecorder::new());
+        let (errors, _failures) = mpsc::unbounded_channel();
 
         inject_commands(
             queue_with(Command::Move { dx: 1.0, dy: 0.0 }),
             Arc::new(FakeBackend::new()),
             None,
             latency.clone(),
+            errors,
         )
         .await;
 
@@ -996,6 +1029,7 @@ mod tests {
             delay: Duration::from_millis(50),
         });
         let backend = Arc::new(OrderBackend { log: log.clone() });
+        let (errors, _failures) = mpsc::unbounded_channel();
         let queue = queue_with_commands([
             Command::Text {
                 text: "hi".to_owned(),
@@ -1011,6 +1045,7 @@ mod tests {
             backend,
             Some(injector),
             Arc::new(LatencyRecorder::new()),
+            errors,
         )
         .await;
 
@@ -1031,6 +1066,7 @@ mod tests {
             delay: Duration::from_millis(5),
         });
         let backend = Arc::new(OrderBackend { log: log.clone() });
+        let (errors, _failures) = mpsc::unbounded_channel();
         let queue = queue_with_commands([
             Command::Text {
                 text: "Привет".to_owned(),
@@ -1046,6 +1082,7 @@ mod tests {
             backend,
             Some(injector),
             Arc::new(LatencyRecorder::new()),
+            errors,
         )
         .await;
 
@@ -1066,6 +1103,7 @@ mod tests {
             delay: Duration::ZERO,
         });
         let backend = Arc::new(OrderBackend { log: log.clone() });
+        let (errors, _failures) = mpsc::unbounded_channel();
 
         inject_commands(
             queue_with(Command::Text {
@@ -1074,9 +1112,32 @@ mod tests {
             backend,
             Some(injector),
             Arc::new(LatencyRecorder::new()),
+            errors,
         )
         .await;
 
         assert_eq!(*log.lock().unwrap(), vec!["layout:hi".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn a_refused_command_reports_an_error_frame_for_the_client() {
+        let latency = Arc::new(LatencyRecorder::new());
+        let (errors, mut failures) = mpsc::unbounded_channel();
+
+        inject_commands(
+            queue_with(Command::Key {
+                code: 999,
+                down: true,
+            }),
+            Arc::new(RefusingBackend),
+            None,
+            latency,
+            errors,
+        )
+        .await;
+
+        let failure = failures.recv().await.expect("a failure frame was queued");
+        assert_eq!(failure.code, proto::error_code::INJECTION_FAILED);
+        assert_eq!(failure.message, "refused");
     }
 }

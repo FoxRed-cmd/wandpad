@@ -125,6 +125,7 @@ class SessionService : Service() {
 
     override fun onDestroy() {
         lifecycle.destroyed()
+        connection?.releaseHeldKeys()
         pairingConnection?.cancel()
         connection?.close()
         releaseWifiLock()
@@ -163,6 +164,9 @@ class SessionService : Service() {
 
             is SessionState.Disconnected -> {
                 lifecycle.disconnected()
+                // The connection owns the held-key ledger; if the socket is
+                // already gone the Host's release-all covers the other end.
+                connection?.releaseHeldKeys()
                 stopSession()
             }
         }
@@ -170,6 +174,7 @@ class SessionService : Service() {
 
     /** User asked to end the Session from the notification or the UI. */
     fun disconnect() {
+        connection?.releaseHeldKeys()
         pairingConnection?.cancel()
         pairingConnection = null
         connection?.close()

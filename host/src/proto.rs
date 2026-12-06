@@ -35,6 +35,8 @@ pub mod error_code {
     pub const HANDSHAKE_TIMEOUT: &str = "handshake_timeout";
     /// A `text` Command is longer than the Host accepts in one frame.
     pub const TEXT_TOO_LONG: &str = "text_too_long";
+    /// The Host could not realize a Command; the Session stays open.
+    pub const INJECTION_FAILED: &str = "injection_failed";
 }
 
 /// Define the wire message enum, its type-name list and its type lookup from a
