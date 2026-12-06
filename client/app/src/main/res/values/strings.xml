@@ -78,6 +78,22 @@
     </plurals>
     <string name="keyboard_text_host_error">The Host could not type the text: %1$s</string>
     <string name="session_input_error">Input was not delivered: %1$s</string>
+    <string name="media_tab">Media</string>
+    <string name="media_prev">Previous</string>
+    <string name="media_play_pause">Play / pause</string>
+    <string name="media_next">Next</string>
+    <string name="media_volume_down">Volume −</string>
+    <string name="media_mute">Mute</string>
+    <string name="media_volume_up">Volume +</string>
+    <string name="media_symbol_prev">⏮</string>
+    <string name="media_symbol_play_pause">⏯</string>
+    <string name="media_symbol_next">⏭</string>
+    <string name="media_symbol_volume_down">−</string>
+    <string name="media_symbol_mute">🔇</string>
+    <string name="media_symbol_volume_up">+</string>
+    <string name="media_volume_hint">Hold a volume button to step repeatedly.</string>
+    <string name="media_keys_only">Media keys only: the Host sends the desktop\'s own media and volume keys.</string>
+    <string name="media_not_granted">This Host or Pairing cannot send media control right now. The controls are disabled because the Host would reject media Commands and close the Session.</string>
     <string name="keyboard_ctrl">Ctrl</string>
     <string name="keyboard_alt">Alt</string>
     <string name="keyboard_shift">Shift</string>

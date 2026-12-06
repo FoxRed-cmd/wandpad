@@ -32,10 +32,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.wandpad.client.R
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
+import dev.wandpad.client.ui.holdRepeat
 
 /**
  * The in-app keyboard panel.
@@ -282,30 +279,14 @@ private fun KeyCap(
                 detectTapGestures(
                     onPress = {
                         val current = latest.value
-                        controller.press(current)
-                        if (current.repeatable) {
-                            coroutineScope {
-                                val repeating = launch {
-                                    delay(KeyboardRepeat.INITIAL_DELAY_MS)
-                                    while (isActive) {
-                                        controller.repeat(current)
-                                        delay(KeyboardRepeat.INTERVAL_MS)
-                                    }
-                                }
-                                try {
-                                    tryAwaitRelease()
-                                } finally {
-                                    repeating.cancel()
-                                    controller.release(current.code)
-                                }
-                            }
-                        } else {
-                            try {
-                                tryAwaitRelease()
-                            } finally {
-                                controller.release(current.code)
-                            }
-                        }
+                        holdRepeat(
+                            initialDelayMs = KeyboardRepeat.INITIAL_DELAY_MS,
+                            intervalMs = KeyboardRepeat.INTERVAL_MS,
+                            repeat = current.repeatable,
+                            onPress = { controller.press(current) },
+                            onRepeat = { controller.repeat(current) },
+                            onRelease = { controller.release(current.code) },
+                        )
                     },
                 )
             },

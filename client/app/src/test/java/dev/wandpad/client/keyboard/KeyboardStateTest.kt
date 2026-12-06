@@ -137,7 +137,7 @@ class KeyboardStateTest {
     }
 
     @Test
-    fun leavingTheKeyboardLiftsHeldKeysButKeepsLockedShiftForPadClicks() {
+    fun leavingTheKeyboardLiftsHeldKeysButKeepsLockedModifiersForTheNextScreen() {
         val locked = KeyboardState().lockModifier(KeyModifier.SHIFT).state
         val holding = locked.press(KeyboardKey(KeyCode(30), "a")).state
 
@@ -148,7 +148,12 @@ class KeyboardStateTest {
             released.events,
         )
         assertTrue(released.state.held.isEmpty())
-        assertTrue("locked Shift survives switching to the Pad", released.state.isDown(KeyModifier.SHIFT))
+        assertEquals(
+            "a locked Shift survives the Keyboard → Pad/Media switch so both screens can show its bar",
+            setOf(KeyModifier.SHIFT),
+            released.state.locked,
+        )
+        assertTrue(released.state.isDown(KeyModifier.SHIFT))
     }
 
     @Test

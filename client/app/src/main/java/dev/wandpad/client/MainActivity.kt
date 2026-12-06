@@ -69,6 +69,8 @@ import dev.wandpad.client.keyboard.KeyboardSettings
 import dev.wandpad.client.keyboard.LockedModifierBar
 import dev.wandpad.client.keyboard.TextFieldState
 import dev.wandpad.client.keyboard.TextSend
+import dev.wandpad.client.media.MediaPanel
+import dev.wandpad.client.media.MediaScreenState
 import dev.wandpad.client.pad.PadCommand
 import dev.wandpad.client.pad.PadPreferences
 import dev.wandpad.client.pad.PadSettings
@@ -263,11 +265,13 @@ class MainActivity : ComponentActivity() {
 private enum class SessionMode {
     PAD,
     KEYBOARD,
+    MEDIA,
 }
 
 @Composable
 private fun SessionModeToggle(
     mode: SessionMode,
+    keyboardAvailable: Boolean,
     onModeChange: (SessionMode) -> Unit,
 ) {
     Row(
@@ -276,10 +280,16 @@ private fun SessionModeToggle(
             .padding(horizontal = 8.dp),
         horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        for ((value, label) in listOf(
-            SessionMode.PAD to R.string.keyboard_tab_pad,
-            SessionMode.KEYBOARD to R.string.keyboard_tab_keyboard,
-        )) {
+        val tabs = buildList {
+            add(SessionMode.PAD to R.string.keyboard_tab_pad)
+            if (keyboardAvailable) {
+                add(SessionMode.KEYBOARD to R.string.keyboard_tab_keyboard)
+            }
+            // The Media tab stays visible without the Capability: its screen
+            // explains why the controls are disabled.
+            add(SessionMode.MEDIA to R.string.media_tab)
+        }
+        for ((value, label) in tabs) {
             TextButton(onClick = { onModeChange(value) }) {
                 Text(
                     text = stringResource(label),
@@ -428,21 +438,26 @@ fun SessionScreen(
                 hostsView(true, null, false, { showHosts = false })
             } else {
                 val keyboardAvailable = Capability.KEYBOARD in state.capabilities
-                if (keyboardAvailable) {
-                    SessionModeToggle(
-                        mode = mode,
-                        onModeChange = { next ->
-                            if (next == SessionMode.PAD) {
-                                // Keep a locked modifier down for Shift+click,
-                                // but do not leave a held letter behind.
-                                keyboardController.releaseTemporary()
-                            }
-                            mode = next
-                        },
-                    )
+                val mediaState = MediaScreenState.from(state.capabilities)
+                val effectiveMode = if (mode == SessionMode.KEYBOARD && !keyboardAvailable) {
+                    SessionMode.PAD
+                } else {
+                    mode
                 }
-                if (keyboardAvailable && mode == SessionMode.KEYBOARD) {
-                    KeyboardPanel(
+                SessionModeToggle(
+                    mode = effectiveMode,
+                    keyboardAvailable = keyboardAvailable,
+                    onModeChange = { next ->
+                        if (effectiveMode == SessionMode.KEYBOARD && next != SessionMode.KEYBOARD) {
+                            // Keep a locked modifier down for Shift+click,
+                            // but do not leave a held letter behind.
+                            keyboardController.releaseTemporary()
+                        }
+                        mode = next
+                    },
+                )
+                when {
+                    effectiveMode == SessionMode.KEYBOARD -> KeyboardPanel(
                         locale = keyboardLocale,
                         onLocaleChange = { locale ->
                             keyboardLocale = locale
@@ -462,24 +477,41 @@ fun SessionScreen(
                             .weight(1f)
                             .fillMaxWidth(),
                     )
-                } else {
-                    // A modifier locked on the keyboard stays down for
-                    // Shift+click, so the Pad must show it and let a tap lift
-                    // it; otherwise every Pad click is silently modified.
-                    LockedModifierBar(controller = keyboardController)
-                    PadSurface(
-                        preferences = padPreferences,
-                        keyboardAvailable = keyboardAvailable,
-                        onPreferencesChange = { updated ->
-                            padPreferences = updated
-                            padSettings.save(updated)
-                        },
-                        onCommand = { binder?.send(it) },
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxWidth()
-                            .padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
-                    )
+
+                    effectiveMode == SessionMode.MEDIA -> {
+                        // A modifier locked on the keyboard stays down, so the
+                        // Media screen must expose the same bar that lets a tap
+                        // lift it; otherwise it is stranded at the Host.
+                        LockedModifierBar(controller = keyboardController)
+                        MediaPanel(
+                            state = mediaState,
+                            onAction = { binder?.sendMedia(it) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth(),
+                        )
+                    }
+
+                    else -> {
+                        // A modifier locked on the keyboard stays down for
+                        // Shift+click, so the Pad must show it and let a tap
+                        // lift it; otherwise every Pad click is silently
+                        // modified.
+                        LockedModifierBar(controller = keyboardController)
+                        PadSurface(
+                            preferences = padPreferences,
+                            keyboardAvailable = keyboardAvailable,
+                            onPreferencesChange = { updated ->
+                                padPreferences = updated
+                                padSettings.save(updated)
+                            },
+                            onCommand = { binder?.send(it) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                                .padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
+                        )
+                    }
                 }
             }
 
