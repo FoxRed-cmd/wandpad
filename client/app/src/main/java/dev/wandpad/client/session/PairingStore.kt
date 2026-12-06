@@ -31,6 +31,10 @@ data class PairingMetadata(
     val port: Int,
     val fingerprintHex: String,
     val capabilities: List<Capability>,
+    /** Epoch millis of the last successful `auth_ok`, if ever. */
+    val lastSeenAt: Long? = null,
+    /** Epoch millis of the last time this Host was selected or used. */
+    val lastUsedAt: Long? = null,
 ) {
     val address: HostAddress get() = HostAddress(host, port)
     val fingerprint: Fingerprint?
@@ -100,17 +104,59 @@ class PairingStore(
 
     /** One Pairing by id. */
     suspend fun load(pairingId: String): PairingCredentials? {
-        val text = storage.get(recordKey(pairingId)) ?: return null
-        val metadata = try {
-            json.decodeFromString<PairingMetadata>(text)
-        } catch (_: Exception) {
-            return null
-        }
+        val metadata = metadata(pairingId) ?: return null
         val secret = secrets.get(secretHandle(pairingId)) ?: return null
         if (secret.size != SECRET_BYTES) {
             return null
         }
         return PairingCredentials(metadata, secret)
+    }
+
+    /** One Pairing's metadata without reading its secret. */
+    suspend fun metadata(pairingId: String): PairingMetadata? {
+        val text = storage.get(recordKey(pairingId)) ?: return null
+        return try {
+            json.decodeFromString<PairingMetadata>(text)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Every saved Host, most recently used first. Corrupt records are omitted
+     * rather than breaking the list; the user can still pair again.
+     */
+    suspend fun list(): List<PairingMetadata> = ids()
+        // Metadata only: listing saved Hosts must not unwrap the Keystore
+        // secret, which is read solely for the HMAC proof (ADR-0004).
+        .mapNotNull { metadata(it) }
+        .sortedWith(
+            compareByDescending<PairingMetadata> { it.lastUsedAt ?: 0L }
+                .thenBy { it.hostName.lowercase() },
+        )
+
+    /** The Pairing id the Client auto-connects, if one is selected. */
+    suspend fun currentId(): String? = storage.get(CURRENT)
+
+    /** Record a successful authentication so the Hosts list shows last-seen. */
+    suspend fun markSeen(pairingId: String, at: Long = System.currentTimeMillis()) {
+        val metadata = metadata(pairingId) ?: return
+        val updated = metadata.copy(lastSeenAt = at, lastUsedAt = at)
+        storage.put(recordKey(pairingId), json.encodeToString(updated))
+    }
+
+    /** Select an existing Host for the next auto-connect. */
+    suspend fun setCurrent(
+        pairingId: String,
+        at: Long = System.currentTimeMillis(),
+    ): Boolean {
+        val metadata = metadata(pairingId) ?: return false
+        storage.put(CURRENT, pairingId)
+        storage.put(
+            recordKey(pairingId),
+            json.encodeToString(metadata.copy(lastUsedAt = at)),
+        )
+        return true
     }
 
     /** Forget one Pairing, including its Keystore-wrapped secret. */
@@ -120,7 +166,12 @@ class PairingStore(
         val remaining = ids().filterNot { it == pairingId }
         storage.put(INDEX, remaining.joinToString(","))
         if (storage.get(CURRENT) == pairingId) {
-            storage.remove(CURRENT)
+            val next = remaining.firstOrNull()
+            if (next == null) {
+                storage.remove(CURRENT)
+            } else {
+                storage.put(CURRENT, next)
+            }
         }
     }
 

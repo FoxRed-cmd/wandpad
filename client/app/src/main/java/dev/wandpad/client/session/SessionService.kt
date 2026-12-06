@@ -18,8 +18,10 @@ import dev.wandpad.client.pad.PadCommand
 import dev.wandpad.client.protocol.Text
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -44,7 +46,13 @@ class SessionService : Service() {
     private val _state = MutableStateFlow<SessionState>(SessionState.Connecting)
     val state: StateFlow<SessionState> = _state.asStateFlow()
 
+    /** Bumped whenever saved-Host metadata changes; the UI reloads its list. */
+    private val _hostsRevision = MutableStateFlow(0)
+    val hostsRevision: StateFlow<Int> = _hostsRevision.asStateFlow()
+
     private val lifecycle = SessionLifecycle()
+    private val reconnectPolicy = ReconnectPolicy()
+    private var reconnectJob: Job? = null
     private var connection: HostConnection? = null
     private var pairingConnection: PairingConnection? = null
     private var pairingRequest: PairingRequest? = null
@@ -107,6 +115,8 @@ class SessionService : Service() {
         if (pairingConnection != null) {
             return
         }
+        // Returning to the app should not wait out a backoff timer.
+        cancelReconnect()
         stopping = false
         scope.launch { connectStored() }
     }
@@ -153,6 +163,7 @@ class SessionService : Service() {
 
     override fun onDestroy() {
         lifecycle.destroyed()
+        cancelReconnect()
         connection?.releaseHeldKeys()
         pairingConnection?.cancel()
         connection?.close()
@@ -185,8 +196,19 @@ class SessionService : Service() {
 
             is SessionState.Connected -> {
                 lifecycle.connected()
+                reconnectPolicy.onConnected()
+                cancelReconnect()
+                markSeen()
                 updateNotification(
                     getString(R.string.session_notification_connected, next.hostName),
+                )
+            }
+
+            is SessionState.Busy -> {
+                // Keep the foreground service alive: the user may ask for a
+                // takeover, and returning to the app must show the same state.
+                updateNotification(
+                    getString(R.string.session_notification_busy, next.hostName),
                 )
             }
 
@@ -195,7 +217,19 @@ class SessionService : Service() {
                 // The connection owns the held-key ledger; if the socket is
                 // already gone the Host's release-all covers the other end.
                 connection?.releaseHeldKeys()
-                stopSession()
+                if (reconnectPolicy.shouldRetry(next.end)) {
+                    connection?.close()
+                    connection = null
+                    scheduleReconnect()
+                } else {
+                    // A rejected, evicted or busy Session must not leave a
+                    // half-open connection that makes a later resume think it
+                    // is already running.
+                    connection?.close()
+                    connection = null
+                    cancelReconnect()
+                    stopSession()
+                }
             }
 
             is SessionState.ConfirmIdentity -> updateNotification(
@@ -204,15 +238,110 @@ class SessionService : Service() {
         }
     }
 
+    /** A successful authentication refreshes the Hosts list's last-seen. */
+    private fun markSeen() {
+        val pairingId = hostPairing?.metadata?.pairingId ?: return
+        scope.launch {
+            runCatching { pairingStore.markSeen(pairingId) }
+            _hostsRevision.value += 1
+        }
+    }
+
+    private fun hostsChanged() {
+        _hostsRevision.value += 1
+    }
+
+    /** Retry a transient loss after the 0.5–5 s backoff. */
+    private fun scheduleReconnect() {
+        if (stopping) {
+            return
+        }
+        cancelReconnect()
+        val wait = reconnectPolicy.nextDelay()
+        updateNotification(getString(R.string.session_notification_retrying, wait / 1_000.0))
+        reconnectJob = scope.launch {
+            delay(wait)
+            if (stopping) {
+                return@launch
+            }
+            reconnectJob = null
+            connectStored()
+        }
+    }
+
+    private fun cancelReconnect() {
+        reconnectJob?.cancel()
+        reconnectJob = null
+    }
+
     /** User asked to end the Session from the notification or the UI. */
     fun disconnect() {
+        cancelReconnect()
+        reconnectPolicy.onConnected()
         connection?.releaseHeldKeys()
         pairingConnection?.cancel()
         pairingConnection = null
         connection?.close()
-        _state.value = SessionState.Disconnected(getString(R.string.session_disconnected))
+        connection = null
+        _state.value = SessionState.Disconnected(
+            getString(R.string.session_disconnected),
+            SessionEnd.USER,
+        )
         lifecycle.disconnect()
         stopSession()
+    }
+
+    /** Ask the Host window to confirm taking over an occupied Host. */
+    fun requestTakeover() {
+        connection?.requestTakeover()
+    }
+
+    /** Switch to another saved Host and connect it. */
+    fun switchHost(pairingId: String) {
+        scope.launch {
+            val credentials = runCatching { pairingStore.load(pairingId) }.getOrNull()
+            if (credentials == null) {
+                _state.value = SessionState.Disconnected(
+                    getString(R.string.hosts_missing),
+                    SessionEnd.REJECTED,
+                )
+                return@launch
+            }
+            runCatching { pairingStore.setCurrent(pairingId) }
+            hostsChanged()
+            cancelReconnect()
+            reconnectPolicy.onConnected()
+            stopping = false
+            connection?.releaseHeldKeys()
+            connection?.close()
+            connection = null
+            hostPairing = null
+            pinnedHost = null
+            pairingConnection?.cancel()
+            pairingConnection = null
+            lifecycle.destroyed()
+            startForegroundWithType(
+                buildNotification(getString(R.string.session_notification_connecting)),
+            )
+            acquireWifiLock()
+            _state.value = SessionState.Connecting
+            lifecycle.start()
+            if (ensureConnection(credentials)) {
+                connection?.connect()
+            }
+        }
+    }
+
+    /** Forget one saved Host, including its secret. */
+    fun forgetHost(pairingId: String) {
+        scope.launch {
+            val wasCurrent = pairingStore.currentId() == pairingId
+            runCatching { pairingStore.forget(pairingId) }
+            hostsChanged()
+            if (wasCurrent) {
+                disconnect()
+            }
+        }
     }
 
     fun send(command: PadCommand) {
@@ -252,6 +381,7 @@ class SessionService : Service() {
             Fingerprint.parse(it) ?: return pairingFailed("The Host fingerprint is invalid.")
         }
 
+        cancelReconnect()
         connection?.close()
         connection = null
         hostPairing = null
@@ -320,6 +450,7 @@ class SessionService : Service() {
             is PairingOutcome.Paired -> {
                 try {
                     pairingStore.save(outcome.credentials.metadata, outcome.credentials.secret)
+                    hostsChanged()
                 } catch (error: Exception) {
                     pairingFailed(
                         getString(R.string.pair_pair_store_failed, error.message ?: "Keystore error"),
@@ -487,11 +618,19 @@ class SessionService : Service() {
     inner class LocalBinder : Binder() {
         val sessionState: StateFlow<SessionState> get() = state
 
+        val savedHostsRevision: StateFlow<Int> get() = hostsRevision
+
         fun send(command: PadCommand) = this@SessionService.send(command)
 
         fun sendText(text: String) = this@SessionService.sendText(text)
 
         fun disconnect() = this@SessionService.disconnect()
+
+        fun requestTakeover() = this@SessionService.requestTakeover()
+
+        fun switchHost(pairingId: String) = this@SessionService.switchHost(pairingId)
+
+        fun forgetHost(pairingId: String) = this@SessionService.forgetHost(pairingId)
 
         /** Connect a stored Pairing, or show the Pairing form without a service. */
         fun resume() = this@SessionService.resume()

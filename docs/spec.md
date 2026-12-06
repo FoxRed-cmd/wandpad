@@ -80,7 +80,7 @@ TLS 1.3 WebSocket, one connection, JSON text frames. Envelope: `{"t":"<type>", .
 | C→H | `ping` | `id`, `ts` |
 | H→C | `pong` | `id`, `ts` |
 | C→H | `takeover` | `request` |
-| H→C | `evicted` / `busy` | `reason` |
+| H→C | `evicted` / `busy` | `reason`, typed `reason_code` (`takeover`/`reconnected`, `in_use`/`waiting`/`denied`) |
 | Both | `error`, `bye` | `code`, `message` |
 
 `text_full` tells the Client whether the Host can type arbitrary Unicode (portal on GNOME/KDE, clipboard on wlroots, native keysym remap on X11, `KEYEVENTF_UNICODE` on Windows) or only layout-mapped keycodes; the Client warns in the text field in the latter case. `hello_ok` reads the value at send time, and while a Session is attached the Host sends `{"t":"text_full","v":bool}` whenever the live value flips (grant made, denied, lost, native keyboard lost, wlroots clipboard lost or recovered, or suspended by the lock screen). The Client stores it and updates its state. The in-app keyboard's text field (#11) is that consumer: `text_full: false` shows a warning that only the Host layout is available, and its **Send** emits one `text` Command per click. The message is a protocol 1 addition shipped on both sides in the same release, like every other fixture backing `protocol/messages.json`; unknown types remain a protocol error rather than being silently ignored.

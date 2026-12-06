@@ -377,6 +377,8 @@ struct QueueInner {
     queue: Mutex<CommandQueue>,
     wake: Notify,
     closed: AtomicBool,
+    /// Set when an evicted Session must not inject anything still queued.
+    discarded: AtomicBool,
 }
 
 impl CommandQueueHandle {
@@ -386,6 +388,7 @@ impl CommandQueueHandle {
                 queue: Mutex::new(CommandQueue::new(motion_capacity)),
                 wake: Notify::new(),
                 closed: AtomicBool::new(false),
+                discarded: AtomicBool::new(false),
             }),
         }
     }
@@ -421,9 +424,27 @@ impl CommandQueueHandle {
         self.inner.wake.notify_one();
     }
 
+    /// Stop the worker and throw away everything still queued.
+    ///
+    /// Used when an evicted Session tears down: its pre-Allow input must not
+    /// reach the desktop after the new owner is admitted. A batch already
+    /// taken by the worker may still finish, but the caller waits for the
+    /// worker to exit before admitting the new Session.
+    pub fn abort(&self) {
+        self.inner.queue.lock().expect("command queue lock").drain();
+        self.inner.discarded.store(true, Ordering::SeqCst);
+        self.inner.closed.store(true, Ordering::SeqCst);
+        self.inner.wake.notify_one();
+    }
+
     /// Whether [`CommandQueueHandle::close`] has been called.
     pub fn is_closed(&self) -> bool {
         self.inner.closed.load(Ordering::SeqCst)
+    }
+
+    /// Whether [`CommandQueueHandle::abort`] threw the pending work away.
+    pub fn is_discarded(&self) -> bool {
+        self.inner.discarded.load(Ordering::SeqCst)
     }
 
     /// Resolve when there is work to drain or the queue has been closed.
@@ -849,6 +870,22 @@ mod tests {
                 movement(2.0),
                 key(31),
             ]
+        );
+    }
+
+    #[test]
+    fn aborting_a_queue_discards_its_pending_work_and_closes_it() {
+        let handle = CommandQueueHandle::new(8);
+        handle.push(key(30));
+        handle.push(movement(1.0));
+
+        handle.abort();
+
+        assert!(handle.is_closed());
+        assert!(handle.is_discarded());
+        assert!(
+            handle.drain().is_empty(),
+            "an evicted Session must not inject queued input"
         );
     }
 

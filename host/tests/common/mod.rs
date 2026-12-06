@@ -23,6 +23,7 @@ use tokio_tungstenite::MaybeTlsStream;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Error as WsError;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
+use wandpad::arbiter::Arbiter;
 use wandpad::identity::HostIdentity;
 use wandpad::input::{Command, FakeBackend, InputBackend};
 use wandpad::net::{DisconnectHandle, Server};
@@ -86,14 +87,16 @@ pub fn pairing_manager(directory: &Path) -> Arc<PairingManager> {
 
 /// Create one approved pairing and return `(pairing_id, secret_hex)`.
 pub fn issue_pairing(manager: &PairingManager) -> (String, String) {
+    issue_pairing_named(manager, "test-client")
+}
+
+/// Create one approved pairing with a display name for the Host window.
+pub fn issue_pairing_named(manager: &PairingManager, client_name: &str) -> (String, String) {
     let now = Instant::now();
     let offer = manager.start_pairing(now);
-    let PairSubmission::Pending { id, .. } = manager.submit_pair(
-        &offer.code,
-        "test-client",
-        "127.0.0.1".parse().unwrap(),
-        now,
-    ) else {
+    let PairSubmission::Pending { id, .. } =
+        manager.submit_pair(&offer.code, client_name, "127.0.0.1".parse().unwrap(), now)
+    else {
         panic!("the test code was accepted");
     };
     let result = manager
@@ -235,6 +238,8 @@ pub struct RunningHost {
     pub disconnects: DisconnectHandle,
     /// The in-memory pairing store the tests pair against.
     pub pairing: Arc<PairingManager>,
+    /// The one-Session policy shared with the Host window.
+    pub arbiter: Arc<Arbiter>,
     /// A pairing issued by [`RunningHost::start_paired`]; empty otherwise.
     pub pairing_id: String,
     pub secret: String,
@@ -334,6 +339,7 @@ impl RunningHost {
         .await
         .expect("bind the test Host");
         let address = server.local_addr().expect("read the bound address");
+        let arbiter = server.arbiter();
         assert!(
             status.snapshot().listening,
             "binding the listener makes it listening"
@@ -365,6 +371,7 @@ impl RunningHost {
             fake,
             disconnects,
             pairing,
+            arbiter,
             pairing_id: String::new(),
             secret: String::new(),
             client_config,
@@ -425,6 +432,20 @@ impl RunningHost {
         })
         .await
         .expect("the pairing request reaches the window");
+    }
+
+    /// Wait until a takeover request reaches the Host window.
+    pub async fn wait_for_takeover(&self) -> wandpad::arbiter::TakeoverRequest {
+        timeout(DEADLINE, async {
+            loop {
+                if let Some(request) = self.arbiter.pending() {
+                    return request;
+                }
+                sleep(STEP).await;
+            }
+        })
+        .await
+        .expect("the takeover request reaches the Host window")
     }
 
     pub async fn wait_for_commands(&self, expected: usize) -> Vec<Command> {

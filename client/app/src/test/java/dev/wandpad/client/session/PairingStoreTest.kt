@@ -113,6 +113,67 @@ class PairingStoreTest {
         assertTrue(failure.isFailure)
         assertNull(store.current())
     }
+
+    @Test
+    fun listingSavedHostsDoesNotReadTheKeystoreSecret() = runBlocking {
+        val secrets = MapSecretStore()
+        val store = PairingStore(MapMetadataStorage(), secrets)
+        store.save(metadata("one"), ByteArray(PairingStore.SECRET_BYTES))
+        store.save(metadata("two"), ByteArray(PairingStore.SECRET_BYTES))
+        secrets.reads = 0
+
+        assertEquals(2, store.list().size)
+
+        assertEquals(
+            "list() must use metadata() only; the secret is read for HMAC auth",
+            0,
+            secrets.reads,
+        )
+    }
+
+    @Test
+    fun savedHostsListShowsEveryPairingMostRecentlyUsedFirst() = runBlocking {
+        val store = PairingStore(MapMetadataStorage(), MapSecretStore())
+        store.save(metadata("one"), ByteArray(PairingStore.SECRET_BYTES))
+        store.save(metadata("two"), ByteArray(PairingStore.SECRET_BYTES))
+        store.save(metadata("three"), ByteArray(PairingStore.SECRET_BYTES))
+
+        store.setCurrent("one", at = 3_000L)
+
+        assertEquals(
+            listOf("one", "two", "three"),
+            store.list().map { it.pairingId },
+        )
+    }
+
+    @Test
+    fun aSuccessfulSessionRecordsLastSeenWithoutTouchingTheSecret() = runBlocking {
+        val secrets = MapSecretStore()
+        val store = PairingStore(MapMetadataStorage(), secrets)
+        store.save(metadata("one"), ByteArray(PairingStore.SECRET_BYTES))
+
+        store.markSeen("one", at = 42_000L)
+
+        val metadata = store.list().single()
+        assertEquals(42_000L, metadata.lastSeenAt)
+        assertEquals(42_000L, metadata.lastUsedAt)
+        assertArrayEquals(ByteArray(PairingStore.SECRET_BYTES), store.load("one")?.secret)
+    }
+
+    @Test
+    fun switchingHostChangesTheAutoConnectTargetAndForgetSelectsAnother() = runBlocking {
+        val store = PairingStore(MapMetadataStorage(), MapSecretStore())
+        store.save(metadata("one"), ByteArray(PairingStore.SECRET_BYTES))
+        store.save(metadata("two"), ByteArray(PairingStore.SECRET_BYTES))
+
+        assertTrue(store.setCurrent("one"))
+        assertEquals("one", store.currentId())
+
+        store.forget("one")
+
+        assertEquals("two", store.currentId())
+        assertEquals(listOf("two"), store.list().map { it.pairingId })
+    }
 }
 
 private class MapMetadataStorage : PairingMetadataStorage {
@@ -131,12 +192,16 @@ private class MapMetadataStorage : PairingMetadataStorage {
 
 private class MapSecretStore : SecretStore {
     val values = mutableMapOf<String, ByteArray>()
+    var reads = 0
 
     override fun put(handle: String, secret: ByteArray) {
         values[handle] = secret.copyOf()
     }
 
-    override fun get(handle: String): ByteArray? = values[handle]?.copyOf()
+    override fun get(handle: String): ByteArray? {
+        reads += 1
+        return values[handle]?.copyOf()
+    }
 
     override fun remove(handle: String) {
         values.remove(handle)

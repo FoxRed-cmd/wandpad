@@ -6,6 +6,7 @@ import dev.wandpad.client.protocol.Auth
 import dev.wandpad.client.protocol.AuthFail
 import dev.wandpad.client.protocol.AuthOk
 import dev.wandpad.client.protocol.Busy
+import dev.wandpad.client.protocol.BusyReason
 import dev.wandpad.client.protocol.Bye
 import dev.wandpad.client.protocol.Challenge
 import dev.wandpad.client.protocol.ErrorMessage
@@ -66,6 +67,16 @@ class HostConnection(
 
     @Volatile
     private var connected = false
+
+    /** The Host said `busy`; the socket stays open for a takeover request. */
+    @Volatile
+    private var busy = false
+
+    @Volatile
+    private var takeoverRequested = false
+
+    @Volatile
+    private var lastBusyReason: String? = null
 
     @Volatile
     private var hostName: String = pairing.metadata.hostName
@@ -140,6 +151,27 @@ class HostConnection(
         socket?.send(Protocol.encode(message))
     }
 
+    /**
+     * Ask the Host window to confirm taking over an occupied Host.
+     *
+     * The request is sent on the busy socket after the HMAC proof; the Host
+     * still requires the person at the window to choose Allow.
+     */
+    fun requestTakeover() {
+        if (closed || connected || !busy || takeoverRequested) {
+            return
+        }
+        takeoverRequested = true
+        onState(
+            SessionState.Busy(
+                hostName = hostName,
+                reason = lastBusyReason ?: "The Host is in use.",
+                phase = TakeoverPhase.REQUESTING,
+            ),
+        )
+        socket?.send(Protocol.encode(takeoverMessage()))
+    }
+
     /** Close the Session on purpose and release the HTTP client's threads. */
     fun close() {
         if (closed) {
@@ -148,6 +180,8 @@ class HostConnection(
         closed = true
         connected = false
         connecting = false
+        busy = false
+        takeoverRequested = false
         heartbeat?.cancel()
         heartbeat = null
         socket?.close(CODE_NORMAL, "client closed")
@@ -167,7 +201,7 @@ class HostConnection(
                     break
                 }
                 if (System.currentTimeMillis() - lastPongMs >= HEARTBEAT_TIMEOUT_MS) {
-                    disconnect("Host stopped responding")
+                    disconnect("Host stopped responding", SessionEnd.TRANSIENT)
                     socket?.close(CODE_NORMAL, "heartbeat timeout")
                     break
                 }
@@ -226,6 +260,9 @@ class HostConnection(
         capabilities = ok.capabilities.toSet()
         connected = true
         connecting = false
+        busy = false
+        takeoverRequested = false
+        lastBusyReason = null
         textError = null
         notice = null
         lastPongMs = System.currentTimeMillis()
@@ -259,12 +296,14 @@ class HostConnection(
         onState(connectedState(rtt))
     }
 
-    private fun disconnect(message: String) {
+    private fun disconnect(message: String, end: SessionEnd) {
         connected = false
         connecting = false
+        busy = false
+        takeoverRequested = false
         heartbeat?.cancel()
         heartbeat = null
-        onState(SessionState.Disconnected(message))
+        onState(SessionState.Disconnected(message, end))
     }
 
     private inner class Listener : WebSocketListener() {
@@ -284,7 +323,7 @@ class HostConnection(
             } catch (error: ProtocolError) {
                 // The Host only sends protocol 1 frames; a malformed frame is
                 // not worth keeping the Session for.
-                disconnect("protocol error: ${error.message}")
+                disconnect("protocol error: ${error.message}", SessionEnd.REJECTED)
                 webSocket.close(CODE_PROTOCOL_ERROR, "bad message")
                 return
             }
@@ -297,16 +336,35 @@ class HostConnection(
                 is AuthFail -> {
                     if (PairingRevocation.isUnknownPairing(message.reason)) {
                         onPairingRevoked()
-                        disconnect(REVOKED_MESSAGE)
+                        disconnect(REVOKED_MESSAGE, SessionEnd.REJECTED)
                     } else {
-                        disconnect("Authentication failed: ${message.reason}")
+                        disconnect(
+                            "Authentication failed: ${message.reason}. Pair again to reconnect.",
+                            SessionEnd.REJECTED,
+                        )
                     }
                     webSocket.close(CODE_NORMAL, "auth failed")
                 }
 
                 is Busy -> {
-                    disconnect(message.reason)
-                    webSocket.close(CODE_NORMAL, "busy")
+                    // The typed code says whether the request is waiting,
+                    // denied or the Host is simply in use; the display text
+                    // is never parsed.
+                    val phase = when (message.reasonCode) {
+                        BusyReason.WAITING -> TakeoverPhase.REQUESTING
+                        BusyReason.DENIED -> TakeoverPhase.DENIED
+                        BusyReason.IN_USE -> TakeoverPhase.IN_USE
+                    }
+                    lastBusyReason = message.reason
+                    busy = true
+                    takeoverRequested = phase == TakeoverPhase.REQUESTING
+                    onState(
+                        SessionState.Busy(
+                            hostName = hostName,
+                            reason = message.reason,
+                            phase = phase,
+                        ),
+                    )
                 }
 
                 is Pong -> onPong(message)
@@ -333,23 +391,28 @@ class HostConnection(
                         }
 
                         null -> {
-                            disconnect(message.message)
+                            disconnect(message.message, SessionEnd.REJECTED)
                             webSocket.close(CODE_PROTOCOL_ERROR, "host error")
                         }
                     }
                 }
 
                 is Bye -> {
-                    disconnect(message.message.ifBlank { "Session ended" })
+                    disconnect(
+                        message.message.ifBlank { "Session ended" },
+                        SessionEnd.REJECTED,
+                    )
                     webSocket.close(CODE_NORMAL, "bye")
                 }
 
                 is Evicted -> {
                     if (PairingRevocation.isRevocationClose(message.reason)) {
                         onPairingRevoked()
-                        disconnect(REVOKED_MESSAGE)
+                        disconnect(REVOKED_MESSAGE, SessionEnd.REJECTED)
                     } else {
-                        disconnect(message.reason)
+                        // Never race the Client that just won the Host: show
+                        // the reason and let the user decide to request again.
+                        disconnect(message.reason, SessionEnd.EVICTED)
                     }
                     webSocket.close(CODE_NORMAL, "evicted")
                 }
@@ -363,28 +426,40 @@ class HostConnection(
         }
 
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+            if (webSocket === socket && busy) {
+                disconnect(busyEndMessage(), SessionEnd.BUSY)
+                return
+            }
             if (webSocket === socket && (connected || connecting)) {
                 if (PairingRevocation.isRevocationClose(reason)) {
                     onPairingRevoked()
-                    disconnect(REVOKED_MESSAGE)
+                    disconnect(REVOKED_MESSAGE, SessionEnd.REJECTED)
                 } else {
-                    disconnect(reason.ifBlank { "Session closed" })
+                    disconnect(reason.ifBlank { "Session closed" }, SessionEnd.TRANSIENT)
                 }
             }
         }
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-            if (webSocket === socket && (connected || connecting)) {
-                disconnect(
-                    if (t.isHostIdentityChanged()) {
-                        HOST_IDENTITY_CHANGED_MESSAGE
-                    } else {
-                        t.message ?: "connection failed"
-                    },
-                )
+            // A failure while waiting on `busy` must end the takeover spinner:
+            // the socket that carried the request is gone. Do not leave the
+            // UI in "requesting" forever, and do not auto-retry.
+            if (webSocket === socket && (connected || connecting || busy)) {
+                if (t.isHostIdentityChanged()) {
+                    disconnect(HOST_IDENTITY_CHANGED_MESSAGE, SessionEnd.REJECTED)
+                } else if (busy) {
+                    disconnect(busyEndMessage(), SessionEnd.BUSY)
+                } else {
+                    disconnect(t.message ?: "connection failed", SessionEnd.TRANSIENT)
+                }
             }
         }
     }
+
+    private fun busyEndMessage(): String =
+        lastBusyReason
+            ?.let { "Takeover was not allowed: $it" }
+            ?: "The Host is in use."
 
     private companion object {
         const val HEARTBEAT_MS = 1_000L

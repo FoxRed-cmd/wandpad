@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
+use crate::arbiter::Arbiter;
 use crate::config::Config;
 use crate::input::Capabilities;
 use crate::net::DisconnectHandle;
@@ -127,6 +128,8 @@ pub struct Startup {
     pub control: Arc<Control>,
     /// Pairing offers, persisted Pairings and the live request.
     pub pairing: Arc<PairingManager>,
+    /// The one-Session policy and pending takeover requests.
+    pub arbiter: Arc<Arbiter>,
     /// What the chosen input backend can inject; the default grant.
     pub capabilities: Capabilities,
     /// The `--port` value for this run, if it differs from the saved config.
@@ -251,7 +254,9 @@ struct UiShell {
     focus_pending: bool,
     settings_error: Option<String>,
     pairing_error: Option<String>,
+    takeover_error: Option<String>,
     pairing: Arc<PairingManager>,
+    arbiter: Arc<Arbiter>,
     capabilities: Capabilities,
     port_override: Option<u16>,
     text: TextController,
@@ -273,7 +278,9 @@ impl UiShell {
             focus_pending: false,
             settings_error: None,
             pairing_error: None,
+            takeover_error: None,
             pairing: startup.pairing,
+            arbiter: startup.arbiter,
             capabilities: startup.capabilities,
             port_override: startup.port_override,
             text: startup.text,
@@ -338,7 +345,42 @@ impl UiShell {
             );
         }
         self.text_banner(ui);
+        self.takeover_banner(ui);
         ui.separator();
+    }
+
+    /// A takeover is a security decision; it is visible on every page, not
+    /// only while the user happens to be looking at Clients.
+    fn takeover_banner(&mut self, ui: &mut egui::Ui) {
+        let Some(request) = self.arbiter.pending() else {
+            return;
+        };
+        ui.group(|ui| {
+            ui.colored_label(
+                egui::Color32::YELLOW,
+                format!(
+                    "{} wants to take over from {}",
+                    request.client_name, request.active_client
+                ),
+            );
+            ui.horizontal(|ui| {
+                if ui.button("Allow takeover").clicked() {
+                    match self.arbiter.allow(&request.id) {
+                        Ok(_) => self.takeover_error = None,
+                        Err(error) => self.takeover_error = Some(error),
+                    }
+                }
+                if ui.button("Deny").clicked() {
+                    self.arbiter
+                        .deny(&request.id, "the Host denied the takeover request");
+                    self.takeover_error = None;
+                }
+                ui.label(format!("Request from {}", request.remote));
+            });
+        });
+        if let Some(error) = &self.takeover_error {
+            ui.colored_label(egui::Color32::LIGHT_RED, error);
+        }
     }
 
     /// A banner, not a surprise dialog: full text is limited and the user can
@@ -406,6 +448,12 @@ impl UiShell {
                 ui.label("Session");
                 if status.active_sessions == 0 {
                     ui.label(format!("idle ({})", session_summary(0)));
+                } else if let Some(active) = self.arbiter.active() {
+                    ui.label(format!(
+                        "{} ({})",
+                        active.client_name,
+                        session_summary(status.active_sessions)
+                    ));
                 } else {
                     ui.label(session_summary(status.active_sessions));
                 }
@@ -505,6 +553,13 @@ impl UiShell {
     fn clients_page(&mut self, ui: &mut egui::Ui) {
         ui.heading("Paired Clients");
         ui.add_space(4.0);
+        ui.label(
+            "A second Client asking to take over is shown above on every page; \
+             Allow ends the current Session with a reason.",
+        );
+        ui.add_space(4.0);
+
+        let active = self.arbiter.active();
         let pairings = self.pairing.pairings();
         if pairings.is_empty() {
             ui.label("No paired Clients yet.");
@@ -512,8 +567,18 @@ impl UiShell {
             return;
         }
         for client in pairings {
+            let connected = active
+                .as_ref()
+                .is_some_and(|active| active.pairing_id == client.pairing_id);
             ui.group(|ui| {
-                ui.strong(&client.client_name);
+                ui.horizontal(|ui| {
+                    ui.strong(&client.client_name);
+                    if connected {
+                        ui.colored_label(egui::Color32::LIGHT_GREEN, "connected");
+                    } else {
+                        ui.small("paired");
+                    }
+                });
                 ui.label(egui::RichText::new(&client.pairing_id).monospace().small());
                 ui.horizontal(|ui| {
                     for capability in &client.capabilities {

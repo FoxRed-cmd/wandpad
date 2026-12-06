@@ -20,6 +20,10 @@ _Avoid_: Connection, bond, pairing code
 One live control connection inside a **Pairing**.
 _Avoid_: Connection (when a live control link is meant)
 
+**Takeover**:
+The confirmed replacement of a live **Session** by another **Client** of the same **Host**. It never bypasses the **Pairing** HMAC proof and never happens without the person at the Host window choosing Allow; a reconnect from the same **Pairing** supersedes its own stale **Session** instead.
+_Avoid_: Steal, switch, kick
+
 **Command**:
 A single input action sent from a **Client** to a **Host**: pointer motion, button, scroll, key, text or media action.
 _Avoid_: Event, message

@@ -30,7 +30,21 @@ sealed interface SessionState {
         val notice: String? = null,
     ) : SessionState
 
-    data class Disconnected(val message: String) : SessionState
+    data class Disconnected(
+        val message: String,
+        /** Why it ended; the service auto-retries only [SessionEnd.TRANSIENT]. */
+        val end: SessionEnd = SessionEnd.REJECTED,
+    ) : SessionState
+
+    /**
+     * The Host has another Session. The Client may ask the person at the Host
+     * window to allow a takeover; nothing happens until they say yes.
+     */
+    data class Busy(
+        val hostName: String,
+        val reason: String,
+        val phase: TakeoverPhase = TakeoverPhase.IN_USE,
+    ) : SessionState
 
     /**
      * Manual pairing captured the Host certificate. The user must compare this
@@ -43,6 +57,18 @@ sealed interface SessionState {
     ) : SessionState
 }
 
-// One paired Host is enough for #8: the QR/manual pairing screen stores its
-// pin and secret, and the service auto-connects it. Saved Hosts and takeover
-// are #9.
+/** What the busy screen is doing, one explicit state instead of flag pairs. */
+enum class TakeoverPhase {
+    /** Another Session owns the Host; the user may ask to take over. */
+    IN_USE,
+
+    /** The request is waiting for the person at the Host window. */
+    REQUESTING,
+
+    /** The Host, the rate limit or the deadline refused the request. */
+    DENIED,
+}
+
+// The Client keeps several saved Hosts, auto-connects the selected one, and
+// can ask a busy Host for a confirmed takeover. The Pad, Keyboard and text
+// screens only care about Connected.

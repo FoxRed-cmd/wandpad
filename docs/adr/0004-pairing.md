@@ -54,5 +54,5 @@ handling recoverable.
 
 **Consequences**: an attacker who sees the QR can race the legitimate Client to
 submit the token, but still needs the user to click Allow while seeing the
-attacker's Client name. Revocation is per persisted Pairing; #9 will add the
-saved-Hosts UI and takeover policy.
+attacker's Client name. Revocation is per persisted Pairing; the saved-Hosts
+UI and the confirmed-takeover policy live in ADR-0005.

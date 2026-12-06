@@ -1,4 +1,5 @@
 {
   "t": "busy",
-  "reason": "another Client is connected"
+  "reason": "another Client is connected",
+  "reason_code": "in_use"
 }

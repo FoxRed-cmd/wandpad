@@ -262,16 +262,42 @@ pub struct Takeover {
     pub request: bool,
 }
 
+/// A stable code for why a Session was evicted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvictionReason {
+    /// Another Client took over after the Host window allowed it.
+    Takeover,
+    /// The same Pairing reconnected and superseded its stale Session.
+    Reconnected,
+}
+
 /// H→C: another Client took the Session over.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Evicted {
     pub reason: String,
+    /// The typed cause; `reason` is only for display.
+    pub reason_code: EvictionReason,
+}
+
+/// A stable code for a `busy` answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BusyReason {
+    /// Another Session owns the Host; a takeover may be requested.
+    InUse,
+    /// A takeover request is waiting for the Host window.
+    Waiting,
+    /// The request was denied, rate-limited or timed out.
+    Denied,
 }
 
 /// H→C: the Host already has a Session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Busy {
     pub reason: String,
+    /// The typed state the Client shows; `reason` is only for display.
+    pub reason_code: BusyReason,
 }
 
 /// Either direction: a protocol-level failure.
