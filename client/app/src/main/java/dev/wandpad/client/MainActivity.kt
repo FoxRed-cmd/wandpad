@@ -49,6 +49,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.tooling.preview.Preview
@@ -90,7 +91,11 @@ class MainActivity : ComponentActivity() {
 
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
-            sessionBinder = service as? SessionService.LocalBinder
+            val binder = service as? SessionService.LocalBinder ?: return
+            sessionBinder = binder
+            // A bind-only service must decide for itself whether a stored
+            // Pairing needs a foreground Session. No Pairing means the form.
+            binder.resume()
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
@@ -155,10 +160,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        // Also the resume path: if Android destroyed the service while the
-        // app was backgrounded, this start request reaches onStartCommand and
-        // reconnects instead of leaving a bind-only service on a spinner.
-        startSession()
+        // Bind only. [SessionService.resume] goes foreground only when a
+        // stored Pairing exists; a cold start without one must never start
+        // and immediately stop a foreground service (the CP2 ANR).
         if (!binding) {
             binding = bindService(
                 Intent(this, SessionService::class.java),
@@ -178,7 +182,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startSession() {
-        startForegroundService(Intent(this, SessionService::class.java))
+        // The button is only shown once a Pairing exists; resume starts the
+        // foreground Session and connects. The bound service already owns the
+        // saved credential.
+        sessionBinder?.resume()
     }
 
     private fun scan() {
@@ -445,6 +452,34 @@ fun SessionScreen(
                     onManualPair = onManualPair,
                 )
             }
+
+            is SessionState.ConfirmIdentity -> Centered {
+                Text(
+                    text = stringResource(R.string.pair_identity_title, state.hostName),
+                    style = MaterialTheme.typography.titleMedium,
+                    textAlign = TextAlign.Center,
+                )
+                Text(
+                    text = state.fingerprint.display,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontFamily = FontFamily.Monospace,
+                    textAlign = TextAlign.Center,
+                )
+                Text(
+                    text = stringResource(R.string.pair_identity_warning),
+                    style = MaterialTheme.typography.bodySmall,
+                    textAlign = TextAlign.Center,
+                )
+                Button(
+                    onClick = { binder?.confirmPairing() },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(stringResource(R.string.pair_identity_confirm))
+                }
+                TextButton(onClick = { binder?.cancelPairing() }) {
+                    Text(stringResource(R.string.pair_identity_cancel))
+                }
+            }
         }
     }
 }
@@ -537,6 +572,7 @@ private fun StatusRow(state: SessionState) {
     val color = when (state) {
         is SessionState.Connected -> Color(0xFF3DDC84)
         is SessionState.Connecting -> Color(0xFFFFB300)
+        is SessionState.ConfirmIdentity -> Color(0xFFFFB300)
         is SessionState.Disconnected -> Color(0xFFFF5252)
     }
     val text = when (state) {
@@ -547,6 +583,7 @@ private fun StatusRow(state: SessionState) {
         }
 
         is SessionState.Connecting -> stringResource(R.string.session_connecting)
+        is SessionState.ConfirmIdentity -> stringResource(R.string.pair_identity_status)
         is SessionState.Disconnected -> stringResource(R.string.session_disconnected)
     }
 

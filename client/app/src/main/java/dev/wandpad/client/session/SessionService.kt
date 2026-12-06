@@ -47,9 +47,11 @@ class SessionService : Service() {
     private val lifecycle = SessionLifecycle()
     private var connection: HostConnection? = null
     private var pairingConnection: PairingConnection? = null
+    private var pairingRequest: PairingRequest? = null
     private var pinnedHost: PinnedHost? = null
     private var hostPairing: PairingCredentials? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    private var foregroundStarted = false
 
     private val pairingStore by lazy {
         PairingStore(
@@ -86,8 +88,27 @@ class SessionService : Service() {
             return START_NOT_STICKY
         }
 
+        // A started service must go foreground before any work, even if that
+        // work later finds no Pairing. The Activity's cold-start path binds
+        // instead and uses [resume], so it never starts this service at all.
+        startForegroundWithType(
+            buildNotification(getString(R.string.session_notification_connecting)),
+        )
+        acquireWifiLock()
         scope.launch { connectStored() }
         return START_NOT_STICKY
+    }
+
+    /**
+     * The bound Activity resumed: connect a stored Pairing, or show the
+     * Pairing form without ever starting a foreground service.
+     */
+    fun resume() {
+        if (pairingConnection != null) {
+            return
+        }
+        stopping = false
+        scope.launch { connectStored() }
     }
 
     /** Load the saved Pairing and open its Session; runs on the service scope. */
@@ -96,29 +117,35 @@ class SessionService : Service() {
             _state.value = SessionState.Disconnected(
                 getString(R.string.pair_pair_store_failed, error.message ?: "Keystore error"),
             )
-            lifecycle.disconnect()
+            lifecycle.destroyed()
             stopSession()
             return
         }
         if (credentials == null) {
-            // No pairing, no secret and no plaintext fallback.
+            // No pairing, no secret and no plaintext fallback. A bind-only
+            // service stays alive for the Pairing form; a started one stops.
             _state.value = SessionState.Disconnected(
                 getString(R.string.pair_required),
             )
-            lifecycle.disconnect()
-            stopSession()
+            lifecycle.destroyed()
+            if (foregroundStarted) {
+                stopSession()
+            }
             return
         }
 
-        startForegroundWithType(
-            buildNotification(getString(R.string.session_notification_connecting)),
-        )
-        acquireWifiLock()
-
-        val shouldConnect = lifecycle.start()
-        val rebuilt = ensureConnection(credentials)
-        if (shouldConnect || rebuilt) {
-            connection?.connect()
+        when (lifecycle.resume(hasStoredPairing = true)) {
+            SessionResume.NoPairing -> Unit
+            SessionResume.AlreadyRunning -> return
+            SessionResume.Connect -> {
+                startForegroundWithType(
+                    buildNotification(getString(R.string.session_notification_connecting)),
+                )
+                acquireWifiLock()
+                if (ensureConnection(credentials)) {
+                    connection?.connect()
+                }
+            }
         }
     }
 
@@ -170,6 +197,10 @@ class SessionService : Service() {
                 connection?.releaseHeldKeys()
                 stopSession()
             }
+
+            is SessionState.ConfirmIdentity -> updateNotification(
+                getString(R.string.pair_confirm_notification),
+            )
         }
     }
 
@@ -199,8 +230,11 @@ class SessionService : Service() {
         }
         stopping = true
         releaseWifiLock()
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
+        if (foregroundStarted) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            foregroundStarted = false
+            stopSelf()
+        }
     }
 
     /**
@@ -225,25 +259,59 @@ class SessionService : Service() {
         _state.value = SessionState.Connecting
         updateNotification(getString(R.string.pair_pairing))
 
+        val request = PairingRequest(
+            address = address,
+            token = token,
+            fingerprint = fingerprint,
+            hostName = hostName,
+        )
+        pairingRequest = request
         val version = packageManager.getPackageInfo(packageName, 0).versionName ?: "0.1.0"
         val attempt = PairingConnection(
             scope = scope,
             clientName = Build.MODEL?.ifBlank { "Android" } ?: "Android",
             clientVersion = version,
-            request = PairingRequest(
-                address = address,
-                token = token,
-                fingerprint = fingerprint,
-                hostName = hostName,
-            ),
+            request = request,
             onOutcome = { outcome -> scope.launch { onPairingOutcome(outcome) } },
+            onIdentity = { captured -> scope.launch { onIdentityCaptured(captured) } },
         )
         pairingConnection = attempt
         attempt.connect()
     }
 
+    /** Manual pairing: show the captured identity and wait for the user. */
+    private fun onIdentityCaptured(fingerprint: Fingerprint) {
+        val request = pairingRequest ?: return
+        if (stopping) {
+            return
+        }
+        _state.value = SessionState.ConfirmIdentity(
+            hostName = request.hostName,
+            address = request.address.text,
+            fingerprint = fingerprint,
+        )
+        updateNotification(getString(R.string.pair_confirm_notification))
+    }
+
+    fun confirmPairing() {
+        val attempt = pairingConnection ?: return
+        _state.value = SessionState.Connecting
+        updateNotification(getString(R.string.pair_pairing))
+        attempt.confirm()
+    }
+
+    fun cancelPairing() {
+        pairingConnection?.cancel()
+        pairingConnection = null
+        pairingRequest = null
+        _state.value = SessionState.Disconnected(getString(R.string.pair_cancelled))
+        lifecycle.disconnect()
+        stopSession()
+    }
+
     private suspend fun onPairingOutcome(outcome: PairingOutcome) {
         pairingConnection = null
+        pairingRequest = null
         if (stopping) {
             return
         }
@@ -337,6 +405,7 @@ class SessionService : Service() {
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
+        foregroundStarted = true
     }
 
     @Suppress("DEPRECATION")
@@ -423,6 +492,13 @@ class SessionService : Service() {
         fun sendText(text: String) = this@SessionService.sendText(text)
 
         fun disconnect() = this@SessionService.disconnect()
+
+        /** Connect a stored Pairing, or show the Pairing form without a service. */
+        fun resume() = this@SessionService.resume()
+
+        fun confirmPairing() = this@SessionService.confirmPairing()
+
+        fun cancelPairing() = this@SessionService.cancelPairing()
     }
 
     companion object {

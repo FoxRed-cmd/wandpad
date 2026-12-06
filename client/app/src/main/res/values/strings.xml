@@ -23,6 +23,13 @@
     <string name="pair_pairing">Pairing…</string>
     <string name="pair_pair_store_failed">Pairing succeeded but the secret could not be stored: %1$s</string>
     <string name="pair_manual_warning">Manual pairing cannot verify the Host fingerprint before the first connection. Only continue if you trust this network and approve the request in the Host window.</string>
+    <string name="pair_identity_title">Confirm the Host identity at %1$s</string>
+    <string name="pair_identity_status">Confirm Host identity</string>
+    <string name="pair_identity_warning">Compare this fingerprint with the one shown in the Host window. This manual path is lower assurance: the Host must still allow the request, and the pin is saved only after that approval.</string>
+    <string name="pair_identity_confirm">Fingerprint matches — continue</string>
+    <string name="pair_identity_cancel">Cancel</string>
+    <string name="pair_confirm_notification">Confirm the Host identity</string>
+    <string name="pair_cancelled">Pairing cancelled.</string>
     <string name="session_rtt">%1$d ms</string>
     <string name="session_channel">Session</string>
     <string name="session_action_disconnect">Disconnect</string>

@@ -13,6 +13,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import okhttp3.Handshake
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -40,9 +41,10 @@ sealed interface PairingOutcome {
  *
  * A QR offer always pins the fingerprint before any frame is sent. The manual
  * path has no fingerprint yet; it is the documented TOFU lower-assurance path:
- * the Client accepts the first certificate it sees, records its fingerprint
- * and stores it only after the Host approves the Pairing. There is still no
- * plaintext fallback.
+ * the Client accepts the first certificate it sees, shows its fingerprint for
+ * the user to confirm against the Host window, and only then sends `pair`.
+ * The pin and secret are stored only after the Host approves the Pairing.
+ * There is still no plaintext fallback.
  */
 class PairingConnection(
     private val scope: CoroutineScope,
@@ -50,12 +52,19 @@ class PairingConnection(
     private val clientVersion: String,
     private val request: PairingRequest,
     private val onOutcome: (PairingOutcome) -> Unit,
+    /**
+     * Manual pairing only: the certificate was captured and the user must
+     * confirm this fingerprint before any `hello`/`pair` frame is sent.
+     */
+    private val onIdentity: (Fingerprint) -> Unit = {},
 ) {
     private val finished = AtomicBoolean(false)
     private val capturedFingerprint = AtomicReference<Fingerprint?>(null)
+    private val confirmed = AtomicBoolean(request.fingerprint != null)
+    private val helloStarted = AtomicBoolean(false)
     private val http: OkHttpClient = request.fingerprint?.let {
         pinnedClient(it)
-    } ?: tofuClient()
+    } ?: tofuClient(::captureCertificate)
     private var socket: WebSocket? = null
     private var timeoutJob: Job? = null
 
@@ -85,6 +94,25 @@ class PairingConnection(
         finish(PairingOutcome.Failed(reason))
     }
 
+    /**
+     * The user confirmed the captured Host identity for a manual Pairing.
+     * This is the only point where the manual path starts the protocol.
+     */
+    fun confirm() {
+        if (finished.get() || !confirmed.compareAndSet(false, true)) {
+            return
+        }
+        startHello()
+    }
+
+    private fun startHello() {
+        val webSocket = socket ?: return
+        if (!helloStarted.compareAndSet(false, true)) {
+            return
+        }
+        webSocket.send(Protocol.encode(helloMessage(clientName, clientVersion)))
+    }
+
     /** Stop a pairing attempt without reporting an outcome. */
     fun cancel() {
         if (!finished.compareAndSet(false, true)) {
@@ -97,22 +125,44 @@ class PairingConnection(
         http.connectionPool.evictAll()
     }
 
-    private fun capture(response: Response) {
-        val certificate = response.handshake?.peerCertificates?.firstOrNull() as? X509Certificate
+    /**
+     * Record the Host SPKI from the real TLS handshake.
+     *
+     * OkHttp's WebSocket path forces `EventListener.NONE` and its upgrade
+     * response can carry an empty peer-certificate list, so the
+     * [TofuTrustManager] is the reliable source: it sees the actual chain
+     * before the upgrade response is built. The response is kept as a
+     * secondary source for platforms that do expose it.
+     */
+    private fun capture(handshake: Handshake?) {
+        val certificate = handshake?.peerCertificates?.firstOrNull() as? X509Certificate
             ?: return
-        capturedFingerprint.set(
+        captureCertificate(certificate)
+    }
+
+    private fun captureCertificate(certificate: X509Certificate) {
+        capturedFingerprint.compareAndSet(
+            null,
             Fingerprint.ofSubjectPublicKeyInfo(certificate.publicKey.encoded),
         )
     }
 
     private inner class Listener : WebSocketListener() {
         override fun onOpen(webSocket: WebSocket, response: Response) {
-            capture(response)
-            if (request.fingerprint == null && capturedFingerprint.get() == null) {
-                fail("Could not read the Host identity; use the QR path instead.")
+            capture(response.handshake)
+            val fingerprint = capturedFingerprint.get()
+            if (request.fingerprint == null) {
+                if (fingerprint == null) {
+                    fail("Could not read the Host identity; use the QR path instead.")
+                    return
+                }
+                onIdentity(fingerprint)
+                if (confirmed.get()) {
+                    startHello()
+                }
                 return
             }
-            webSocket.send(Protocol.encode(helloMessage(clientName, clientVersion)))
+            startHello()
         }
 
         override fun onMessage(webSocket: WebSocket, text: String) {
@@ -210,22 +260,29 @@ class PairingConnection(
  * unapproved until the user clicks Allow on the Host, and every later
  * connection is pinned.
  */
-private class TofuTrustManager : X509TrustManager {
+private class TofuTrustManager(
+    private val onCertificate: (X509Certificate) -> Unit,
+) : X509TrustManager {
     override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {
         throw CertificateException("Wandpad does not use client certificates")
     }
 
     override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
-        if (chain.isNullOrEmpty()) {
-            throw CertificateException("the Host presented no certificate")
-        }
+        val leaf = chain?.firstOrNull()
+            ?: throw CertificateException("the Host presented no certificate")
+        onCertificate(leaf)
     }
 
     override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
 }
 
-private fun tofuClient(): OkHttpClient {
-    val trustManager = TofuTrustManager()
+/**
+ * Manual TOFU client. The trust manager records the leaf it accepted during
+ * the actual handshake; OkHttp's WebSocket upgrade response does not reliably
+ * expose the peer chain.
+ */
+private fun tofuClient(onCertificate: (X509Certificate) -> Unit): OkHttpClient {
+    val trustManager = TofuTrustManager(onCertificate)
     val sslContext = SSLContext.getInstance("TLS").apply {
         init(null, arrayOf<TrustManager>(trustManager), SecureRandom())
     }

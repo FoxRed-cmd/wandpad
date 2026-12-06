@@ -23,6 +23,13 @@
     <string name="pair_pairing">Подключение…</string>
     <string name="pair_pair_store_failed">Подключение выполнено, но секрет не удалось сохранить: %1$s</string>
     <string name="pair_manual_warning">При ручном подключении отпечаток Host нельзя проверить до первого соединения. Продолжайте, только если доверяете этой сети и подтвердите запрос в окне Host.</string>
+    <string name="pair_identity_title">Подтвердите отпечаток Host %1$s</string>
+    <string name="pair_identity_status">Подтвердите отпечаток Host</string>
+    <string name="pair_identity_warning">Сравните этот отпечаток с отпечатком в окне Host. Ручной путь менее надёжен: Host всё равно должен разрешить подключение, и закрепление сохраняется только после этого.</string>
+    <string name="pair_identity_confirm">Отпечаток совпадает — продолжить</string>
+    <string name="pair_identity_cancel">Отмена</string>
+    <string name="pair_confirm_notification">Подтвердите отпечаток Host</string>
+    <string name="pair_cancelled">Подключение отменено.</string>
     <string name="session_rtt">%1$d мс</string>
     <string name="session_channel">Сессия</string>
     <string name="session_action_disconnect">Отключить</string>
