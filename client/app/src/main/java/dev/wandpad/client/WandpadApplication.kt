@@ -2,6 +2,7 @@ package dev.wandpad.client
 
 import android.app.Application
 import android.os.Build
+import dev.wandpad.client.update.UpdateCheckerProvider
 import java.security.Security
 import org.conscrypt.Conscrypt
 
@@ -14,6 +15,13 @@ import org.conscrypt.Conscrypt
  * raising `minSdk` or weakening the Host. See ADR-0003.
  */
 class WandpadApplication : Application() {
+    /**
+     * The one update checker for the process. Activities ask this provider, so
+     * rotation and process recreation reuse the cached result and one HTTP
+     * client instead of re-hitting `releases/latest`.
+     */
+    val updateCheckerProvider = UpdateCheckerProvider()
+
     override fun onCreate() {
         super.onCreate()
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q && Conscrypt.isAvailable()) {

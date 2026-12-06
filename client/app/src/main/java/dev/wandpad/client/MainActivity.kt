@@ -6,9 +6,11 @@ import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -91,6 +93,11 @@ import dev.wandpad.client.session.SessionEnd
 import dev.wandpad.client.session.SessionService
 import dev.wandpad.client.session.SessionState
 import dev.wandpad.client.session.TakeoverPhase
+import dev.wandpad.client.update.Release
+import dev.wandpad.client.update.ReleaseUrl
+import dev.wandpad.client.update.UpdateDecision
+import dev.wandpad.client.update.UpdateDismissal
+import dev.wandpad.client.update.UpdateOutcome
 import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
@@ -346,6 +353,23 @@ fun SessionScreen(
         }
     }
 
+    // The checker belongs to the Application, not to this screen: rotating or
+    // recreating the Activity reuses the same cache and OkHttp client. The app
+    // never downloads or installs an APK; the banner only opens the GitHub
+    // release page in the user's browser.
+    val app = context.applicationContext as? WandpadApplication
+    val updateChecker = remember(app) { app?.updateCheckerProvider?.checker }
+    val dismissal = remember(context) { UpdateDismissal.from(context) }
+    var dismissedVersion by remember { mutableStateOf(dismissal.dismissedVersion()) }
+    var updateNotice by remember { mutableStateOf<Release?>(null) }
+    LaunchedEffect(updateChecker) {
+        val outcome = updateChecker?.check(BuildConfig.VERSION_NAME) ?: return@LaunchedEffect
+        if (outcome is UpdateOutcome.Failed) {
+            Log.w("WandpadUpdate", "Update check failed: ${outcome.reason}")
+        }
+        updateNotice = UpdateDecision.notice(outcome, dismissedVersion)
+    }
+
     // One description of the saved-Hosts surface, shared by the Connected,
     // Busy and Disconnected states instead of three near-identical calls.
     val hostsActions = HostsScreenActions(
@@ -422,6 +446,28 @@ fun SessionScreen(
                 null
             },
         )
+        updateNotice?.let { notice ->
+            UpdateBanner(
+                notice = notice,
+                onOpen = {
+                    // Defence in depth: the checker already rejected anything
+                    // but the Wandpad GitHub releases page.
+                    if (ReleaseUrl.isAllowed(notice.url)) {
+                        runCatching {
+                            context.startActivity(
+                                Intent(Intent.ACTION_VIEW, Uri.parse(notice.url)),
+                            )
+                        }
+                    }
+                },
+                onDismiss = {
+                    val version = notice.version.toString()
+                    dismissal.dismiss(version)
+                    dismissedVersion = version
+                    updateNotice = null
+                },
+            )
+        }
         // A key/button/scroll/media failure is not a text problem: show it
         // beside the Session, not in the text field.
         val sessionNotice = (state as? SessionState.Connected)?.notice
@@ -850,6 +896,38 @@ private fun PairingForm(
     )
     Button(onClick = attemptPair, modifier = Modifier.fillMaxWidth()) {
         Text(stringResource(R.string.pair_pair))
+    }
+}
+
+/**
+ * A non-blocking "newer release exists" row; it only opens the release page.
+ * Dismissing remembers this version so the outdated build stops nagging.
+ */
+@Composable
+private fun UpdateBanner(
+    notice: Release,
+    onOpen: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(MaterialTheme.colorScheme.secondaryContainer)
+            .padding(horizontal = 16.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(
+            text = stringResource(R.string.update_available, notice.version.toString()),
+            style = MaterialTheme.typography.bodySmall,
+            modifier = Modifier.weight(1f),
+        )
+        TextButton(onClick = onOpen) {
+            Text(stringResource(R.string.update_open_release))
+        }
+        TextButton(onClick = onDismiss) {
+            Text(stringResource(R.string.update_dismiss))
+        }
     }
 }
 
