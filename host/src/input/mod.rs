@@ -175,6 +175,7 @@ mod tests {
 }
 
 pub mod fake;
+pub(crate) mod keymap;
 pub mod select;
 pub mod wayland;
 mod wheel;

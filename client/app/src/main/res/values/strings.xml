@@ -36,4 +36,11 @@
     <string name="pad_haptics_off">Haptics off</string>
     <string name="pad_inertia_on">Inertia on</string>
     <string name="pad_inertia_off">Inertia off</string>
+    <string name="keyboard_tab_pad">Pad</string>
+    <string name="keyboard_tab_keyboard">Keyboard</string>
+    <string name="keyboard_hint">Tap: next key · Hold: lock</string>
+    <string name="keyboard_ctrl">Ctrl</string>
+    <string name="keyboard_alt">Alt</string>
+    <string name="keyboard_shift">Shift</string>
+    <string name="keyboard_win">Win</string>
 </resources>

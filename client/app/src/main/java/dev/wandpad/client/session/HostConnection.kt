@@ -1,5 +1,6 @@
 package dev.wandpad.client.session
 
+import android.util.Log
 import dev.wandpad.client.pad.PadCommand
 import dev.wandpad.client.protocol.Auth
 import dev.wandpad.client.protocol.AuthFail
@@ -48,6 +49,7 @@ class HostConnection(
 ) {
     val url: String = pinned.address.url
     private val http = pinnedClient(pinned.fingerprint)
+    private val heldKeys = HeldKeys()
     private var socket: WebSocket? = null
     private var heartbeat: Job? = null
     private var pingId = 0L
@@ -91,8 +93,18 @@ class HostConnection(
     }
 
     /** Send one Pad Command; ignored until `hello_ok` arrives. */
+    @Synchronized
     fun send(command: PadCommand) {
+        heldKeys.record(command)
         send(command.toMessage())
+    }
+
+    /** Send ups for keys this connection still has down, newest first. */
+    @Synchronized
+    fun releaseHeldKeys() {
+        for (command in heldKeys.releaseCommands()) {
+            send(command.toMessage())
+        }
     }
 
     /** Send one protocol message; ignored while the Session is not live. */
@@ -250,8 +262,15 @@ class HostConnection(
                 is Pong -> onPong(message)
 
                 is ErrorMessage -> {
-                    disconnect(message.message)
-                    webSocket.close(CODE_PROTOCOL_ERROR, "host error")
+                    // A per-Command injection failure is reported for the
+                    // Client's benefit but does not end the Session; the Host
+                    // keeps reading so the next gesture still works.
+                    if (message.code == ERROR_INJECTION_FAILED) {
+                        Log.w("Wandpad", "Host could not inject input: ${message.message}")
+                    } else {
+                        disconnect(message.message)
+                        webSocket.close(CODE_PROTOCOL_ERROR, "host error")
+                    }
                 }
 
                 is Bye -> {
@@ -306,6 +325,7 @@ class HostConnection(
         const val HEARTBEAT_TIMEOUT_MS = 4_000L
         const val CODE_NORMAL = 1000
         const val CODE_PROTOCOL_ERROR = 1002
+        const val ERROR_INJECTION_FAILED = "injection_failed"
         const val REVOKED_MESSAGE = "The Host revoked this Pairing. Pair again to reconnect."
     }
 }

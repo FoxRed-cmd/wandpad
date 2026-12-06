@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Wandpad</string>
+    <string name="session_title">Сессия</string>
+    <string name="session_connecting">Подключение к Host…</string>
+    <string name="session_connected">Подключено к %1$s</string>
+    <string name="session_disconnected">Нет подключения</string>
+    <string name="session_connect">Подключить</string>
+    <string name="session_reconnect">Переподключиться</string>
+    <string name="session_host_address">Адрес Host</string>
+    <string name="session_host_address_invalid">Укажите host:port, например 192.168.1.10:17321</string>
+    <string name="session_identity_missing">Нет сохранённого отпечатка Host. Подключитесь к Host заново.</string>
+    <string name="session_hint">Откройте «Pair» в окне Host, затем отсканируйте QR-код или введите его 6-значный код здесь.</string>
+    <string name="pair_required">Нет подключённого Host. Отсканируйте QR-код Host или введите его 6-значный код.</string>
+    <string name="pair_scan">Сканировать QR-код</string>
+    <string name="pair_scan_prompt">Сканируйте QR-код Wandpad</string>
+    <string name="pair_camera_denied">Доступ к камере запрещён. Введите адрес и 6-значный код вручную.</string>
+    <string name="pair_or_manual">или подключитесь вручную</string>
+    <string name="pair_code">6-значный код</string>
+    <string name="pair_code_hint">Показан в окне Host рядом с QR-кодом</string>
+    <string name="pair_code_invalid">Введите шесть цифр, показанных в окне Host</string>
+    <string name="pair_pair">Подключить</string>
+    <string name="pair_pairing">Подключение…</string>
+    <string name="pair_pair_store_failed">Подключение выполнено, но секрет не удалось сохранить: %1$s</string>
+    <string name="pair_manual_warning">При ручном подключении отпечаток Host нельзя проверить до первого соединения. Продолжайте, только если доверяете этой сети и подтвердите запрос в окне Host.</string>
+    <string name="session_rtt">%1$d мс</string>
+    <string name="session_channel">Сессия</string>
+    <string name="session_action_disconnect">Отключить</string>
+    <string name="session_notification_connecting">Подключение…</string>
+    <string name="session_notification_connected">Подключено к %1$s</string>
+    <string name="pad_content_description">Pad</string>
+    <string name="pad_sensitivity">Чувствительность %1$d%%</string>
+    <string name="pad_sensitivity_decrease">−</string>
+    <string name="pad_sensitivity_increase">+</string>
+    <string name="pad_haptics_on">Вибрация вкл.</string>
+    <string name="pad_haptics_off">Вибрация выкл.</string>
+    <string name="pad_inertia_on">Инерция вкл.</string>
+    <string name="pad_inertia_off">Инерция выкл.</string>
+    <string name="keyboard_tab_pad">Pad</string>
+    <string name="keyboard_tab_keyboard">Клавиатура</string>
+    <string name="keyboard_hint">Кратко: следующая клавиша · Удержание: фиксация</string>
+    <string name="keyboard_ctrl">Ctrl</string>
+    <string name="keyboard_alt">Alt</string>
+    <string name="keyboard_shift">Shift</string>
+    <string name="keyboard_win">Win</string>
+</resources>

@@ -37,7 +37,7 @@ async fn start() -> RunningHost {
 async fn wait_for_commands(host: &RunningHost, expected: usize) {
     timeout(DEADLINE, async {
         loop {
-            if host.backend.commands().len() >= expected {
+            if host.commands().len() >= expected {
                 return;
             }
             sleep(STEP).await;

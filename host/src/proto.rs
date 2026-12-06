@@ -33,6 +33,8 @@ pub mod error_code {
     pub const UNEXPECTED_MESSAGE: &str = "unexpected_message";
     /// No `hello` arrived before the handshake deadline.
     pub const HANDSHAKE_TIMEOUT: &str = "handshake_timeout";
+    /// The Host could not realize a Command; the Session stays open.
+    pub const INJECTION_FAILED: &str = "injection_failed";
 }
 
 /// Define the wire message enum, its type-name list and its type lookup from a
