@@ -187,8 +187,15 @@ mod tests {
         // The exact directory is platform-specific; the filename is one
         // shared constant so docs and code cannot drift.
         assert_eq!(TOKEN_FILE_NAME, "text-restore-token");
-        let expected = crate::config::config_dir().join(TOKEN_FILE_NAME);
-        assert_eq!(TokenStore::in_config_dir().path(), expected);
+        let expected = crate::config::config_dir()
+            .expect("the test environment has a config directory")
+            .join(TOKEN_FILE_NAME);
+        assert_eq!(
+            TokenStore::in_config_dir()
+                .expect("the test environment has a config directory")
+                .path(),
+            expected
+        );
     }
 
     #[cfg(target_os = "linux")]

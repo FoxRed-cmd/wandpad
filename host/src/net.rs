@@ -40,6 +40,7 @@ use crate::proto::{
     error_code,
 };
 use crate::session::{CommandQueueHandle, Session, SessionConfig, Step, TimedCommand};
+use crate::single_instance::Control;
 use crate::status::StatusHandle;
 
 /// RFC 6455 normal closure.
@@ -61,6 +62,8 @@ struct AppState {
     pairing: Arc<PairingManager>,
     /// One Session at a time, plus confirmed takeover.
     arbiter: Arc<Arbiter>,
+    /// The window control, when a Host window exists.
+    control: Option<Arc<Control>>,
 }
 
 /// Asks every live Session to end, releasing held input through the normal
@@ -71,6 +74,16 @@ pub struct DisconnectHandle {
 }
 
 impl DisconnectHandle {
+    /// A standalone disconnect channel, for the CLI/IPC harness and tests.
+    ///
+    /// The receiver is returned explicitly so a caller that wants to observe
+    /// the signal holds it; [`DisconnectHandle::disconnect_all`] never
+    /// pretends a Session was ended when nobody is listening.
+    pub fn new() -> (Self, broadcast::Receiver<()>) {
+        let (signal, receiver) = broadcast::channel(16);
+        (Self { signal }, receiver)
+    }
+
     /// End every active Session.
     pub fn disconnect_all(&self) {
         let _ = self.signal.send(());
@@ -88,6 +101,11 @@ pub struct Server {
     disconnect: broadcast::Sender<()>,
     pairing: Arc<PairingManager>,
     arbiter: Arc<Arbiter>,
+    /// The window control, when this Server runs inside a Host process.
+    ///
+    /// A takeover request must bring a hidden window back so the user can see
+    /// the Allow/Deny banner; tests and the bare server leave it `None`.
+    control: Option<Arc<Control>>,
 }
 
 impl Server {
@@ -139,7 +157,15 @@ impl Server {
             disconnect,
             pairing,
             arbiter: Arc::new(Arbiter::new()),
+            control: None,
         })
+    }
+
+    /// Give the Server the window control, so a takeover request can raise a
+    /// hidden or minimized window before it waits for Allow.
+    pub fn with_control(mut self, control: Arc<Control>) -> Self {
+        self.control = Some(control);
+        self
     }
 
     /// A cloneable handle that can end every live Session.
@@ -173,6 +199,7 @@ impl Server {
             disconnect: self.disconnect,
             pairing: self.pairing,
             arbiter: self.arbiter,
+            control: self.control,
         };
         let app = Router::new().route("/", any(ws_handler)).with_state(state);
         // `tap_io` is the axum-supported way for a custom Listener to feed the
@@ -326,8 +353,8 @@ struct ActiveSession {
 }
 
 impl ActiveSession {
-    fn new(status: StatusHandle) -> Self {
-        status.session_started();
+    fn new(status: StatusHandle, event: crate::status::SessionEvent) -> Self {
+        status.session_started_with(event);
         Self { status }
     }
 }
@@ -435,8 +462,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, remote: IpAddr) {
                                 &mut socket,
                                 waiting,
                                 text.as_str(),
-                                state.config.max_message_bytes,
-                                &state.arbiter,
+                                &state,
                                 &mut auth,
                                 Instant::now(),
                             )
@@ -511,8 +537,11 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, remote: IpAddr) {
                                         session_id = Some(admitted);
                                         evictions = Some(state.arbiter.subscribe_evictions());
                                         pairing_id = Some(id);
-                                        active_session =
-                                            Some(ActiveSession::new(state.status.clone()));
+                                        let event = admission_event(superseded, &client_name);
+                                        active_session = Some(ActiveSession::new(
+                                            state.status.clone(),
+                                            event,
+                                        ));
                                     }
                                     Admission::Busy { reason } => {
                                         send_message(
@@ -655,7 +684,12 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, remote: IpAddr) {
                         session_id = Some(admitted);
                         evictions = Some(state.arbiter.subscribe_evictions());
                         pairing_id = Some(waiting.pairing_id);
-                        active_session = Some(ActiveSession::new(state.status.clone()));
+                        active_session = Some(ActiveSession::new(
+                            state.status.clone(),
+                            crate::status::SessionEvent::Takeover {
+                                client_name: waiting.client_name.clone(),
+                            },
+                        ));
                         println!(
                             "wandpad: {} took over the Session ({reason})",
                             waiting.client_name
@@ -868,15 +902,51 @@ enum BusyStep {
 /// Only `takeover` and heartbeat messages are meaningful here. A takeover is
 /// forwarded to the Host window; it never bypasses the HMAC proof that
 /// produced the `busy`, and it never admits the Client on its own.
+/// The lifecycle event for a first admission versus a same-Pairing reconnect.
+///
+/// A reconnect supersedes its own stale socket; calling that a fresh Session
+/// or a takeover would both be wrong.
+fn admission_event(superseded: Option<u64>, client_name: &str) -> crate::status::SessionEvent {
+    if superseded.is_some() {
+        crate::status::SessionEvent::Reconnected {
+            client_name: client_name.to_owned(),
+        }
+    } else {
+        crate::status::SessionEvent::Started {
+            client_name: client_name.to_owned(),
+        }
+    }
+}
+
+/// Bring the Allow/Deny banner to the user's attention.
+///
+/// The banner lives in the window, so a hidden or minimized window must be
+/// shown before it can ask. The notifier gets a `TakeoverRequested` event only
+/// when the window was not visible at this moment; a visible window is already
+/// showing the banner.
+fn raise_takeover_prompt(status: &StatusHandle, control: Option<&Control>, client_name: &str) {
+    if !status.window_visible() {
+        status.publish_event(crate::status::SessionEvent::TakeoverRequested {
+            client_name: client_name.to_owned(),
+        });
+    }
+    if let Some(control) = control {
+        control.request_show();
+    }
+}
+
 async fn on_busy_text(
     socket: &mut WebSocket,
     waiting: &mut BusyWait,
     frame: &str,
-    max_message_bytes: usize,
-    arbiter: &Arbiter,
+    state: &AppState,
     auth: &mut ConnectionAuth,
     now: Instant,
 ) -> BusyStep {
+    let max_message_bytes = state.config.max_message_bytes;
+    let arbiter = state.arbiter.as_ref();
+    let status = &state.status;
+    let control = state.control.as_deref();
     // The waiting socket is still a connection; apply the same frame bound
     // the authenticated Session uses before decoding.
     if frame.len() > max_message_bytes {
@@ -939,6 +1009,11 @@ async fn on_busy_text(
                         }),
                     )
                     .await;
+                    // Approving needs the visible banner, so never leave the
+                    // question hidden. A minimized or hidden window gets a
+                    // notification as well; the prompt is the one event that
+                    // always deserves one.
+                    raise_takeover_prompt(status, control, &waiting.client_name);
                     BusyStep::Continue
                 }
                 RequestOutcome::Denied { reason } => {
@@ -1667,5 +1742,58 @@ mod tests {
         let failure = failures.recv().await.expect("a failure frame was queued");
         assert_eq!(failure.code, proto::error_code::INJECTION_FAILED);
         assert_eq!(failure.message, "refused");
+    }
+
+    #[test]
+    fn a_first_admission_and_a_reconnect_are_different_events() {
+        assert_eq!(
+            admission_event(None, "Phone A"),
+            crate::status::SessionEvent::Started {
+                client_name: "Phone A".to_owned()
+            }
+        );
+        assert_eq!(
+            admission_event(Some(7), "Phone A"),
+            crate::status::SessionEvent::Reconnected {
+                client_name: "Phone A".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn a_takeover_prompt_raises_a_hidden_window_and_notifies() {
+        let status = StatusHandle::new(17321);
+        status.set_window_visible(false);
+        let control = Control::new();
+        let mut events = status.subscribe_events();
+
+        raise_takeover_prompt(&status, Some(&control), "Phone B");
+
+        assert!(
+            control.take_show_request(),
+            "the window is asked to show the Allow banner"
+        );
+        assert_eq!(
+            events.try_recv().expect("a notification event"),
+            crate::status::SessionEvent::TakeoverRequested {
+                client_name: "Phone B".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn a_visible_window_prompts_without_a_duplicate_notification() {
+        let status = StatusHandle::new(17321);
+        status.set_window_visible(true);
+        let control = Control::new();
+        let mut events = status.subscribe_events();
+
+        raise_takeover_prompt(&status, Some(&control), "Phone B");
+
+        assert!(control.take_show_request());
+        assert!(
+            events.try_recv().is_err(),
+            "the visible banner is already the prompt"
+        );
     }
 }

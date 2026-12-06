@@ -45,6 +45,10 @@ const IPC_TIMEOUT: Duration = Duration::from_millis(250);
 pub const REQUEST_SHOW: &str = "show";
 /// Asks for the one-line Host state.
 pub const REQUEST_STATUS: &str = "status";
+/// Ends the active Session immediately.
+pub const REQUEST_DISCONNECT: &str = "disconnect";
+/// Opens the Pair page and shows the window.
+pub const REQUEST_PAIR: &str = "pair";
 
 /// The per-user local socket name shared by every launch of the Host.
 ///
@@ -96,6 +100,8 @@ fn user_identity() -> String {
 #[derive(Default)]
 pub struct Control {
     show_requested: AtomicBool,
+    pair_requested: AtomicBool,
+    quit_requested: AtomicBool,
     waker: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
@@ -114,6 +120,29 @@ impl Control {
     /// Take one pending show request, if any.
     pub fn take_show_request(&self) -> bool {
         self.show_requested.swap(false, Ordering::SeqCst)
+    }
+
+    /// Ask the window to open the Pair page and wake it if hidden.
+    pub fn request_pair(&self) {
+        self.pair_requested.store(true, Ordering::SeqCst);
+        self.show_requested.store(true, Ordering::SeqCst);
+        self.wake();
+    }
+
+    /// Take one pending Pair-page request, if any.
+    pub fn take_pair_request(&self) -> bool {
+        self.pair_requested.swap(false, Ordering::SeqCst)
+    }
+
+    /// Ask the process to quit fully (tray Quit, or a future CLI).
+    pub fn request_quit(&self) {
+        self.quit_requested.store(true, Ordering::SeqCst);
+        self.wake();
+    }
+
+    /// Take one pending quit request, if any.
+    pub fn take_quit_request(&self) -> bool {
+        self.quit_requested.swap(false, Ordering::SeqCst)
     }
 
     /// Let the window register how to schedule a repaint.
@@ -135,8 +164,10 @@ pub struct InstanceLock {
 }
 
 /// The lock file used by this user.
-pub fn lock_path() -> PathBuf {
-    config_dir().join("wandpad.lock")
+pub fn lock_path() -> io::Result<PathBuf> {
+    config_dir()
+        .map(|directory| directory.join("wandpad.lock"))
+        .map_err(io::Error::other)
 }
 
 /// Try to become the one Host for this user.
@@ -144,7 +175,7 @@ pub fn lock_path() -> PathBuf {
 /// `Ok(None)` means another Host already holds the lock. The lock is released
 /// when the returned value is dropped (or the process exits).
 pub fn acquire_instance_lock() -> io::Result<Option<InstanceLock>> {
-    acquire_lock_at(&lock_path())
+    acquire_lock_at(&lock_path()?)
 }
 
 fn acquire_lock_at(path: &Path) -> io::Result<Option<InstanceLock>> {
@@ -179,12 +210,14 @@ pub struct IpcServer {
 }
 
 impl IpcServer {
-    /// Bind the single-instance name and serve requests until dropped.
-    ///
-    /// Binding happens on the calling thread. Windows named pipes are not
-    /// exclusive by themselves, so [`acquire_instance_lock`] is the authority
-    /// on both platforms; this server is only the request channel.
-    pub fn start(name: &str, status: StatusHandle, control: Arc<Control>) -> io::Result<Self> {
+    /// Start the channel with a handle to the live Sessions, so
+    /// `wandpad disconnect` ends them through the same path as the footer.
+    pub fn start_with_disconnect(
+        name: &str,
+        status: StatusHandle,
+        control: Arc<Control>,
+        disconnects: crate::net::DisconnectHandle,
+    ) -> io::Result<Self> {
         let socket_name = name.to_ns_name::<GenericNamespaced>()?;
         let listener = ListenerOptions::new()
             .name(socket_name)
@@ -203,9 +236,12 @@ impl IpcServer {
                             // so a silent one cannot stall other requests.
                             let status = status.clone();
                             let control = Arc::clone(&control);
+                            let disconnects = disconnects.clone();
                             let _ = thread::Builder::new()
                                 .name("wandpad-ipc-client".to_owned())
-                                .spawn(move || serve_connection(stream, &status, &control));
+                                .spawn(move || {
+                                    serve_connection(stream, &status, &control, &disconnects);
+                                });
                         }
                         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(20));
@@ -233,7 +269,12 @@ impl Drop for IpcServer {
     }
 }
 
-fn serve_connection(mut stream: Stream, status: &StatusHandle, control: &Control) {
+fn serve_connection(
+    mut stream: Stream,
+    status: &StatusHandle,
+    control: &Control,
+    disconnects: &crate::net::DisconnectHandle,
+) {
     let _ = stream.set_recv_timeout(Some(IPC_TIMEOUT));
     let _ = stream.set_send_timeout(Some(IPC_TIMEOUT));
 
@@ -252,6 +293,19 @@ fn serve_connection(mut stream: Stream, status: &StatusHandle, control: &Control
             "ok".to_owned()
         }
         REQUEST_STATUS => status.summary(),
+        REQUEST_PAIR => {
+            control.request_pair();
+            "opening the Pair page".to_owned()
+        }
+        REQUEST_DISCONNECT => {
+            // An idle Host must not claim a Session was ended.
+            if status.is_active() {
+                disconnects.disconnect_all();
+                "disconnected".to_owned()
+            } else {
+                "no active Session".to_owned()
+            }
+        }
         other => format!("unknown request: {other}"),
     };
 
@@ -306,6 +360,20 @@ mod tests {
     }
 
     fn start(name: &str) -> (IpcServer, StatusHandle, Arc<Control>, Arc<AtomicUsize>) {
+        let (server, status, control, wakes, _disconnects, _signals) = start_full(name);
+        (server, status, control, wakes)
+    }
+
+    type Started = (
+        IpcServer,
+        StatusHandle,
+        Arc<Control>,
+        Arc<AtomicUsize>,
+        crate::net::DisconnectHandle,
+        tokio::sync::broadcast::Receiver<()>,
+    );
+
+    fn start_full(name: &str) -> Started {
         let status = StatusHandle::new(17321);
         status.set_listening(17321);
         let control = Control::new();
@@ -314,9 +382,65 @@ mod tests {
         control.attach_waker(move || {
             wake_counter.fetch_add(1, Ordering::SeqCst);
         });
-        let server = IpcServer::start(name, status.clone(), Arc::clone(&control))
-            .expect("start the single-instance server");
-        (server, status, control, wakes)
+        let (disconnect, signals) = crate::net::DisconnectHandle::new();
+        let disconnects = disconnect;
+        let server = IpcServer::start_with_disconnect(
+            name,
+            status.clone(),
+            Arc::clone(&control),
+            disconnects.clone(),
+        )
+        .expect("start the single-instance server");
+        (server, status, control, wakes, disconnects, signals)
+    }
+
+    #[test]
+    fn a_pair_request_opens_the_pair_page_and_wakes_the_window() {
+        let name = unique_name();
+        let (server, _status, control, wakes, _disconnects, _signals) = start_full(&name);
+        let before = wakes.load(Ordering::SeqCst);
+
+        let response = request(&name, REQUEST_PAIR).expect("ask the running Host");
+
+        assert_eq!(response, "opening the Pair page");
+        assert!(control.take_pair_request(), "the Pair page is requested");
+        assert!(
+            control.take_show_request(),
+            "pairing also brings the window back"
+        );
+        assert_eq!(wakes.load(Ordering::SeqCst), before + 1);
+        drop(server);
+    }
+
+    #[test]
+    fn a_disconnect_request_ends_the_live_session() {
+        let name = unique_name();
+        let (server, status, _control, _wakes, _disconnects, mut signals) = start_full(&name);
+        status.session_started();
+
+        let response = request(&name, REQUEST_DISCONNECT).expect("ask the running Host");
+
+        assert_eq!(response, "disconnected");
+        assert!(
+            signals.try_recv().is_ok(),
+            "the running Sessions receive the disconnect signal"
+        );
+        drop(server);
+    }
+
+    #[test]
+    fn an_idle_disconnect_does_not_claim_a_session_was_ended() {
+        let name = unique_name();
+        let (server, _status, _control, _wakes, _disconnects, mut signals) = start_full(&name);
+
+        let response = request(&name, REQUEST_DISCONNECT).expect("ask the running Host");
+
+        assert_eq!(response, "no active Session");
+        assert!(
+            signals.try_recv().is_err(),
+            "no Session exists to disconnect"
+        );
+        drop(server);
     }
 
     #[test]
@@ -382,7 +506,13 @@ mod tests {
 
         // Unix abstract sockets are exclusive. On Windows the named pipe is
         // not, which is why the lock file is the real single-instance claim.
-        let second = IpcServer::start(&name, StatusHandle::new(17321), Control::new());
+        let (second_disconnects, _second_signals) = crate::net::DisconnectHandle::new();
+        let second = IpcServer::start_with_disconnect(
+            &name,
+            StatusHandle::new(17321),
+            Control::new(),
+            second_disconnects,
+        );
 
         assert!(second.is_err(), "only one IPC listener may own the name");
         drop(server);

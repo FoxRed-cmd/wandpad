@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 
 use crate::arbiter::Arbiter;
+use crate::autostart;
 use crate::config::Config;
 use crate::input::Capabilities;
 use crate::net::DisconnectHandle;
@@ -54,6 +55,14 @@ arbitrary Unicode through the clipboard and Ctrl+V; it needs no GNOME/KDE portal
 The data-control clipboard is unavailable right now, so only layout-mapped keycodes are \
 typed. The Host re-probes data-control in the background and returns to full text when \
 it works again.";
+
+/// Whether the window counts as visible to the notifier.
+///
+/// A minimised window is not visible: the user cannot see the banner or a
+/// Session change, so it needs a notification just like a hidden window.
+fn shown_and_unminimized(model_visible: bool, minimized: Option<bool>) -> bool {
+    model_visible && !minimized.unwrap_or(false)
+}
 
 /// Whether full text is limited by the wlroots clipboard rather than a portal
 /// grant.
@@ -136,12 +145,13 @@ pub struct Startup {
     pub port_override: Option<u16>,
     /// The full-text grant worker and its live state.
     pub text: TextController,
+    /// Whether this launch starts with the window visible.
+    pub start_visible: bool,
 }
 
 /// Open the Host window and run until it is explicitly quit.
 pub fn run(startup: Startup) -> eframe::Result<()> {
-    let start_minimized = startup.config.start_minimized;
-    let visible = !start_minimized;
+    let visible = startup.start_visible;
     let control = Arc::clone(&startup.control);
 
     let options = eframe::NativeOptions {
@@ -171,6 +181,12 @@ pub fn run(startup: Startup) -> eframe::Result<()> {
 /// Persist only once an edit has settled, never on every frame of a drag.
 fn should_persist(changed: bool, settled: bool) -> bool {
     changed && settled
+}
+
+/// The executable an autostart entry points at: this running Host, or the
+/// stable AppImage artifact when `$APPIMAGE` is set.
+fn autostart_executable() -> PathBuf {
+    autostart::executable()
 }
 
 /// The one full-text action button, shared by the banner and Settings.
@@ -253,10 +269,14 @@ struct UiShell {
     about_open: bool,
     focus_pending: bool,
     settings_error: Option<String>,
+    autostart_error: Option<String>,
     pairing_error: Option<String>,
     takeover_error: Option<String>,
     pairing: Arc<PairingManager>,
+    /// The one-Session policy and pending takeover requests.
     arbiter: Arc<Arbiter>,
+    /// The desired value and the worker applying it, while autostart changes.
+    autostart_pending: Option<(bool, std::sync::mpsc::Receiver<Result<(), String>>)>,
     capabilities: Capabilities,
     port_override: Option<u16>,
     text: TextController,
@@ -277,9 +297,11 @@ impl UiShell {
             about_open: false,
             focus_pending: false,
             settings_error: None,
+            autostart_error: None,
             pairing_error: None,
             takeover_error: None,
             pairing: startup.pairing,
+            autostart_pending: None,
             arbiter: startup.arbiter,
             capabilities: startup.capabilities,
             port_override: startup.port_override,
@@ -309,18 +331,39 @@ impl UiShell {
     }
 
     fn show(&self, ctx: &egui::Context) {
+        // A minimized window is not "visible" for notification purposes until
+        // the restore command has taken effect and the next pass confirms it.
+        let minimized = ctx.input(|input| input.viewport().minimized.unwrap_or(false));
+        self.status.set_window_visible(!minimized);
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.request_repaint();
     }
 
+    /// Mirror "shown and not minimized" into the shared status on every pass.
+    fn sync_window_visible(&self, ctx: &egui::Context) {
+        let minimized = ctx.input(|input| input.viewport().minimized);
+        self.status
+            .set_window_visible(shown_and_unminimized(self.model.visible(), minimized));
+    }
+
     fn handle_control(&mut self) -> bool {
+        let mut changed = false;
+        if self.control.take_quit_request() {
+            self.model.quit();
+            changed = true;
+        }
+        if self.control.take_pair_request() {
+            self.page = Page::Pair;
+            self.model.show();
+            changed = true;
+        }
         if self.control.take_show_request() {
             self.model.show();
             eprintln!("wandpad: showing the window after a second launch");
-            true
-        } else {
-            false
+            changed = true;
         }
+        changed
     }
 
     fn header(&mut self, ui: &mut egui::Ui) {
@@ -649,13 +692,70 @@ impl UiShell {
         // A layout click is a discrete commit, unlike a drag in progress.
         settled |= self.config.host_layout != before.host_layout;
 
-        settled |= ui
-            .checkbox(
-                &mut self.config.autostart,
-                "Start Wandpad with the login session",
-            )
-            .changed();
-        ui.label("Autostart wiring arrives in #17; the setting is remembered now.");
+        // Apply a finished worker before drawing the checkbox, so the control
+        // never shows a state the system does not have.
+        let completed = match &self.autostart_pending {
+            Some((desired, receiver)) => match receiver.try_recv() {
+                Ok(result) => Some((*desired, result)),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some((
+                    *desired,
+                    Err("the autostart worker stopped unexpectedly".to_owned()),
+                )),
+            },
+            None => None,
+        };
+        if let Some((desired, result)) = completed {
+            self.autostart_pending = None;
+            match result {
+                Ok(()) => {
+                    self.config.autostart = desired;
+                    self.autostart_error = None;
+                    settled = true;
+                }
+                Err(error) => {
+                    self.config.autostart = !desired;
+                    self.autostart_error = Some(error);
+                }
+            }
+        }
+
+        let pending = self.autostart_pending.is_some();
+        let mut desired = self.config.autostart;
+        let response = ui.add_enabled(
+            !pending,
+            egui::Checkbox::new(&mut desired, "Start Wandpad with the login session"),
+        );
+        if response.changed() {
+            // The checkbox is the consent; install or remove the real entry in
+            // the background. Blocking `systemctl` must never freeze a frame.
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let executable = autostart_executable();
+            let spawned = std::thread::Builder::new()
+                .name("wandpad-autostart".to_owned())
+                .spawn(move || {
+                    let _ = sender.send(autostart::set_enabled(desired, &executable));
+                });
+            match spawned {
+                Ok(_) => {
+                    self.autostart_pending = Some((desired, receiver));
+                    self.autostart_error = None;
+                }
+                Err(error) => {
+                    self.autostart_error = Some(format!("could not start the worker: {error}"));
+                }
+            }
+        }
+        if pending {
+            ui.label("Applying the login entry…");
+        } else if let Some(error) = &self.autostart_error {
+            ui.colored_label(
+                egui::Color32::LIGHT_RED,
+                format!("Could not change autostart: {error}"),
+            );
+        } else {
+            ui.label("Starts minimized at login; takes effect on the next login.");
+        }
         settled |= ui
             .checkbox(&mut self.config.start_minimized, "Start minimized")
             .changed();
@@ -713,9 +813,9 @@ impl UiShell {
         let mut quit = false;
         ui.separator();
         ui.horizontal(|ui| {
-            let active = self.status.snapshot().active_sessions;
-            let disconnect = ui.add_enabled(active > 0, egui::Button::new("Disconnect"));
-            if active == 0 {
+            let active = self.status.is_active();
+            let disconnect = ui.add_enabled(active, egui::Button::new("Disconnect"));
+            if !active {
                 disconnect.on_disabled_hover_text("No Client is connected");
             } else if disconnect.clicked() {
                 self.disconnects.disconnect_all();
@@ -751,9 +851,14 @@ impl UiShell {
 
 impl eframe::App for UiShell {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.sync_window_visible(ctx);
         if self.handle_control() {
-            self.focus_pending = true;
-            self.show(ctx);
+            if self.model.quit_requested() {
+                ctx.request_repaint();
+            } else {
+                self.focus_pending = true;
+                self.show(ctx);
+            }
         }
         if self.model.visible() {
             ctx.request_repaint_after(Duration::from_millis(500));
@@ -762,6 +867,7 @@ impl eframe::App for UiShell {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.sync_window_visible(&ctx);
 
         if self.model.quit_requested() {
             self.flush_settings();
@@ -773,6 +879,7 @@ impl eframe::App for UiShell {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             self.model.hide();
+            self.status.set_window_visible(false);
             return;
         }
         if self.focus_pending {
@@ -886,6 +993,30 @@ mod tests {
         let model = ShellModel::new(false);
         assert!(!model.visible());
         assert!(!model.quit_requested());
+    }
+
+    #[test]
+    fn a_minimized_window_is_not_visible_to_the_notifier() {
+        assert!(shown_and_unminimized(true, Some(false)));
+        assert!(shown_and_unminimized(true, None));
+        assert!(!shown_and_unminimized(true, Some(true)));
+        assert!(!shown_and_unminimized(false, Some(false)));
+    }
+
+    #[test]
+    fn a_tray_quit_request_stops_a_hidden_window() {
+        // Mirrors `UiShell::logic`: the tray writes the same Control the
+        // socket uses, and the window consumes it once.
+        let control = Control::new();
+        let mut model = ShellModel::new(false);
+        control.request_quit();
+
+        if control.take_quit_request() {
+            model.quit();
+        }
+
+        assert!(model.quit_requested(), "tray Quit stops the process");
+        assert!(!control.take_quit_request(), "the request is consumed once");
     }
 
     #[test]
