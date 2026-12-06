@@ -127,7 +127,9 @@ class PairingStore(
      * rather than breaking the list; the user can still pair again.
      */
     suspend fun list(): List<PairingMetadata> = ids()
-        .mapNotNull { load(it)?.metadata }
+        // Metadata only: listing saved Hosts must not unwrap the Keystore
+        // secret, which is read solely for the HMAC proof (ADR-0004).
+        .mapNotNull { metadata(it) }
         .sortedWith(
             compareByDescending<PairingMetadata> { it.lastUsedAt ?: 0L }
                 .thenBy { it.hostName.lowercase() },

@@ -1,4 +1,5 @@
 {
   "t": "evicted",
-  "reason": "takeover by another Client"
+  "reason": "takeover by another Client",
+  "reason_code": "takeover"
 }

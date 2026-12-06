@@ -43,9 +43,7 @@ sealed interface SessionState {
     data class Busy(
         val hostName: String,
         val reason: String,
-        val requesting: Boolean = false,
-        /** A previous request was denied (or rate-limited). */
-        val denied: Boolean = false,
+        val phase: TakeoverPhase = TakeoverPhase.IN_USE,
     ) : SessionState
 
     /**
@@ -57,6 +55,18 @@ sealed interface SessionState {
         val address: String,
         val fingerprint: Fingerprint,
     ) : SessionState
+}
+
+/** What the busy screen is doing, one explicit state instead of flag pairs. */
+enum class TakeoverPhase {
+    /** Another Session owns the Host; the user may ask to take over. */
+    IN_USE,
+
+    /** The request is waiting for the person at the Host window. */
+    REQUESTING,
+
+    /** The Host, the rate limit or the deadline refused the request. */
+    DENIED,
 }
 
 // The Client keeps several saved Hosts, auto-connects the selected one, and

@@ -10,12 +10,12 @@
 //! [`crate::net`] drives the handshake and the state, and the window in
 //! [`crate::ui`] resolves pending requests. Nothing here touches a socket.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use tokio::sync::{Notify, broadcast};
+use tokio::sync::{broadcast, watch};
 
 /// How far back takeover attempts count for the per-Pairing rate limit.
 pub const TAKEOVER_WINDOW: Duration = Duration::from_secs(60);
@@ -41,13 +41,26 @@ pub struct ActiveSession {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Admission {
     /// It owns the Host and must be released when its socket ends.
-    Admitted { session_id: u64 },
+    ///
+    /// `superseded` names a stale Session of the same Pairing that was evicted
+    /// by this reconnect; the caller waits for it to stop before it starts the
+    /// new worker, so the old queue cannot inject after the switch.
+    Admitted {
+        session_id: u64,
+        superseded: Option<u64>,
+    },
     /// Another Session is active; the Client is told why and may ask to take
     /// over.
-    Busy {
-        active_client: String,
-        reason: String,
-    },
+    Busy { reason: String },
+}
+
+/// Why a Session was evicted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvictionCode {
+    /// Another Client took over after the Host window allowed it.
+    Takeover,
+    /// The same Pairing reconnected and superseded its stale Session.
+    Reconnected,
 }
 
 /// The outcome of one `takeover{request:true}`.
@@ -82,7 +95,12 @@ pub struct TakeoverRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TakeoverDecision {
     /// The old Session must end with `reason` and this Session may start.
-    Allowed { session_id: u64, reason: String },
+    Allowed {
+        session_id: u64,
+        reason: String,
+        /// The Session that must stop before the requester may inject.
+        evicted_session_id: u64,
+    },
     /// The old Session stays; the requester is told `reason`.
     Denied { reason: String },
 }
@@ -94,6 +112,8 @@ pub struct Eviction {
     pub session_id: u64,
     /// Why, shown to the evicted Client and in the Host log.
     pub reason: String,
+    /// A stable code for the Client and tests.
+    pub code: EvictionCode,
 }
 
 #[derive(Debug)]
@@ -113,13 +133,18 @@ struct State {
     active: Option<ActiveSession>,
     pending: Option<PendingTakeover>,
     decisions: HashMap<String, TakeoverDecision>,
+    /// Sessions whose teardown has completed. A takeover waits for the
+    /// evicted Session to appear here before the new owner starts.
+    stopped: HashSet<u64>,
     attempts: HashMap<String, Attempts>,
 }
 
 /// The Host's one-Session policy and takeover arbitration.
 pub struct Arbiter {
     state: Mutex<State>,
-    decided: Notify,
+    /// A version counter, not a one-shot notification: a decision posted while
+    /// no waiter is registered is still observed on the next `changed()`.
+    decided: watch::Sender<u64>,
     evictions: broadcast::Sender<Eviction>,
 }
 
@@ -144,24 +169,39 @@ impl Arbiter {
     /// An arbiter with no Session and no pending request.
     pub fn new() -> Self {
         let (evictions, _) = broadcast::channel(16);
+        let (decided, _) = watch::channel(0u64);
         Self {
             state: Mutex::new(State::default()),
-            decided: Notify::new(),
+            decided,
             evictions,
         }
     }
 
     /// Admit a connection that already proved its Pairing secret.
+    ///
+    /// A reconnect from the same Pairing is the same Client coming back: its
+    /// stale Session (still alive until the silence timeout) is superseded
+    /// instead of being reported as a second Client. A different Pairing stays
+    /// on the busy/takeover path.
     pub fn admit(&self, pairing_id: &str, client_name: &str) -> Admission {
         let mut state = self.lock();
-        if let Some(active) = &state.active {
-            return Admission::Busy {
-                active_client: active.client_name.clone(),
-                reason: format!(
-                    "the Host already has an active Session from {}",
-                    active.client_name
-                ),
-            };
+        let mut superseded = None;
+        let mut eviction = None;
+        if let Some(active) = state.active.clone() {
+            if active.pairing_id != pairing_id {
+                return Admission::Busy {
+                    reason: format!(
+                        "the Host already has an active Session from {}",
+                        active.client_name
+                    ),
+                };
+            }
+            superseded = Some(active.id);
+            eviction = Some(Eviction {
+                session_id: active.id,
+                reason: format!("reconnected from the same Pairing ({client_name})"),
+                code: EvictionCode::Reconnected,
+            });
         }
         state.next_session += 1;
         let session_id = state.next_session;
@@ -170,7 +210,27 @@ impl Arbiter {
             pairing_id: pairing_id.to_owned(),
             client_name: client_name.to_owned(),
         });
-        Admission::Admitted { session_id }
+        if superseded.is_some()
+            && let Some(pending) = state.pending.take()
+        {
+            // A takeover request aimed at the stale Session is no longer a
+            // meaningful question once its own Pairing came back.
+            self.settle(
+                &mut state,
+                &pending.request.id,
+                TakeoverDecision::Denied {
+                    reason: "the Host reconnected with the same Pairing".to_owned(),
+                },
+            );
+        }
+        drop(state);
+        if let Some(eviction) = eviction {
+            let _ = self.evictions.send(eviction);
+        }
+        Admission::Admitted {
+            session_id,
+            superseded,
+        }
     }
 
     /// The Session that currently owns the Host, if any.
@@ -238,7 +298,7 @@ impl Arbiter {
             request: request.clone(),
             expires_at,
         });
-        self.decided.notify_waiters();
+        self.wake();
         RequestOutcome::Pending {
             request_id: request.id,
             expires_at,
@@ -254,7 +314,7 @@ impl Arbiter {
     }
 
     /// Allow a waiting request: the old Session is evicted and the requester
-    /// becomes the active Session.
+    /// becomes the active Session once it consumes the decision.
     pub fn allow(&self, request_id: &str) -> Result<TakeoverDecision, String> {
         let mut state = self.lock();
         let Some(pending) = state.pending.take() else {
@@ -268,10 +328,7 @@ impl Arbiter {
             let decision = TakeoverDecision::Denied {
                 reason: "the Host is no longer busy".to_owned(),
             };
-            state
-                .decisions
-                .insert(request_id.to_owned(), decision.clone());
-            self.decided.notify_waiters();
+            self.settle(&mut state, request_id, decision.clone());
             return Ok(decision);
         };
 
@@ -286,16 +343,15 @@ impl Arbiter {
         let decision = TakeoverDecision::Allowed {
             session_id,
             reason: reason.clone(),
+            evicted_session_id: old.id,
         };
-        state
-            .decisions
-            .insert(request_id.to_owned(), decision.clone());
+        self.settle(&mut state, request_id, decision.clone());
         drop(state);
         let _ = self.evictions.send(Eviction {
             session_id: old.id,
             reason,
+            code: EvictionCode::Takeover,
         });
-        self.decided.notify_waiters();
         Ok(decision)
     }
 
@@ -314,13 +370,13 @@ impl Arbiter {
         } else {
             reason.trim()
         };
-        state.decisions.insert(
-            request_id.to_owned(),
+        self.settle(
+            &mut state,
+            request_id,
             TakeoverDecision::Denied {
                 reason: reason.to_owned(),
             },
         );
-        self.decided.notify_waiters();
         true
     }
 
@@ -334,23 +390,49 @@ impl Arbiter {
             state.pending = Some(pending);
             return;
         }
-        state.decisions.insert(
-            request_id.to_owned(),
+        self.settle(
+            &mut state,
+            request_id,
             TakeoverDecision::Denied {
                 reason: reason.to_owned(),
             },
         );
-        self.decided.notify_waiters();
     }
 
     /// Wait for Allow/Deny. The caller applies its own deadline.
+    ///
+    /// The watch subscription is created before the decisions map is checked,
+    /// so a decision posted in that gap bumps the version the receiver will
+    /// observe; it cannot be stranded by a call to `notify_waiters` that found
+    /// no registered waiter.
     pub async fn wait_for_decision(&self, request_id: &str) -> TakeoverDecision {
+        let mut changed = self.decided.subscribe();
         loop {
-            let decision = self.lock().decisions.remove(request_id);
-            if let Some(decision) = decision {
+            if let Some(decision) = self.lock().decisions.remove(request_id) {
                 return decision;
             }
-            self.decided.notified().await;
+            if changed.changed().await.is_err() {
+                return TakeoverDecision::Denied {
+                    reason: "the Host is shutting down".to_owned(),
+                };
+            }
+        }
+    }
+
+    /// Wait until the Session with `session_id` has fully torn down.
+    ///
+    /// Used before a takeover admits the new owner: the evicted connection
+    /// discards its pending Commands and releases held input, then calls
+    /// [`Arbiter::release`], which publishes the id here.
+    pub async fn wait_until_stopped(&self, session_id: u64) {
+        let mut changed = self.decided.subscribe();
+        loop {
+            if self.lock().stopped.contains(&session_id) {
+                return;
+            }
+            if changed.changed().await.is_err() {
+                return;
+            }
         }
     }
 
@@ -358,29 +440,83 @@ impl Arbiter {
     /// denied rather than silently admitted.
     pub fn release(&self, session_id: u64) {
         let mut state = self.lock();
+        state.stopped.insert(session_id);
         if !state
             .active
             .as_ref()
             .is_some_and(|active| active.id == session_id)
         {
+            self.wake();
             return;
         }
         state.active = None;
-        let Some(pending) = state.pending.take() else {
-            return;
-        };
-        state.decisions.insert(
-            pending.request.id,
-            TakeoverDecision::Denied {
-                reason: "the Host is no longer busy".to_owned(),
-            },
-        );
-        self.decided.notify_waiters();
+        let pending = state.pending.take();
+        if let Some(pending) = pending {
+            self.settle(
+                &mut state,
+                &pending.request.id,
+                TakeoverDecision::Denied {
+                    reason: "the Host is no longer busy".to_owned(),
+                },
+            );
+        } else {
+            self.wake();
+        }
+    }
+
+    /// The requester vanished without consuming its decision.
+    ///
+    /// If the window had already allowed the request, the granted Session is
+    /// released here; otherwise the waiting prompt is withdrawn. Either way no
+    /// grant is left owning the Host with no connection behind it.
+    pub fn cancel_wait(&self, request_id: &str) {
+        let mut state = self.lock();
+        if state
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.request.id == request_id)
+        {
+            state.pending = None;
+        }
+        if let Some(TakeoverDecision::Allowed { session_id, .. }) =
+            state.decisions.remove(request_id)
+            && state
+                .active
+                .as_ref()
+                .is_some_and(|active| active.id == session_id)
+        {
+            state.active = None;
+            state.stopped.insert(session_id);
+            if let Some(pending) = state.pending.take() {
+                self.settle(
+                    &mut state,
+                    &pending.request.id,
+                    TakeoverDecision::Denied {
+                        reason: "the Host is no longer busy".to_owned(),
+                    },
+                );
+            }
+        }
+        self.wake();
     }
 
     /// Subscribe to targeted eviction notices.
     pub fn subscribe_evictions(&self) -> broadcast::Receiver<Eviction> {
         self.evictions.subscribe()
+    }
+
+    /// Record one request's decision and wake every waiter.
+    ///
+    /// Callers hold the state lock so the decision and the wake cannot be
+    /// reordered with the request lifecycle.
+    fn settle(&self, state: &mut State, request_id: &str, decision: TakeoverDecision) {
+        state.decisions.insert(request_id.to_owned(), decision);
+        self.wake();
+    }
+
+    fn wake(&self) {
+        self.decided
+            .send_modify(|version| *version = version.wrapping_add(1));
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -398,7 +534,7 @@ mod tests {
 
     fn admitted(arbiter: &Arbiter, pairing: &str, name: &str) -> u64 {
         match arbiter.admit(pairing, name) {
-            Admission::Admitted { session_id } => session_id,
+            Admission::Admitted { session_id, .. } => session_id,
             other => panic!("expected admission, got {other:?}"),
         }
     }
@@ -436,15 +572,40 @@ mod tests {
         admitted(&arbiter, "pair-1", "Phone A");
 
         match arbiter.admit("pair-2", "Phone B") {
-            Admission::Busy {
-                active_client,
-                reason,
-            } => {
-                assert_eq!(active_client, "Phone A");
+            Admission::Busy { reason } => {
                 assert!(reason.contains("Phone A"), "{reason}");
             }
             other => panic!("expected busy, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_reconnect_from_the_same_pairing_supersedes_its_stale_session() {
+        let arbiter = Arbiter::new();
+        let old = admitted(&arbiter, "pair-1", "Phone A");
+        let mut evictions = arbiter.subscribe_evictions();
+
+        let Admission::Admitted {
+            session_id,
+            superseded,
+        } = arbiter.admit("pair-1", "Phone A")
+        else {
+            panic!("the same Pairing reconnects");
+        };
+
+        assert_ne!(session_id, old);
+        assert_eq!(superseded, Some(old));
+        assert!(arbiter.is_active(session_id));
+        assert!(!arbiter.is_active(old));
+        let eviction = evictions.try_recv().expect("the stale Session is told");
+        assert_eq!(eviction.session_id, old);
+        assert_eq!(eviction.code, EvictionCode::Reconnected);
+
+        // A different Pairing still takes the busy/takeover path.
+        assert!(matches!(
+            arbiter.admit("pair-2", "Phone B"),
+            Admission::Busy { .. }
+        ));
     }
 
     #[test]
@@ -457,10 +618,16 @@ mod tests {
 
         let decision = arbiter.allow(&request_id).expect("allow");
 
-        let TakeoverDecision::Allowed { session_id, reason } = decision else {
+        let TakeoverDecision::Allowed {
+            session_id,
+            reason,
+            evicted_session_id,
+        } = decision
+        else {
             panic!("expected an allowance");
         };
         assert_eq!(reason, "taken over by Phone B");
+        assert_eq!(evicted_session_id, old);
         assert_ne!(session_id, old);
         assert_eq!(
             arbiter.active().map(|active| active.client_name),
@@ -474,6 +641,7 @@ mod tests {
             Eviction {
                 session_id: old,
                 reason: "taken over by Phone B".to_owned(),
+                code: EvictionCode::Takeover,
             }
         );
     }
@@ -655,6 +823,108 @@ mod tests {
             RequestOutcome::Denied { reason } => assert!(reason.contains("no longer busy")),
             other => panic!("expected a denial, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_granted_requester_that_vanishes_releases_the_host() {
+        let arbiter = Arbiter::new();
+        admitted(&arbiter, "pair-1", "Phone A");
+        let (request_id, _) = request(&arbiter, Instant::now());
+        let TakeoverDecision::Allowed { session_id, .. } =
+            arbiter.allow(&request_id).expect("allow")
+        else {
+            panic!("expected an allowance");
+        };
+        assert!(arbiter.is_active(session_id));
+
+        // The requester's socket closed before it consumed the decision.
+        arbiter.cancel_wait(&request_id);
+
+        assert!(
+            arbiter.active().is_none(),
+            "a granted-but-unconsumed Session must not own the Host"
+        );
+        assert!(
+            matches!(
+                arbiter.admit("pair-3", "Phone C"),
+                Admission::Admitted { .. }
+            ),
+            "the Host is free for the next Client"
+        );
+    }
+
+    #[test]
+    fn a_decision_posted_before_the_waiter_awaits_is_observed() {
+        let arbiter = Arbiter::new();
+        admitted(&arbiter, "pair-1", "Phone A");
+        let (request_id, _) = request(&arbiter, Instant::now());
+        // Posted while no waiter is registered at all.
+        arbiter.deny(&request_id, "the owner said no");
+
+        let decision = futures_block_on(arbiter.wait_for_decision(&request_id));
+
+        assert_eq!(
+            decision,
+            TakeoverDecision::Denied {
+                reason: "the owner said no".to_owned()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_waiter_is_woken_by_a_decision_posted_after_it_starts() {
+        use std::sync::Arc;
+
+        let arbiter = Arc::new(Arbiter::new());
+        admitted(&arbiter, "pair-1", "Phone A");
+        let (request_id, _) = request(&arbiter, Instant::now());
+        let waiter = {
+            let arbiter = Arc::clone(&arbiter);
+            let request_id = request_id.clone();
+            tokio::spawn(async move { arbiter.wait_for_decision(&request_id).await })
+        };
+        tokio::task::yield_now().await;
+
+        arbiter.deny(&request_id, "not now");
+
+        let decision = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("the waiter is woken")
+            .expect("the waiter task does not panic");
+        assert_eq!(
+            decision,
+            TakeoverDecision::Denied {
+                reason: "not now".to_owned()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_takeover_waits_for_the_evicted_session_to_stop() {
+        use std::sync::Arc;
+
+        let arbiter = Arc::new(Arbiter::new());
+        let old = admitted(&arbiter, "pair-1", "Phone A");
+        let (request_id, _) = request(&arbiter, Instant::now());
+        let TakeoverDecision::Allowed {
+            evicted_session_id, ..
+        } = arbiter.allow(&request_id).expect("allow")
+        else {
+            panic!("expected an allowance");
+        };
+        assert_eq!(evicted_session_id, old);
+        let waiter = {
+            let arbiter = Arc::clone(&arbiter);
+            tokio::spawn(async move { arbiter.wait_until_stopped(old).await })
+        };
+        tokio::task::yield_now().await;
+
+        arbiter.release(old);
+
+        tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("release wakes the takeover waiter")
+            .expect("the waiter task does not panic");
     }
 
     fn futures_block_on<F: std::future::Future>(future: F) -> F::Output {

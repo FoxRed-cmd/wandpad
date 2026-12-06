@@ -4,9 +4,10 @@
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
-use wandpad::proto::{self, Message};
+use wandpad::input::Command;
+use wandpad::proto::{self, BusyReason, EvictionReason, Message};
 use wandpad::session::SessionConfig;
 
 use crate::common::{RunningHost, Ws};
@@ -246,6 +247,146 @@ async fn takeover_requests_are_rate_limited_per_pairing() {
     assert!(
         host.arbiter.pending().is_none(),
         "a rate-limited request never reaches the window"
+    );
+
+    drop(a);
+    drop(b);
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn a_reconnect_from_the_same_pairing_supersedes_its_stale_session() {
+    let host = RunningHost::start("takeover-reconnect", config()).await;
+    let (a_id, a_secret) = common::issue_pairing_named(&host.pairing, "Phone A");
+    let (b_id, b_secret) = common::issue_pairing_named(&host.pairing, "Phone B");
+
+    // The phone that was live on `a` loses Wi-Fi only on its radio: the Host
+    // still sees the old socket, but the phone reconnects with the same
+    // Pairing before the 4 s silence timeout.
+    let mut a = host.connect().await;
+    auth_ok(login(&mut a, &a_id, &a_secret).await);
+
+    let mut a_again = host.connect().await;
+    auth_ok(login(&mut a_again, &a_id, &a_secret).await);
+
+    let evicted = next_message(&mut a)
+        .await
+        .expect("the stale socket is told");
+    let Message::Evicted(evicted) = evicted else {
+        panic!("expected evicted, got {evicted:?}");
+    };
+    assert_eq!(evicted.reason_code, EvictionReason::Reconnected);
+    assert!(evicted.reason.contains("reconnected"), "{}", evicted.reason);
+
+    send(&mut a_again, r#"{"t":"move","dx":3.0,"dy":0.0}"#).await;
+    assert!(
+        !host.wait_for_commands(1).await.is_empty(),
+        "the returning Session owns the Host"
+    );
+
+    // A different Pairing is still a second Client, not the same one.
+    let mut b = host.connect().await;
+    let Message::Busy(busy) = login(&mut b, &b_id, &b_secret).await else {
+        panic!("expected busy for the different Pairing");
+    };
+    assert_eq!(busy.reason_code, BusyReason::InUse);
+    assert!(busy.reason.contains("Phone A"), "{}", busy.reason);
+
+    drop(a);
+    drop(a_again);
+    drop(b);
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn an_evicted_session_discards_its_pre_allow_backlog() {
+    let host = RunningHost::start("takeover-discard", config()).await;
+    let (a_id, a_secret) = common::issue_pairing_named(&host.pairing, "Phone A");
+    let (b_id, b_secret) = common::issue_pairing_named(&host.pairing, "Phone B");
+
+    let mut a = host.connect().await;
+    auth_ok(login(&mut a, &a_id, &a_secret).await);
+
+    // Stop the worker on the first Command so the next one stays queued.
+    host.hold();
+    send(&mut a, r#"{"t":"key","code":30,"down":true}"#).await;
+    sleep(Duration::from_millis(100)).await;
+    send(&mut a, r#"{"t":"key","code":31,"down":true}"#).await;
+
+    let mut b = host.connect().await;
+    busy_reason(login(&mut b, &b_id, &b_secret).await);
+    send(&mut b, r#"{"t":"takeover","request":true}"#).await;
+    busy_reason(next_message(&mut b).await.expect("a waiting notice"));
+    let request = host.wait_for_takeover().await;
+    host.arbiter.allow(&request.id).expect("allow");
+
+    // The old socket is told, then its worker is stopped and its queue
+    // discarded while the requester waits for `release`.
+    let Message::Evicted(_) = next_message(&mut a).await.expect("evicted") else {
+        panic!("expected evicted");
+    };
+    sleep(Duration::from_millis(100)).await;
+    host.resume();
+
+    auth_ok(
+        next_message(&mut b)
+            .await
+            .expect("the requester is admitted after the old worker stops"),
+    );
+
+    let commands = host.commands();
+    assert!(
+        commands.contains(&Command::Key {
+            code: 30,
+            down: true
+        }),
+        "the in-flight pre-Allow Command still finished: {commands:?}"
+    );
+    assert!(
+        !commands.contains(&Command::Key {
+            code: 31,
+            down: true
+        }),
+        "a queued pre-Allow Command must be discarded at the switch: {commands:?}"
+    );
+
+    drop(a);
+    drop(b);
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn a_busy_client_cannot_send_an_oversized_frame() {
+    let host = RunningHost::start(
+        "takeover-size",
+        SessionConfig {
+            max_message_bytes: 256,
+            ..config()
+        },
+    )
+    .await;
+    let (a_id, a_secret) = common::issue_pairing_named(&host.pairing, "Phone A");
+    let (b_id, b_secret) = common::issue_pairing_named(&host.pairing, "Phone B");
+
+    let mut a = host.connect().await;
+    auth_ok(login(&mut a, &a_id, &a_secret).await);
+    let mut b = host.connect().await;
+    busy_reason(login(&mut b, &b_id, &b_secret).await);
+
+    let oversized = format!(
+        r#"{{"t":"ping","id":1,"ts":0,"pad":"{}"}}"#,
+        "x".repeat(400)
+    );
+    send(&mut b, &oversized).await;
+
+    let Message::Error(error) = next_message(&mut b).await.expect("an error") else {
+        panic!("expected an error for the oversized frame");
+    };
+    assert_eq!(error.code, proto::error_code::FRAME_TOO_LARGE);
+    assert_eq!(
+        next_message(&mut b).await,
+        None,
+        "the oversized frame closes the waiting socket"
     );
 
     drop(a);

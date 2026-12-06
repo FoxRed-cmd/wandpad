@@ -18,11 +18,18 @@ disappears clears its own prompt instead of leaving a ghost. When the active
 Session ends while a request waits, the request is denied with "the Host is no
 longer busy" rather than admitted without a decision.
 
+A reconnect that proves the same Pairing secret is not a second Client: the
+Host supersedes its own stale Session (which may still be alive until the
+silence timeout) and admits the return. Only a different Pairing reaches
+`busy`, so a temporary Wi-Fi loss cannot strand the owner on a takeover prompt.
+
 On the Client, auto-connect uses exponential backoff from 0.5 s to a 5 s
 ceiling for transient network failures, so a temporary Wi-Fi loss retries
 spaced out. User Disconnect, a rejected Pairing, a busy Host and an eviction
 stop automatic retries; an evicted Client shows the reason and lets the user
-ask again. This avoids racing the Client that just won the Host.
+ask again. This avoids racing the Client that just won the Host. The `busy` and
+`evicted` messages carry a typed `reason_code`; the Client never parses the
+display text to decide whether a request is waiting or denied.
 
 **Considered options**: evicting the old Session as soon as a second secret
 arrives (steals control silently); a Host-side auto-evict after a timeout

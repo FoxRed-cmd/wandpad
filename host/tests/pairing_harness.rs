@@ -294,21 +294,23 @@ async fn authenticate_expecting_failure(socket: &mut Ws, pairing_id: &str, secre
 async fn a_second_paired_client_is_told_the_host_is_busy() {
     let host = start().await;
     let (pairing_id, secret) = issue_pairing(&host.pairing);
+    let (second_id, second_secret) = common::issue_pairing_named(&host.pairing, "second-client");
 
     let mut first = host.connect().await;
     authenticate(&mut first, &pairing_id, &secret).await;
 
     let mut second = host.connect().await;
     let challenge = greet(&mut second).await;
-    let mac = mac_hex(&secret, &challenge.nonce);
+    let mac = mac_hex(&second_secret, &challenge.nonce);
     send(
         &mut second,
-        &format!(r#"{{"t":"auth","pairing_id":"{pairing_id}","mac":"{mac}"}}"#),
+        &format!(r#"{{"t":"auth","pairing_id":"{second_id}","mac":"{mac}"}}"#),
     )
     .await;
     let Some(Message::Busy(busy)) = next_message(&mut second).await else {
         panic!("busy");
     };
+    assert_eq!(busy.reason_code, proto::BusyReason::InUse);
     assert!(busy.reason.contains("active Session"));
     // The socket stays open so the Client can ask for a confirmed takeover.
     send(&mut second, r#"{"t":"ping","id":1,"ts":0}"#).await;

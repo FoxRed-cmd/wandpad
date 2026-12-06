@@ -24,13 +24,22 @@ with the backend, so a Client that does not see `keyboard` keeps pinch disabled
 rather than sending keys a mouse-only backend will reject.
 
 One Session owns a Host at a time. A second Client that completes the HMAC
-proof receives `busy{reason}` naming the active Client and the socket stays
-open; `takeover{request:true}` asks the person at the Host window to confirm.
-An Allow ends the old Session with `evicted{reason}` (for example
+proof receives `busy{reason, reason_code}` naming the active Client and the
+socket stays open; `takeover{request:true}` asks the person at the Host window
+to confirm. `reason` is display text; `reason_code` is the stable contract:
+`in_use` (another Session owns the Host), `waiting` (a request is waiting for
+the window) or `denied` (the window, the rate limit or the deadline refused
+it). A reconnect from the same Pairing supersedes its own stale Session instead
+of being treated as a second Client.
+
+An Allow ends the old Session with `evicted{reason, reason_code}` (for example
 `taken over by Pixel`) and only then sends `auth_ok` to the requester; a Deny
-leaves the old Session untouched and answers the requester with another
-`busy{reason}` before closing. Requests are rate-limited per Pairing, and the
-HMAC proof is still required before any of this: takeover cannot bypass it.
+leaves the old Session untouched and answers the requester with
+`busy{reason, reason_code: "denied"}` before closing. `reason_code` is
+`takeover` for a confirmed takeover and `reconnected` when the same Pairing
+came back and replaced its stale Session. Requests are rate-limited per
+Pairing, and the HMAC proof is still required before any of this: takeover
+cannot bypass it.
 
 `text_full` is the Host's live full-text capability. `hello_ok` reads it when
 the frame is sent; while a Session is attached the Host also pushes

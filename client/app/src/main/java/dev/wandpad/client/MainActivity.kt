@@ -85,8 +85,10 @@ import dev.wandpad.client.session.hostAge
 import dev.wandpad.client.session.PairingLinkResult
 import dev.wandpad.client.session.PairingRequest
 import dev.wandpad.client.session.PairingStore
+import dev.wandpad.client.session.SessionEnd
 import dev.wandpad.client.session.SessionService
 import dev.wandpad.client.session.SessionState
+import dev.wandpad.client.session.TakeoverPhase
 import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
@@ -334,6 +336,37 @@ fun SessionScreen(
         }
     }
 
+    // One description of the saved-Hosts surface, shared by the Connected,
+    // Busy and Disconnected states instead of three near-identical calls.
+    val hostsActions = HostsScreenActions(
+        onScan = onScan,
+        onManualPair = onManualPair,
+        onSelect = { id ->
+            showHosts = false
+            onSelectHost(id)
+        },
+        onForget = onForgetHost,
+        onReconnect = onReconnect,
+    )
+    val hostsView: @Composable (
+        isConnected: Boolean,
+        message: String?,
+        canReconnect: Boolean,
+        onBack: (() -> Unit)?,
+    ) -> Unit = { isConnected, message, canReconnect, onBack ->
+        HostsScreen(
+            state = HostsScreenState(
+                hosts = hosts,
+                currentId = currentId,
+                isConnected = isConnected,
+                pairingMessage = pairingMessage,
+                message = message,
+                canReconnect = canReconnect,
+            ),
+            actions = hostsActions.copy(onBack = onBack),
+        )
+    }
+
     // The callback reads the latest binder so a reconnection does not leave the
     // controller attached to a dead service.
     val currentBinder by rememberUpdatedState(binder)
@@ -392,20 +425,7 @@ fun SessionScreen(
         }
         when (state) {
             is SessionState.Connected -> if (showHosts) {
-                HostsScreen(
-                    hosts = hosts,
-                    currentId = currentId,
-                    isConnected = true,
-                    pairingMessage = pairingMessage,
-                    onScan = onScan,
-                    onManualPair = onManualPair,
-                    onSelect = {
-                        showHosts = false
-                        onSelectHost(it)
-                    },
-                    onForget = onForgetHost,
-                    onBack = { showHosts = false },
-                )
+                hostsView(true, null, false, { showHosts = false })
             } else {
                 val keyboardAvailable = Capability.KEYBOARD in state.capabilities
                 if (keyboardAvailable) {
@@ -472,20 +492,7 @@ fun SessionScreen(
             }
 
             is SessionState.Busy -> if (showHosts) {
-                HostsScreen(
-                    hosts = hosts,
-                    currentId = currentId,
-                    isConnected = false,
-                    pairingMessage = pairingMessage,
-                    onScan = onScan,
-                    onManualPair = onManualPair,
-                    onSelect = {
-                        showHosts = false
-                        onSelectHost(it)
-                    },
-                    onForget = onForgetHost,
-                    onBack = { showHosts = false },
-                )
+                hostsView(false, null, false, { showHosts = false })
             } else {
                 Centered {
                     Text(
@@ -498,7 +505,7 @@ fun SessionScreen(
                         style = MaterialTheme.typography.bodyMedium,
                         textAlign = TextAlign.Center,
                     )
-                    if (state.denied) {
+                    if (state.phase == TakeoverPhase.DENIED) {
                         Text(
                             text = stringResource(R.string.session_busy_denied),
                             color = MaterialTheme.colorScheme.error,
@@ -506,13 +513,14 @@ fun SessionScreen(
                             textAlign = TextAlign.Center,
                         )
                     }
-                    if (state.requesting) {
+                    if (state.phase == TakeoverPhase.REQUESTING) {
                         CircularProgressIndicator()
                         Text(
                             text = stringResource(R.string.session_busy_requesting),
                             style = MaterialTheme.typography.bodySmall,
                         )
                     } else {
+                        // IN_USE and DENIED both allow another attempt.
                         Button(onClick = { binder?.requestTakeover() }) {
                             Text(stringResource(R.string.session_busy_request))
                         }
@@ -523,18 +531,11 @@ fun SessionScreen(
                 }
             }
 
-            is SessionState.Disconnected -> HostsScreen(
-                hosts = hosts,
-                currentId = currentId,
-                isConnected = false,
-                message = state.message,
-                canReconnect = hasPaired && state.end != dev.wandpad.client.session.SessionEnd.REJECTED,
-                pairingMessage = pairingMessage,
-                onScan = onScan,
-                onManualPair = onManualPair,
-                onReconnect = onReconnect,
-                onSelect = onSelectHost,
-                onForget = onForgetHost,
+            is SessionState.Disconnected -> hostsView(
+                false,
+                state.message,
+                hasPaired && state.end != SessionEnd.REJECTED,
+                null,
             )
 
             is SessionState.ConfirmIdentity -> Centered {
@@ -568,6 +569,26 @@ fun SessionScreen(
     }
 }
 
+/** Everything the Hosts screen displays. */
+private data class HostsScreenState(
+    val hosts: List<PairingMetadata>,
+    val currentId: String?,
+    val isConnected: Boolean,
+    val pairingMessage: String?,
+    val message: String? = null,
+    val canReconnect: Boolean = false,
+)
+
+/** Everything the Hosts screen can ask the Activity to do. */
+private data class HostsScreenActions(
+    val onScan: () -> Unit,
+    val onManualPair: (String, String) -> Boolean,
+    val onSelect: (String) -> Unit,
+    val onForget: (String) -> Unit,
+    val onReconnect: () -> Unit = {},
+    val onBack: (() -> Unit)? = null,
+)
+
 /**
  * The Hosts screen: saved Pairings, last-seen state, capabilities, switch and
  * forget. Adding a Host is the same QR/manual pairing flow as #8; a successful
@@ -575,19 +596,22 @@ fun SessionScreen(
  */
 @Composable
 private fun HostsScreen(
-    hosts: List<PairingMetadata>,
-    currentId: String?,
-    isConnected: Boolean,
-    pairingMessage: String?,
-    onScan: () -> Unit,
-    onManualPair: (String, String) -> Boolean,
-    onSelect: (String) -> Unit,
-    onForget: (String) -> Unit,
-    message: String? = null,
-    canReconnect: Boolean = false,
-    onReconnect: () -> Unit = {},
-    onBack: (() -> Unit)? = null,
+    state: HostsScreenState,
+    actions: HostsScreenActions,
 ) {
+    val hosts = state.hosts
+    val currentId = state.currentId
+    val isConnected = state.isConnected
+    val pairingMessage = state.pairingMessage
+    val message = state.message
+    val canReconnect = state.canReconnect
+    val onScan = actions.onScan
+    val onManualPair = actions.onManualPair
+    val onSelect = actions.onSelect
+    val onForget = actions.onForget
+    val onReconnect = actions.onReconnect
+    val onBack = actions.onBack
+
     val now = System.currentTimeMillis()
     Column(
         modifier = Modifier

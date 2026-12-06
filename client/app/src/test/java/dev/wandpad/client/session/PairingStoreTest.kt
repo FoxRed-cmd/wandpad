@@ -115,6 +115,23 @@ class PairingStoreTest {
     }
 
     @Test
+    fun listingSavedHostsDoesNotReadTheKeystoreSecret() = runBlocking {
+        val secrets = MapSecretStore()
+        val store = PairingStore(MapMetadataStorage(), secrets)
+        store.save(metadata("one"), ByteArray(PairingStore.SECRET_BYTES))
+        store.save(metadata("two"), ByteArray(PairingStore.SECRET_BYTES))
+        secrets.reads = 0
+
+        assertEquals(2, store.list().size)
+
+        assertEquals(
+            "list() must use metadata() only; the secret is read for HMAC auth",
+            0,
+            secrets.reads,
+        )
+    }
+
+    @Test
     fun savedHostsListShowsEveryPairingMostRecentlyUsedFirst() = runBlocking {
         val store = PairingStore(MapMetadataStorage(), MapSecretStore())
         store.save(metadata("one"), ByteArray(PairingStore.SECRET_BYTES))
@@ -175,12 +192,16 @@ private class MapMetadataStorage : PairingMetadataStorage {
 
 private class MapSecretStore : SecretStore {
     val values = mutableMapOf<String, ByteArray>()
+    var reads = 0
 
     override fun put(handle: String, secret: ByteArray) {
         values[handle] = secret.copyOf()
     }
 
-    override fun get(handle: String): ByteArray? = values[handle]?.copyOf()
+    override fun get(handle: String): ByteArray? {
+        reads += 1
+        return values[handle]?.copyOf()
+    }
 
     override fun remove(handle: String) {
         values.remove(handle)

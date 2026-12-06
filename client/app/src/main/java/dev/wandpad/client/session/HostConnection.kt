@@ -6,6 +6,7 @@ import dev.wandpad.client.protocol.Auth
 import dev.wandpad.client.protocol.AuthFail
 import dev.wandpad.client.protocol.AuthOk
 import dev.wandpad.client.protocol.Busy
+import dev.wandpad.client.protocol.BusyReason
 import dev.wandpad.client.protocol.Bye
 import dev.wandpad.client.protocol.Challenge
 import dev.wandpad.client.protocol.ErrorMessage
@@ -165,7 +166,7 @@ class HostConnection(
             SessionState.Busy(
                 hostName = hostName,
                 reason = lastBusyReason ?: "The Host is in use.",
-                requesting = true,
+                phase = TakeoverPhase.REQUESTING,
             ),
         )
         socket?.send(Protocol.encode(takeoverMessage()))
@@ -346,34 +347,24 @@ class HostConnection(
                 }
 
                 is Busy -> {
-                    // The first busy keeps the socket open so the user can ask
-                    // for a confirmed takeover. The Host's "waiting" reply
-                    // keeps that state; anything else after a request is the
-                    // window's denial or the rate limit.
-                    val wasRequesting = takeoverRequested
-                    val waiting = message.reason.contains("waiting", ignoreCase = true)
+                    // The typed code says whether the request is waiting,
+                    // denied or the Host is simply in use; the display text
+                    // is never parsed.
+                    val phase = when (message.reasonCode) {
+                        BusyReason.WAITING -> TakeoverPhase.REQUESTING
+                        BusyReason.DENIED -> TakeoverPhase.DENIED
+                        BusyReason.IN_USE -> TakeoverPhase.IN_USE
+                    }
                     lastBusyReason = message.reason
                     busy = true
-                    if (wasRequesting && waiting) {
-                        onState(
-                            SessionState.Busy(
-                                hostName = hostName,
-                                reason = message.reason,
-                                requesting = true,
-                            ),
-                        )
-                    } else if (wasRequesting) {
-                        takeoverRequested = false
-                        onState(
-                            SessionState.Busy(
-                                hostName = hostName,
-                                reason = message.reason,
-                                denied = true,
-                            ),
-                        )
-                    } else {
-                        onState(SessionState.Busy(hostName, message.reason))
-                    }
+                    takeoverRequested = phase == TakeoverPhase.REQUESTING
+                    onState(
+                        SessionState.Busy(
+                            hostName = hostName,
+                            reason = message.reason,
+                            phase = phase,
+                        ),
+                    )
                 }
 
                 is Pong -> onPong(message)
@@ -436,10 +427,7 @@ class HostConnection(
 
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
             if (webSocket === socket && busy) {
-                val message = lastBusyReason
-                    ?.let { "Takeover was not allowed: $it" }
-                    ?: "The Host is in use."
-                disconnect(message, SessionEnd.BUSY)
+                disconnect(busyEndMessage(), SessionEnd.BUSY)
                 return
             }
             if (webSocket === socket && (connected || connecting)) {
@@ -453,15 +441,25 @@ class HostConnection(
         }
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-            if (webSocket === socket && (connected || connecting)) {
+            // A failure while waiting on `busy` must end the takeover spinner:
+            // the socket that carried the request is gone. Do not leave the
+            // UI in "requesting" forever, and do not auto-retry.
+            if (webSocket === socket && (connected || connecting || busy)) {
                 if (t.isHostIdentityChanged()) {
                     disconnect(HOST_IDENTITY_CHANGED_MESSAGE, SessionEnd.REJECTED)
+                } else if (busy) {
+                    disconnect(busyEndMessage(), SessionEnd.BUSY)
                 } else {
                     disconnect(t.message ?: "connection failed", SessionEnd.TRANSIENT)
                 }
             }
         }
     }
+
+    private fun busyEndMessage(): String =
+        lastBusyReason
+            ?.let { "Takeover was not allowed: $it" }
+            ?: "The Host is in use."
 
     private companion object {
         const val HEARTBEAT_MS = 1_000L

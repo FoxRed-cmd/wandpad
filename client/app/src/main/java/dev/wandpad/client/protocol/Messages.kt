@@ -254,13 +254,42 @@ data class Takeover(
     override val type: String get() = serializer().descriptor.serialName
 }
 
+/** A stable code for why a Session was evicted; `reason` is display text. */
+@Serializable
+enum class EvictionReason {
+    /** Another Client took over after the Host window allowed it. */
+    @SerialName("takeover")
+    TAKEOVER,
+
+    /** The same Pairing reconnected and superseded its stale Session. */
+    @SerialName("reconnected")
+    RECONNECTED,
+}
+
 /** H→C: another Client took the Session over. */
 @Serializable
 @SerialName("evicted")
 data class Evicted(
     val reason: String,
+    @SerialName("reason_code") val reasonCode: EvictionReason,
 ) : Message() {
     override val type: String get() = serializer().descriptor.serialName
+}
+
+/** A stable code for a `busy` answer; `reason` is display text. */
+@Serializable
+enum class BusyReason {
+    /** Another Session owns the Host; a takeover may be requested. */
+    @SerialName("in_use")
+    IN_USE,
+
+    /** A takeover request is waiting for the Host window. */
+    @SerialName("waiting")
+    WAITING,
+
+    /** The request was denied, rate-limited or timed out. */
+    @SerialName("denied")
+    DENIED,
 }
 
 /** H→C: the Host already has a Session. */
@@ -268,6 +297,7 @@ data class Evicted(
 @SerialName("busy")
 data class Busy(
     val reason: String,
+    @SerialName("reason_code") val reasonCode: BusyReason,
 ) : Message() {
     override val type: String get() = serializer().descriptor.serialName
 }
