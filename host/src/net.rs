@@ -71,6 +71,11 @@ pub struct DisconnectHandle {
 }
 
 impl DisconnectHandle {
+    /// Use a disconnect channel created elsewhere (the test/CLI IPC path).
+    pub fn from_sender(signal: broadcast::Sender<()>) -> Self {
+        Self { signal }
+    }
+
     /// End every active Session.
     pub fn disconnect_all(&self) {
         let _ = self.signal.send(());
@@ -326,8 +331,8 @@ struct ActiveSession {
 }
 
 impl ActiveSession {
-    fn new(status: StatusHandle) -> Self {
-        status.session_started();
+    fn new(status: StatusHandle, event: crate::status::SessionEvent) -> Self {
+        status.session_started_with(event);
         Self { status }
     }
 }
@@ -511,8 +516,12 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, remote: IpAddr) {
                                         session_id = Some(admitted);
                                         evictions = Some(state.arbiter.subscribe_evictions());
                                         pairing_id = Some(id);
-                                        active_session =
-                                            Some(ActiveSession::new(state.status.clone()));
+                                        active_session = Some(ActiveSession::new(
+                                            state.status.clone(),
+                                            crate::status::SessionEvent::Started {
+                                                client_name: client_name.clone(),
+                                            },
+                                        ));
                                     }
                                     Admission::Busy { reason } => {
                                         send_message(
@@ -655,7 +664,12 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, remote: IpAddr) {
                         session_id = Some(admitted);
                         evictions = Some(state.arbiter.subscribe_evictions());
                         pairing_id = Some(waiting.pairing_id);
-                        active_session = Some(ActiveSession::new(state.status.clone()));
+                        active_session = Some(ActiveSession::new(
+                            state.status.clone(),
+                            crate::status::SessionEvent::Takeover {
+                                client_name: waiting.client_name.clone(),
+                            },
+                        ));
                         println!(
                             "wandpad: {} took over the Session ({reason})",
                             waiting.client_name

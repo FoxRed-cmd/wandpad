@@ -35,8 +35,8 @@ pub struct Config {
     pub host_layout: String,
     /// Start the Host with the login session.
     ///
-    /// Only the setting lives here for now; the HKCU/systemd wiring is a
-    /// separate slice (`#17`).
+    /// The Settings checkbox applies this to the real HKCU/systemd entry
+    /// immediately; this field remembers the choice.
     pub autostart: bool,
     /// Start with the window hidden while the listener keeps running.
     pub start_minimized: bool,
@@ -107,6 +107,22 @@ impl Config {
     }
 }
 
+/// The user's config root: `$XDG_CONFIG_HOME` or `~/.config` on Unix.
+///
+/// The Linux autostart unit lives under this root (`systemd/user`), not inside
+/// the Host's own `wandpad` directory.
+pub fn config_home() -> PathBuf {
+    if let Some(xdg) = env::var_os("XDG_CONFIG_HOME")
+        && !xdg.is_empty()
+    {
+        return PathBuf::from(xdg);
+    }
+
+    home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".config")
+}
+
 /// `$XDG_CONFIG_HOME/wandpad` or `%APPDATA%\Wandpad`.
 pub fn config_dir() -> PathBuf {
     if cfg!(windows)
@@ -116,16 +132,7 @@ pub fn config_dir() -> PathBuf {
         return PathBuf::from(appdata).join("Wandpad");
     }
 
-    if let Some(xdg) = env::var_os("XDG_CONFIG_HOME")
-        && !xdg.is_empty()
-    {
-        return PathBuf::from(xdg).join("wandpad");
-    }
-
-    home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".config")
-        .join("wandpad")
+    config_home().join("wandpad")
 }
 
 fn home_dir() -> Option<PathBuf> {

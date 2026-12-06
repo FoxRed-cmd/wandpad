@@ -13,11 +13,13 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
 
 use crate::arbiter::Arbiter;
+use crate::autostart;
 use crate::config::Config;
 use crate::input::Capabilities;
 use crate::net::DisconnectHandle;
@@ -136,12 +138,15 @@ pub struct Startup {
     pub port_override: Option<u16>,
     /// The full-text grant worker and its live state.
     pub text: TextController,
+    /// Whether this launch starts with the window visible.
+    pub start_visible: bool,
+    /// Shared with the notifier so a hidden Host can announce a Session.
+    pub window_visible: Arc<AtomicBool>,
 }
 
 /// Open the Host window and run until it is explicitly quit.
 pub fn run(startup: Startup) -> eframe::Result<()> {
-    let start_minimized = startup.config.start_minimized;
-    let visible = !start_minimized;
+    let visible = startup.start_visible;
     let control = Arc::clone(&startup.control);
 
     let options = eframe::NativeOptions {
@@ -171,6 +176,11 @@ pub fn run(startup: Startup) -> eframe::Result<()> {
 /// Persist only once an edit has settled, never on every frame of a drag.
 fn should_persist(changed: bool, settled: bool) -> bool {
     changed && settled
+}
+
+/// The executable an autostart entry points at: this running Host.
+fn autostart_executable() -> PathBuf {
+    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("wandpad"))
 }
 
 /// The one full-text action button, shared by the banner and Settings.
@@ -253,8 +263,10 @@ struct UiShell {
     about_open: bool,
     focus_pending: bool,
     settings_error: Option<String>,
+    autostart_error: Option<String>,
     pairing_error: Option<String>,
     takeover_error: Option<String>,
+    window_visible: Arc<AtomicBool>,
     pairing: Arc<PairingManager>,
     arbiter: Arc<Arbiter>,
     capabilities: Capabilities,
@@ -277,8 +289,10 @@ impl UiShell {
             about_open: false,
             focus_pending: false,
             settings_error: None,
+            autostart_error: None,
             pairing_error: None,
             takeover_error: None,
+            window_visible: startup.window_visible,
             pairing: startup.pairing,
             arbiter: startup.arbiter,
             capabilities: startup.capabilities,
@@ -309,18 +323,28 @@ impl UiShell {
     }
 
     fn show(&self, ctx: &egui::Context) {
+        self.window_visible.store(true, Ordering::SeqCst);
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.request_repaint();
     }
 
     fn handle_control(&mut self) -> bool {
+        let mut changed = false;
+        if self.control.take_quit_request() {
+            self.model.quit();
+            changed = true;
+        }
+        if self.control.take_pair_request() {
+            self.page = Page::Pair;
+            self.model.show();
+            changed = true;
+        }
         if self.control.take_show_request() {
             self.model.show();
             eprintln!("wandpad: showing the window after a second launch");
-            true
-        } else {
-            false
+            changed = true;
         }
+        changed
     }
 
     fn header(&mut self, ui: &mut egui::Ui) {
@@ -649,13 +673,35 @@ impl UiShell {
         // A layout click is a discrete commit, unlike a drag in progress.
         settled |= self.config.host_layout != before.host_layout;
 
-        settled |= ui
+        if ui
             .checkbox(
                 &mut self.config.autostart,
                 "Start Wandpad with the login session",
             )
-            .changed();
-        ui.label("Autostart wiring arrives in #17; the setting is remembered now.");
+            .changed()
+        {
+            // The checkbox is the consent: install or remove the real entry
+            // now, not on the next launch. A failure reverts the toggle so the
+            // window never claims a state the system does not have.
+            match autostart::set_enabled(self.config.autostart, &autostart_executable()) {
+                Ok(()) => {
+                    self.autostart_error = None;
+                    settled = true;
+                }
+                Err(error) => {
+                    self.config.autostart = !self.config.autostart;
+                    self.autostart_error = Some(error);
+                }
+            }
+        }
+        if let Some(error) = &self.autostart_error {
+            ui.colored_label(
+                egui::Color32::LIGHT_RED,
+                format!("Could not change autostart: {error}"),
+            );
+        } else {
+            ui.label("Starts minimized at login; takes effect on the next login.");
+        }
         settled |= ui
             .checkbox(&mut self.config.start_minimized, "Start minimized")
             .changed();
@@ -752,8 +798,12 @@ impl UiShell {
 impl eframe::App for UiShell {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.handle_control() {
-            self.focus_pending = true;
-            self.show(ctx);
+            if self.model.quit_requested() {
+                ctx.request_repaint();
+            } else {
+                self.focus_pending = true;
+                self.show(ctx);
+            }
         }
         if self.model.visible() {
             ctx.request_repaint_after(Duration::from_millis(500));
@@ -773,6 +823,7 @@ impl eframe::App for UiShell {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             self.model.hide();
+            self.window_visible.store(false, Ordering::SeqCst);
             return;
         }
         if self.focus_pending {
@@ -886,6 +937,22 @@ mod tests {
         let model = ShellModel::new(false);
         assert!(!model.visible());
         assert!(!model.quit_requested());
+    }
+
+    #[test]
+    fn a_tray_quit_request_stops_a_hidden_window() {
+        // Mirrors `UiShell::logic`: the tray writes the same Control the
+        // socket uses, and the window consumes it once.
+        let control = Control::new();
+        let mut model = ShellModel::new(false);
+        control.request_quit();
+
+        if control.take_quit_request() {
+            model.quit();
+        }
+
+        assert!(model.quit_requested(), "tray Quit stops the process");
+        assert!(!control.take_quit_request(), "the request is consumed once");
     }
 
     #[test]

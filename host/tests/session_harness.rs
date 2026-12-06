@@ -2,6 +2,7 @@
 //! in-process Host with the fake Input backend. Linux and Windows CI run the
 //! same code.
 
+use std::process::Command as ProcessCommand;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -10,6 +11,7 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use wandpad::input::{Capabilities, Command, InputBackend, InputError, InputResult};
 use wandpad::proto::{self, MediaAction, Message, MouseButton};
 use wandpad::session::SessionConfig;
+use wandpad::single_instance::{Control, IpcServer, TEST_SOCKET_NAME_ENV, socket_name};
 use wandpad::status::TextFull;
 use wandpad::text::TextState;
 
@@ -836,6 +838,55 @@ async fn the_host_disconnect_button_ends_the_session_and_releases_input() {
         "held input is released before the Session ends"
     );
 
+    drop(socket);
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn the_cli_disconnect_command_ends_the_session_and_releases_input() {
+    let host = RunningHost::start_paired("session-harness", config()).await;
+    let mut socket = host.connect().await;
+    host.login(&mut socket).await;
+
+    send(&mut socket, r#"{"t":"key","code":30,"down":true}"#).await;
+    host.wait_for_commands(1).await;
+
+    let name = format!("{}-cli-disconnect-{}", socket_name(), std::process::id());
+    let server = IpcServer::start_with_disconnect(
+        &name,
+        host.status.clone(),
+        Control::new(),
+        host.disconnects.clone(),
+    )
+    .expect("start the CLI channel");
+    let child_name = name.clone();
+    let output = tokio::task::spawn_blocking(move || {
+        ProcessCommand::new(env!("CARGO_BIN_EXE_wandpad"))
+            .arg("disconnect")
+            .env(TEST_SOCKET_NAME_ENV, &child_name)
+            .output()
+    })
+    .await
+    .expect("run the CLI on a thread")
+    .expect("run wandpad disconnect");
+
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "disconnected"
+    );
+    assert_eq!(expect_close(&mut socket).await, Some(1000));
+    let commands = host.wait_for_commands(2).await;
+    assert_eq!(
+        commands.last(),
+        Some(&Command::Key {
+            code: 30,
+            down: false
+        }),
+        "held input is released before the Session ends"
+    );
+
+    drop(server);
     drop(socket);
     host.stop().await;
 }

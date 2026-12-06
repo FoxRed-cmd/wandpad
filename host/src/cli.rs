@@ -1,5 +1,6 @@
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
@@ -12,7 +13,8 @@ use crate::pairing::{self, HostAdvertisement, PAIRINGS_FILE, PairingManager};
 use crate::session::SessionConfig;
 use crate::setup;
 use crate::single_instance::{
-    self, Control, InstanceLock, IpcServer, REQUEST_SHOW, REQUEST_STATUS,
+    self, Control, InstanceLock, IpcServer, REQUEST_DISCONNECT, REQUEST_PAIR, REQUEST_SHOW,
+    REQUEST_STATUS,
 };
 use crate::status::StatusHandle;
 use crate::text::{TextController, TokenStore};
@@ -28,6 +30,13 @@ pub struct Cli {
     #[arg(long)]
     pub port: Option<u16>,
 
+    /// Start hidden even when "Start minimized" is off.
+    ///
+    /// Used by the autostart entries; a normal `wandpad` launch shows the
+    /// window.
+    #[arg(long)]
+    pub minimized: bool,
+
     /// Input backend: auto picks the platform backend or the fake one.
     #[arg(long, value_enum, default_value_t = BackendChoice::Auto)]
     pub input: BackendChoice,
@@ -40,6 +49,10 @@ pub struct Cli {
 pub enum Command {
     /// Print the running Host's state, or "not running".
     Status,
+    /// End the active Session immediately; prints "not running" without a Host.
+    Disconnect,
+    /// Show the window on the Pair page; prints "not running" without a Host.
+    Pair,
     /// Grant this user access to /dev/uinput for Wayland input.
     Setup {
         /// Print the privileged steps without changing the system.
@@ -54,8 +67,10 @@ pub fn run() -> ExitCode {
 
     match cli.command {
         Some(Command::Status) => status(),
+        Some(Command::Disconnect) => disconnect(),
+        Some(Command::Pair) => pair(),
         Some(Command::Setup { dry_run }) => setup::run(dry_run),
-        None => host(cli.port, cli.input),
+        None => host(cli.port, cli.input, cli.minimized),
     }
 }
 
@@ -67,8 +82,29 @@ fn status() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn disconnect() -> ExitCode {
+    match single_instance::request(&single_instance::socket_name(), REQUEST_DISCONNECT) {
+        Ok(_) => println!("disconnected"),
+        Err(_) => println!("not running"),
+    }
+    ExitCode::SUCCESS
+}
+
+fn pair() -> ExitCode {
+    match single_instance::request(&single_instance::socket_name(), REQUEST_PAIR) {
+        Ok(_) => println!("opening the Pair page"),
+        Err(_) => println!("not running"),
+    }
+    ExitCode::SUCCESS
+}
+
+/// Whether this launch starts with the window hidden.
+fn start_hidden(config: &Config, minimized_flag: bool) -> bool {
+    minimized_flag || config.start_minimized
+}
+
 /// Start the Host, or ask the one that already owns this user's lock to show.
-fn host(port_override: Option<u16>, input: BackendChoice) -> ExitCode {
+fn host(port_override: Option<u16>, input: BackendChoice, minimized: bool) -> ExitCode {
     let (config, warning) = load_config();
     let selection = match choose(input, &config.host_layout) {
         Ok(selection) => selection,
@@ -119,14 +155,7 @@ fn host(port_override: Option<u16>, input: BackendChoice) -> ExitCode {
             }
         };
     let status = StatusHandle::new(port);
-
-    let ipc = match start_ipc(&status, Arc::clone(&control)) {
-        Ok(ipc) => ipc,
-        Err(error) => {
-            eprintln!("wandpad: could not start the single-instance channel: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let hidden = start_hidden(&config, minimized);
 
     let runtime = match build_runtime() {
         Ok(runtime) => runtime,
@@ -167,6 +196,20 @@ fn host(port_override: Option<u16>, input: BackendChoice) -> ExitCode {
     };
     let disconnects = server.disconnect_handle();
     let arbiter = server.arbiter();
+    let ipc = match start_ipc(&status, Arc::clone(&control), disconnects.clone()) {
+        Ok(ipc) => ipc,
+        Err(error) => {
+            eprintln!("wandpad: could not start the single-instance channel: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let window_visible = Arc::new(AtomicBool::new(!hidden));
+    // Subscribe before serving: a Client must never start in the gap before
+    // the notifier has its receiver.
+    crate::notify::spawn(runtime.handle(), &status, Arc::clone(&window_visible));
+    // The tray degrades to nothing on a desktop without a StatusNotifier host;
+    // the window and CLI remain.
+    crate::tray::spawn(Arc::clone(&control), disconnects.clone(), status.clone());
     let shutdown = serve_listener(&runtime, server);
 
     println!(
@@ -189,6 +232,8 @@ fn host(port_override: Option<u16>, input: BackendChoice) -> ExitCode {
         capabilities: backend_capabilities,
         port_override,
         text,
+        start_visible: !hidden,
+        window_visible,
     });
 
     let _ = shutdown.send(());
@@ -331,8 +376,17 @@ fn effective_port(config: &Config, port_override: Option<u16>) -> u16 {
     port_override.unwrap_or(config.port)
 }
 
-fn start_ipc(status: &StatusHandle, control: Arc<Control>) -> std::io::Result<IpcServer> {
-    IpcServer::start(&single_instance::socket_name(), status.clone(), control)
+fn start_ipc(
+    status: &StatusHandle,
+    control: Arc<Control>,
+    disconnects: crate::net::DisconnectHandle,
+) -> std::io::Result<IpcServer> {
+    IpcServer::start_with_disconnect(
+        &single_instance::socket_name(),
+        status.clone(),
+        control,
+        disconnects,
+    )
 }
 
 fn build_runtime() -> std::io::Result<tokio::runtime::Runtime> {
@@ -414,7 +468,40 @@ mod tests {
         let cli = Cli::try_parse_from(["wandpad"]).expect("the default invocation parses");
         assert_eq!(cli.port, None);
         assert_eq!(cli.input, BackendChoice::Auto);
+        assert!(!cli.minimized);
         assert!(cli.command.is_none());
+    }
+
+    #[test]
+    fn disconnect_and_pair_are_subcommands() {
+        let cli = Cli::try_parse_from(["wandpad", "disconnect"]).expect("disconnect parses");
+        assert!(matches!(cli.command, Some(Command::Disconnect)));
+
+        let cli = Cli::try_parse_from(["wandpad", "pair"]).expect("pair parses");
+        assert!(matches!(cli.command, Some(Command::Pair)));
+    }
+
+    #[test]
+    fn the_minimized_flag_forces_a_hidden_start() {
+        let cli = Cli::try_parse_from(["wandpad", "--minimized"]).expect("the flag parses");
+        assert!(cli.minimized);
+        assert!(start_hidden(&Config::default(), cli.minimized));
+    }
+
+    #[test]
+    fn a_normal_launch_shows_the_window() {
+        let cli = Cli::try_parse_from(["wandpad"]).expect("the default invocation parses");
+        assert!(!start_hidden(&Config::default(), cli.minimized));
+    }
+
+    #[test]
+    fn the_saved_start_minimized_setting_hides_the_window() {
+        let config = Config {
+            start_minimized: true,
+            ..Config::default()
+        };
+
+        assert!(start_hidden(&config, false));
     }
 
     #[test]

@@ -52,6 +52,10 @@ ashpd = { version = "0.13", features = ["remote_desktop", "screencast"] }
 evdev = "0.13"
 # The portal watcher owns the `Session.Closed` signal stream.
 futures-util = "0.3"
+# Pure-Rust StatusNotifierItem tray; no GTK or libappindicator packages.
+ksni = { version = "0.3", features = ["blocking"] }
+# org.freedesktop.Notifications over D-Bus.
+notify-rust = "4.19"
 # wlroots clipboard text (data-control) for the Sway/Hyprland path (#15).
 wl-clipboard-rs = "0.9"
 x11rb = { version = "0.14", features = ["xtest"] }
@@ -60,8 +64,19 @@ x11rb = { version = "0.14", features = ["xtest"] }
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
+# Win32 Shell_NotifyIcon tray. Default features pull GTK on Linux, which is not
+# built for this target but is needless weight; only the Windows backend is used.
+tray-icon = { version = "0.24", default-features = false }
+# WinRT toasts for Session notifications.
+tauri-winrt-notification = "0.8"
+# HKCU Run key for autostart.
+winreg = "0.56"
 windows = { version = "0.101", features = ["Win32_UI_Input_KeyboardAndMouse"] }
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [dev-dependencies]
 futures-util = "0.3"
