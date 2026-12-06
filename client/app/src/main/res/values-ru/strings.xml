@@ -39,6 +39,17 @@
     <string name="keyboard_tab_pad">Pad</string>
     <string name="keyboard_tab_keyboard">Клавиатура</string>
     <string name="keyboard_hint">Кратко: следующая клавиша · Удержание: фиксация</string>
+    <string name="keyboard_text_label">Текст</string>
+    <string name="keyboard_text_send">Отправить</string>
+    <string name="keyboard_text_degraded">Этот Host умеет печатать только свою раскладку: смешанные языки и эмодзи могут не дойти.</string>
+    <plurals name="keyboard_text_too_long">
+        <item quantity="one">%1$d символ — больше предела Host (%2$d). Сократите текст и отправьте снова.</item>
+        <item quantity="few">%1$d символа — больше предела Host (%2$d). Сократите текст и отправьте снова.</item>
+        <item quantity="many">%1$d символов — больше предела Host (%2$d). Сократите текст и отправьте снова.</item>
+        <item quantity="other">%1$d символа — больше предела Host (%2$d). Сократите текст и отправьте снова.</item>
+    </plurals>
+    <string name="keyboard_text_host_error">Host не смог напечатать текст: %1$s</string>
+    <string name="session_input_error">Ввод не доставлен: %1$s</string>
     <string name="keyboard_ctrl">Ctrl</string>
     <string name="keyboard_alt">Alt</string>
     <string name="keyboard_shift">Shift</string>

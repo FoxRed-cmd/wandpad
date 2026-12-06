@@ -85,13 +85,6 @@ impl fmt::Display for InputError {
 
 impl std::error::Error for InputError {}
 
-/// The error a mouse-only M0 backend returns for a Command it does not claim.
-pub(crate) fn unsupported(backend: &str, capability: &str) -> InputError {
-    InputError::new(format!(
-        "{capability} injection is not part of the {backend} M0 backend"
-    ))
-}
-
 /// The result of realizing one Command.
 pub type InputResult = Result<(), InputError>;
 
@@ -199,6 +192,7 @@ mod tests {
 pub mod fake;
 pub(crate) mod keymap;
 pub mod select;
+pub(crate) mod unicode;
 pub mod wayland;
 mod wheel;
 

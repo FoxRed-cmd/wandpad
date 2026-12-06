@@ -44,8 +44,10 @@ const CLOSE_PROTOCOL_ERROR: u16 = 1002;
 #[derive(Clone)]
 struct AppState {
     backend: Arc<dyn InputBackend>,
-    /// The full-text injector, when this Host has one. `None` means every
-    /// `text` Command uses the backend's own layout mapping.
+    /// The portal injector, when this Host has one. `None` means `text`
+    /// Commands go straight to the backend on the same ordered path: Windows
+    /// and X11 type Unicode natively, and the fake backend records it. Only
+    /// the Wayland portal uses an injector.
     text: Option<Arc<dyn TextInjector>>,
     config: SessionConfig,
     status: StatusHandle,
@@ -663,6 +665,16 @@ async fn handle_step(socket: &mut WebSocket, step: Step) -> Option<Terminal> {
             let _ = socket.send(WsMessage::Text(message.encode().into())).await;
             None
         }
+        Step::Error(error) => {
+            // A per-Command failure: the Client can correct the Command and
+            // keep using the Session.
+            let _ = socket
+                .send(WsMessage::Text(
+                    proto::Message::Error(error).encode().into(),
+                ))
+                .await;
+            None
+        }
         Step::Reject(rejection) => {
             let _ = socket
                 .send(WsMessage::Text(
@@ -705,7 +717,8 @@ fn is_capacity_error(error: &axum::Error) -> bool {
 /// Consume Commands off the shared queue and realize them on the backend.
 ///
 /// This is the one ordered injection path: a `text` Command either goes to
-/// the portal (and is awaited) or to the backend's layout mapping before the
+/// the portal (and is awaited) or to the backend — which may type it natively
+/// (X11/Windows) or with its layout mapping (Wayland fallback) — before the
 /// Commands that follow it, so `text` followed by `key` cannot overtake.
 /// Injection runs on the blocking pool because real platform backends make
 /// blocking OS calls.
@@ -749,8 +762,8 @@ async fn inject_commands(
                 Ok(()) => latency.record(timed.received.elapsed()),
                 Err(error) => {
                     // Never drop text: the grant was lost while this Command
-                    // waited, so type it with the layout keycodes in the same
-                    // ordered position.
+                    // waited, so hand it to the backend (layout keycodes on
+                    // Wayland) in the same ordered position.
                     eprintln!(
                         "wandpad: full text is no longer available ({error}); using layout keycodes"
                     );

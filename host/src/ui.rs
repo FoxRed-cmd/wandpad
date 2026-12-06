@@ -328,7 +328,7 @@ impl UiShell {
     /// restore or grant from here when that would help.
     fn text_banner(&mut self, ui: &mut egui::Ui) {
         let status = self.status.snapshot();
-        if status.text_state == TextState::Granted {
+        if status.text_full {
             return;
         }
         let notice = status.text_notice.clone().unwrap_or_else(|| {
@@ -581,7 +581,6 @@ impl UiShell {
 
         ui.separator();
         ui.heading("Full text");
-        ui.label(GRANT_EXPLANATION);
         let status = self.status.snapshot();
         let text_state = status.text_state;
         let can_restore = self.text.snapshot().can_restore;
@@ -589,13 +588,20 @@ impl UiShell {
             ui.label("State:");
             ui.strong(text_state.label());
         });
-        if full_text_action(ui, text_state.offers_regrant(), can_restore).clicked() {
-            self.text.request_open();
-        }
-        if text_state == TextState::Granted {
-            ui.label("A grant is active.");
-        } else if let Some(notice) = status.text_notice {
-            ui.label(notice);
+        if text_state == TextState::Native {
+            ui.label(
+                "This backend types arbitrary Unicode directly; no desktop portal grant is needed.",
+            );
+        } else {
+            ui.label(GRANT_EXPLANATION);
+            if full_text_action(ui, text_state.offers_regrant(), can_restore).clicked() {
+                self.text.request_open();
+            }
+            if text_state == TextState::Granted {
+                ui.label("A grant is active.");
+            } else if let Some(notice) = status.text_notice {
+                ui.label(notice);
+            }
         }
 
         if should_persist(self.settings_dirty(), settled) {
@@ -714,6 +720,7 @@ mod tests {
         assert_eq!(TextState::NeedsGrant.label(), "needs grant");
         assert_eq!(TextState::RestoreFailed.label(), "restore failed");
         assert_eq!(TextState::Unavailable.label(), "unavailable");
+        assert_eq!(TextState::Native.label(), "native");
     }
 
     #[test]

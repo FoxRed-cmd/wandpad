@@ -59,7 +59,7 @@ Threat model: attacker on the LAN, malicious app or stolen phone. Not: physical 
 
 ## 5. Protocol
 
-TLS 1.3 WebSocket, one connection, JSON text frames. Envelope: `{"t":"<type>", ...}`. `hello` carries `proto: 1`; a major mismatch closes with a human-readable "update Wandpad". The Host answers `hello` with an informational `hello_ok` (host name, version, `text_full`, backend capabilities) and then a fresh `challenge{nonce}`; neither is authentication, and only `auth_ok` starts a Session. The `auth_ok`/`pair_result` capabilities are intersected with what the chosen backend can inject. Motion may be coalesced per frame; buttons, keys and text are never dropped; if the send queue grows, drop the oldest motion first. One `text` Command is at most 1024 characters (about two seconds of portal typing); a longer one is rejected with `text_too_long`, never silently truncated.
+TLS 1.3 WebSocket, one connection, JSON text frames. Envelope: `{"t":"<type>", ...}`. `hello` carries `proto: 1`; a major mismatch closes with a human-readable "update Wandpad". The Host answers `hello` with an informational `hello_ok` (host name, version, `text_full`, backend capabilities) and then a fresh `challenge{nonce}`; neither is authentication, and only `auth_ok` starts a Session. The `auth_ok`/`pair_result` capabilities are intersected with what the chosen backend can inject. Motion may be coalesced per frame; buttons, keys and text are never dropped; if the send queue grows, drop the oldest motion first. One `text` Command is at most 1024 characters (about two seconds of portal typing); a longer one is rejected with `text_too_long`, never silently truncated. `text_too_long` is a recoverable per-Command error, like `injection_failed`: the Session stays open.
 
 | Direction | Type | Payload |
 | --- | --- | --- |
@@ -83,7 +83,7 @@ TLS 1.3 WebSocket, one connection, JSON text frames. Envelope: `{"t":"<type>", .
 | H→C | `evicted` / `busy` | `reason` |
 | Both | `error`, `bye` | `code`, `message` |
 
-`text_full` tells the Client whether the Host can type arbitrary Unicode (portal on GNOME/KDE, clipboard on wlroots) or only layout-mapped keycodes; the Client warns in the text field in the latter case. `hello_ok` reads the value at send time, and while a Session is attached the Host sends `{"t":"text_full","v":bool}` whenever the live value flips (grant made, denied, lost, or suspended by the lock screen). The Client stores it and updates its state; no text UI is added by this slice (#11 consumes it). The message is a protocol 1 addition shipped on both sides in the same release, like every other fixture backing `protocol/messages.json`; unknown types remain a protocol error rather than being silently ignored.
+`text_full` tells the Client whether the Host can type arbitrary Unicode (portal on GNOME/KDE, clipboard on wlroots, native keysym remap on X11, `KEYEVENTF_UNICODE` on Windows) or only layout-mapped keycodes; the Client warns in the text field in the latter case. `hello_ok` reads the value at send time, and while a Session is attached the Host sends `{"t":"text_full","v":bool}` whenever the live value flips (grant made, denied, lost, native keyboard lost, or suspended by the lock screen). The Client stores it and updates its state. The in-app keyboard's text field (#11) is that consumer: `text_full: false` shows a warning that only the Host layout is available, and its **Send** emits one `text` Command per click. The message is a protocol 1 addition shipped on both sides in the same release, like every other fixture backing `protocol/messages.json`; unknown types remain a protocol error rather than being silently ignored.
 
 Heartbeat every 1 s; 4 s without a pong means the Session is dead. On any Session end the Host releases every pressed key and button. Reconnect with exponential backoff 0.5–5 s to the last Host. Client shows RTT from `ping`/`pong`.
 
@@ -178,7 +178,7 @@ CI: `cargo fmt --check`, clippy `-D warnings`, tests on Linux and Windows; `./gr
 - Rust unit tests: protocol fixtures, HMAC auth, config, backpressure, xkbcommon fallback mapping, keysym conversion.
 - Kotlin unit tests: gesture math, serialization against the same fixtures, pairing store.
 - Integration: Host with the `fake` backend plus a Rust WS client harness; scripted sessions (move, click, drag, text, disconnect mid-hold) assert released keys/buttons.
-- Manual matrix: Windows 10/11 (UIPI, firewall, autostart), Ubuntu GNOME Wayland, Fedora GNOME Wayland, KDE Plasma Wayland, Sway, X11; portal grant, deny and restore-after-reboot; lock screen; Wi-Fi power save; reconnect; two-Client takeover; mixed RU/EN/emoji text via portal and clipboard.
+- Manual matrix: Windows 10/11 (UIPI, firewall, autostart), Ubuntu GNOME Wayland, Fedora GNOME Wayland, KDE Plasma Wayland, Sway, X11; portal grant, deny and restore-after-reboot; lock screen; Wi-Fi power save; reconnect; two-Client takeover; mixed RU/EN/emoji text via portal, clipboard and the native X11/Windows paths.
 - Latency: pointer-to-photon is out of reach; measure command-to-inject p50/p95 and end-to-end touch-to-visible-move by feel plus logs. Target p95 < 30 ms on Wi-Fi.
 - Security: wrong fingerprint, expired token, replayed auth, capability violation, kill switch.
 

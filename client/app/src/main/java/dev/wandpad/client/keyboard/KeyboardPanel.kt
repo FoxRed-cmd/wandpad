@@ -14,7 +14,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.rememberUpdatedState
@@ -23,6 +25,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -48,6 +51,9 @@ fun KeyboardPanel(
     locale: KeyboardLocale,
     onLocaleChange: (KeyboardLocale) -> Unit,
     controller: KeyboardController,
+    textField: TextFieldState,
+    onTextChange: (String) -> Unit,
+    onSend: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val state = controller.state
@@ -57,6 +63,8 @@ fun KeyboardPanel(
             .padding(horizontal = 8.dp, vertical = 6.dp),
         verticalArrangement = Arrangement.spacedBy(5.dp),
     ) {
+        TextComposer(textField, onTextChange, onSend)
+
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -103,6 +111,63 @@ fun KeyboardPanel(
             KeyRow(row, controller)
         }
         Spacer(Modifier.height(4.dp))
+    }
+}
+
+/**
+ * The multiline text draft and its one Send action.
+ *
+ * Text is composed locally and sent as a whole `text` Command, exactly like a
+ * paste; the Host types it on the same ordered path as keys and clicks. The
+ * supporting line carries the Host's degraded-mode warning when `text_full`
+ * is false, or the reason a Send failed, without hiding the draft.
+ */
+@Composable
+private fun TextComposer(
+    textField: TextFieldState,
+    onTextChange: (String) -> Unit,
+    onSend: () -> Unit,
+) {
+    val error = textField.error
+    OutlinedTextField(
+        value = textField.draft,
+        onValueChange = onTextChange,
+        modifier = Modifier.fillMaxWidth(),
+        label = { Text(stringResource(R.string.keyboard_text_label)) },
+        minLines = 1,
+        maxLines = 4,
+        isError = error != null,
+        supportingText = {
+            when (error) {
+                is TextFieldError.TooLong -> Text(
+                    pluralStringResource(
+                        R.plurals.keyboard_text_too_long,
+                        error.codePoints,
+                        error.codePoints,
+                        MAX_TEXT_CODE_POINTS,
+                    ),
+                )
+
+                is TextFieldError.Host -> Text(
+                    stringResource(R.string.keyboard_text_host_error, error.message),
+                )
+
+                null -> if (textField.degradedWarning) {
+                    Text(stringResource(R.string.keyboard_text_degraded))
+                }
+            }
+        },
+    )
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.End,
+    ) {
+        Button(
+            onClick = onSend,
+            enabled = textField.draft.isNotBlank(),
+        ) {
+            Text(stringResource(R.string.keyboard_text_send))
+        }
     }
 }
 

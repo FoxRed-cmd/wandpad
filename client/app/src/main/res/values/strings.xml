@@ -39,6 +39,15 @@
     <string name="keyboard_tab_pad">Pad</string>
     <string name="keyboard_tab_keyboard">Keyboard</string>
     <string name="keyboard_hint">Tap: next key · Hold: lock</string>
+    <string name="keyboard_text_label">Text</string>
+    <string name="keyboard_text_send">Send</string>
+    <string name="keyboard_text_degraded">This Host can type only its own layout: mixed scripts and emoji may not arrive.</string>
+    <plurals name="keyboard_text_too_long">
+        <item quantity="one">%1$d character is over the Host limit of %2$d. Shorten the text and send again.</item>
+        <item quantity="other">%1$d characters are over the Host limit of %2$d. Shorten the text and send again.</item>
+    </plurals>
+    <string name="keyboard_text_host_error">The Host could not type the text: %1$s</string>
+    <string name="session_input_error">Input was not delivered: %1$s</string>
     <string name="keyboard_ctrl">Ctrl</string>
     <string name="keyboard_alt">Alt</string>
     <string name="keyboard_shift">Shift</string>

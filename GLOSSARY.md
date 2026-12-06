@@ -33,7 +33,7 @@ A category of **Commands** a **Pairing** is allowed to send: mouse, keyboard, me
 _Avoid_: Permission (reserved for Android OS permissions)
 
 **Grant**:
-The desktop portal's consent that lets the **Host** type arbitrary Unicode text. It belongs to the desktop, can be denied, revoked or suspended by the lock screen at any time, and is represented on the wire by `text_full`. It is not a **Capability**.
+The desktop portal's consent that lets the **Host** type arbitrary Unicode text on GNOME/KDE Wayland, or the wlroots clipboard consent that does the same on that platform. It belongs to the desktop, can be denied, revoked or suspended by the lock screen at any time, and is represented on the wire by `text_full`. X11 and Windows need no **Grant**: their **Input backend** types Unicode natively. A Grant is not a **Capability**.
 _Avoid_: Permission, access right, authorization
 
 **Restore token**:
@@ -41,7 +41,7 @@ An opaque string the portal issues with a **Grant** so a later start can restore
 _Avoid_: Cookie, secret, key
 
 **text_full**:
-The live protocol value saying whether the **Host** can type arbitrary Unicode through a **Grant** right now; false means only layout-mapped keycodes are available and the Session keeps working.
+The live protocol value saying whether the **Host** can type arbitrary Unicode right now. It is true while a **Grant** is active on GNOME/KDE Wayland or the wlroots clipboard is usable, and on X11/Windows when the **Input backend** can type natively (keysym remap or `KEYEVENTF_UNICODE`). False means only layout-mapped keycodes are available and the Session keeps working.
 _Avoid_: Unicode mode, full keyboard, text permission
 
 **Host identity** / **Fingerprint**:

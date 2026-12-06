@@ -178,58 +178,97 @@ pub fn windows_key(code: u32) -> Result<WindowsKey, String> {
     })
 }
 
-/// Whether the X11 keycodes this backend sends are usable at all: every
-/// supported evdev code plus the standard offset lies inside the server's
-/// keycode range and carries at least one keysym.
+/// One `GetKeyboardMapping` reply plus the server's keycode range.
 ///
-/// A server whose mapping is empty, truncated or does not cover these keys
-/// would accept XTest presses but inject nothing, so the backend must not
-/// advertise `keyboard`.
+/// Every lookup goes through [`Keymap::keysyms_for`], so the "keycode to
+/// offset in the flat reply" arithmetic exists once.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub fn x11_keyboard_usable(
-    keysyms: &[u32],
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Keymap {
+    keysyms: Vec<u32>,
     per_keycode: u8,
     first_keycode: u8,
     max_keycode: u8,
-) -> bool {
-    KEYS.iter().all(|definition| {
-        x11_keycode_usable(
-            definition.evdev,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+impl Keymap {
+    pub fn new(keysyms: Vec<u32>, per_keycode: u8, first_keycode: u8, max_keycode: u8) -> Self {
+        Self {
             keysyms,
             per_keycode,
             first_keycode,
             max_keycode,
-        )
-    })
-}
+        }
+    }
 
-/// Whether one evdev key survives the trip through this X keymap.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub fn x11_keycode_usable(
-    evdev: u16,
-    keysyms: &[u32],
-    per_keycode: u8,
-    first_keycode: u8,
-    max_keycode: u8,
-) -> bool {
-    let Ok(evdev) = u8::try_from(evdev) else {
-        return false;
-    };
-    let Some(keycode) = evdev.checked_add(X11_KEYCODE_OFFSET) else {
-        return false;
-    };
-    if keycode < first_keycode || keycode > max_keycode {
-        return false;
+    /// The whole reply, in server order.
+    #[cfg(test)]
+    pub fn keysyms(&self) -> &[u32] {
+        &self.keysyms
     }
-    let per_keycode = usize::from(per_keycode);
-    if per_keycode == 0 {
-        return false;
+
+    /// Keysyms per keycode in this server's mapping.
+    pub fn per_keycode(&self) -> u8 {
+        self.per_keycode
     }
-    let index = usize::from(keycode - first_keycode);
-    let start = index * per_keycode;
-    keysyms
-        .get(start..start + per_keycode)
-        .is_some_and(|symbols| symbols.iter().any(|&symbol| symbol != 0))
+
+    /// The keysyms carried by one keycode, when the reply covers it.
+    pub fn keysyms_for(&self, keycode: u8) -> Option<&[u32]> {
+        let per_keycode = usize::from(self.per_keycode);
+        if per_keycode == 0 || keycode < self.first_keycode || keycode > self.max_keycode {
+            return None;
+        }
+        let start = usize::from(keycode - self.first_keycode) * per_keycode;
+        self.keysyms.get(start..start + per_keycode)
+    }
+
+    /// Whether every key this backend can send is actually mapped.
+    ///
+    /// A server whose mapping is empty, truncated or does not cover these keys
+    /// would accept XTest presses but inject nothing, so the backend must not
+    /// advertise `keyboard`.
+    pub fn keyboard_usable(&self) -> bool {
+        KEYS.iter()
+            .all(|definition| self.keycode_usable(definition.evdev))
+    }
+
+    /// Whether one evdev key survives the trip through this X keymap.
+    fn keycode_usable(&self, evdev: u16) -> bool {
+        let Ok(evdev) = u8::try_from(evdev) else {
+            return false;
+        };
+        let Some(keycode) = evdev.checked_add(X11_KEYCODE_OFFSET) else {
+            return false;
+        };
+        self.keysyms_for(keycode)
+            .is_some_and(|symbols| symbols.iter().any(|&symbol| symbol != 0))
+    }
+
+    /// Find a keycode with no keysym at all in any level.
+    ///
+    /// Unicode text on X11 is typed by temporarily remapping such a keycode.
+    /// Choosing a fully unmapped keycode is what keeps the backend from
+    /// clobbering a key another application can already produce; the highest
+    /// spare is taken first, matching what `xdotool` does and leaving the
+    /// common keys alone. `None` means the server has no free keycode, which
+    /// is a clear error rather than a reason to overwrite one that is in use.
+    pub fn spare_keycode(&self) -> Option<u8> {
+        (self.first_keycode..=self.max_keycode)
+            .rev()
+            .find(|&keycode| {
+                self.keysyms_for(keycode)
+                    .is_some_and(|symbols| symbols.iter().all(|&symbol| symbol == 0))
+            })
+    }
+
+    /// Find the first keycode carrying `keysym`.
+    pub fn keycode_for(&self, keysym: u32) -> Option<u8> {
+        (self.first_keycode..=self.max_keycode).find(|&keycode| {
+            self.keysyms_for(keycode)
+                .is_some_and(|symbols| symbols.contains(&keysym))
+        })
+    }
 }
 
 /// The X11 keysym for a media action (XF86 keysyms).
@@ -260,30 +299,6 @@ pub fn windows_media_key(action: MediaAction) -> WindowsMediaKey {
         MediaAction::Mute => (0xAD, false),
     };
     WindowsMediaKey { vk, extended }
-}
-
-/// Find the first X keycode carrying `keysym` in a `GetKeyboardMapping` reply.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub fn find_keysym_keycode(
-    keysyms: &[u32],
-    per_keycode: u8,
-    first_keycode: u8,
-    keysym: u32,
-) -> Option<u8> {
-    let per_keycode = usize::from(per_keycode);
-    if per_keycode == 0 {
-        return None;
-    }
-    keysyms
-        .chunks(per_keycode)
-        .enumerate()
-        .find_map(|(index, keycode_keysyms)| {
-            if keycode_keysyms.contains(&keysym) {
-                u8::try_from(usize::from(first_keycode) + index).ok()
-            } else {
-                None
-            }
-        })
 }
 
 #[cfg(test)]
@@ -524,20 +539,48 @@ mod tests {
     }
 
     #[test]
+    fn a_spare_keycode_has_no_keysym_in_any_level() {
+        // Two keycodes, two levels each: 10 carries A, 11 is free, 12 is free.
+        assert_eq!(
+            Keymap::new(vec![0x41, 0, 0, 0, 0, 0], 2, 10, 12).spare_keycode(),
+            Some(12),
+            "the highest fully unmapped keycode wins"
+        );
+        // A keysym in the second level still means the keycode is in use.
+        assert_eq!(
+            Keymap::new(vec![0x41, 0x42, 0, 0], 2, 10, 11).spare_keycode(),
+            Some(11)
+        );
+        assert_eq!(
+            Keymap::new(vec![0x41, 0x42, 0x43, 0x44], 2, 10, 11).spare_keycode(),
+            None
+        );
+        assert_eq!(
+            Keymap::new(vec![0x41, 0], 2, 10, 11).spare_keycode(),
+            None,
+            "a truncated reply cannot prove a keycode is free"
+        );
+        assert_eq!(Keymap::new(vec![0; 6], 0, 10, 12).spare_keycode(), None);
+    }
+
+    #[test]
     fn keysym_lookup_finds_the_keycode_in_a_synthetic_mapping() {
         // Two keycodes, two keysyms each: 0x41/0x42 on 10 and 0x1008FF14/0 on 11.
-        let keysyms = [0x41, 0x42, 0x1008_FF14, 0];
+        let keymap = Keymap::new(vec![0x41, 0x42, 0x1008_FF14, 0], 2, 10, 11);
 
-        assert_eq!(find_keysym_keycode(&keysyms, 2, 10, 0x41), Some(10));
-        assert_eq!(find_keysym_keycode(&keysyms, 2, 10, 0x42), Some(10));
-        assert_eq!(find_keysym_keycode(&keysyms, 2, 10, 0x1008_FF14), Some(11));
-        assert_eq!(find_keysym_keycode(&keysyms, 2, 10, 0x43), None);
-        assert_eq!(find_keysym_keycode(&[], 2, 10, 0x41), None);
-        assert_eq!(find_keysym_keycode(&keysyms, 0, 10, 0x41), None);
+        assert_eq!(keymap.keycode_for(0x41), Some(10));
+        assert_eq!(keymap.keycode_for(0x42), Some(10));
+        assert_eq!(keymap.keycode_for(0x1008_FF14), Some(11));
+        assert_eq!(keymap.keycode_for(0x43), None);
+        assert_eq!(Keymap::new(Vec::new(), 2, 10, 11).keycode_for(0x41), None);
+        assert_eq!(
+            Keymap::new(vec![0x41, 0x42], 0, 10, 11).keycode_for(0x41),
+            None
+        );
     }
 
     /// A mapping with one keysym on every key this Host supports.
-    fn complete_mapping() -> (Vec<u32>, u8, u8, u8) {
+    fn complete_mapping() -> Keymap {
         let first = 8;
         let max = 255;
         let per = 2;
@@ -547,36 +590,37 @@ mod tests {
             let index = usize::from(keycode - first) * usize::from(per);
             keysyms[index] = 0x41;
         }
-        (keysyms, per, first, max)
+        Keymap::new(keysyms, per, first, max)
     }
 
     #[test]
     fn a_complete_keymap_supports_the_host_keys() {
-        let (keysyms, per, first, max) = complete_mapping();
-        assert!(x11_keyboard_usable(&keysyms, per, first, max));
+        assert!(complete_mapping().keyboard_usable());
     }
 
     #[test]
     fn an_empty_keymap_disables_keyboard_injection() {
-        assert!(!x11_keyboard_usable(&[], 2, 8, 255));
-        assert!(!x11_keyboard_usable(&[0; 512], 2, 8, 255));
-        assert!(!x11_keyboard_usable(&[0; 512], 0, 8, 255));
+        assert!(!Keymap::new(Vec::new(), 2, 8, 255).keyboard_usable());
+        assert!(!Keymap::new(vec![0; 512], 2, 8, 255).keyboard_usable());
+        assert!(!Keymap::new(vec![0; 512], 0, 8, 255).keyboard_usable());
     }
 
     #[test]
     fn a_partial_keymap_disables_keyboard_injection() {
-        let (mut keysyms, per, first, max) = complete_mapping();
+        let first = 8;
+        let per = 2u8;
+        let mut keysyms = complete_mapping().keysyms().to_vec();
         let missing = usize::from(
             u8::try_from(KEYS[0].evdev + u16::from(X11_KEYCODE_OFFSET)).unwrap() - first,
         ) * usize::from(per);
         keysyms[missing] = 0;
         keysyms[missing + 1] = 0;
-        assert!(!x11_keyboard_usable(&keysyms, per, first, max));
+        assert!(!Keymap::new(keysyms, per, first, 255).keyboard_usable());
     }
 
     #[test]
     fn a_keycode_outside_the_server_range_disables_keyboard_injection() {
-        let (keysyms, per, first, _) = complete_mapping();
-        assert!(!x11_keyboard_usable(&keysyms, per, first, 50));
+        let complete = complete_mapping();
+        assert!(!Keymap::new(complete.keysyms().to_vec(), 2, 8, 50).keyboard_usable());
     }
 }

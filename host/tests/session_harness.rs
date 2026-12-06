@@ -921,3 +921,42 @@ async fn an_unsupported_key_reports_an_error_and_keeps_the_session_alive() {
     drop(socket);
     host.stop().await;
 }
+
+#[tokio::test]
+async fn an_overlong_text_is_reported_without_ending_the_session() {
+    let mut host = RunningHost::start_paired("session-harness", config()).await;
+    let (pairing_id, secret) = common::issue_pairing(&host.pairing);
+    host.pairing_id = pairing_id;
+    host.secret = secret;
+    let mut socket = host.connect().await;
+    host.login(&mut socket).await;
+
+    let too_long = proto::Message::Text(proto::Text {
+        text: "x".repeat(wandpad::session::MAX_TEXT_CHARS + 1),
+    });
+    send(&mut socket, &too_long.encode()).await;
+    let message = timeout(DEADLINE, next_message(&mut socket))
+        .await
+        .expect("the rejection is reported before the deadline")
+        .expect("the connection stays open");
+    let Message::Error(error) = message else {
+        panic!("expected an error frame, got {message:?}");
+    };
+    assert_eq!(error.code, "text_too_long");
+    assert!(error.message.contains("1024"), "{}", error.message);
+
+    // The Client can shorten the draft and send again on the same Session.
+    send(&mut socket, r#"{"t":"ping","id":8,"ts":0}"#).await;
+    let message = timeout(DEADLINE, next_message(&mut socket))
+        .await
+        .expect("the Session still answers after an overlong text")
+        .expect("the connection stays open");
+    assert_eq!(
+        message,
+        Message::Pong(proto::Pong { id: 8, ts: 0 }),
+        "the Session survives text_too_long"
+    );
+
+    drop(socket);
+    host.stop().await;
+}

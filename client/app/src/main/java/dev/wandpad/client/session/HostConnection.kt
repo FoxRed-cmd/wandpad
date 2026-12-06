@@ -83,6 +83,23 @@ class HostConnection(
     @Volatile
     private var capabilities: Set<dev.wandpad.client.protocol.Capability> = emptySet()
 
+    /**
+     * A text Command the Host rejected. It is shown in the text field, which
+     * is the surface the user can correct.
+     */
+    @Volatile
+    private var textError: String? = null
+
+    /**
+     * A non-text per-Command failure (key, button, scroll, media). It is shown
+     * as a Session notice, never as a text-field error.
+     */
+    @Volatile
+    private var notice: String? = null
+
+    @Volatile
+    private var noticeAtMs = 0L
+
     @Volatile
     private var lastRttMs: Long? = null
 
@@ -167,6 +184,8 @@ class HostConnection(
             textFull = textFull,
             rttMs = rttMs,
             capabilities = capabilities,
+            textError = textError,
+            notice = notice,
         )
 
     /**
@@ -207,6 +226,8 @@ class HostConnection(
         capabilities = ok.capabilities.toSet()
         connected = true
         connecting = false
+        textError = null
+        notice = null
         lastPongMs = System.currentTimeMillis()
         onState(connectedState())
         startHeartbeat()
@@ -220,6 +241,9 @@ class HostConnection(
             return
         }
         textFull = update.v
+        // A capability flip is a state change: a text failure from the old
+        // state no longer describes what the Host can do.
+        textError = null
         onState(connectedState())
     }
 
@@ -227,6 +251,11 @@ class HostConnection(
         lastPongMs = System.currentTimeMillis()
         val rtt = (lastPongMs - pong.ts).coerceAtLeast(0L)
         lastRttMs = rtt
+        // Generic injection notices expire; a text error stays until the
+        // draft changes or the capability does.
+        if (notice != null && lastPongMs - noticeAtMs >= NOTICE_TTL_MS) {
+            notice = null
+        }
         onState(connectedState(rtt))
     }
 
@@ -283,14 +312,30 @@ class HostConnection(
                 is Pong -> onPong(message)
 
                 is ErrorMessage -> {
-                    // A per-Command injection failure is reported for the
-                    // Client's benefit but does not end the Session; the Host
-                    // keeps reading so the next gesture still works.
-                    if (message.code == ERROR_INJECTION_FAILED) {
-                        Log.w("Wandpad", "Host could not inject input: ${message.message}")
-                    } else {
-                        disconnect(message.message)
-                        webSocket.close(CODE_PROTOCOL_ERROR, "host error")
+                    // Per-Command failures are reported for the Client's
+                    // benefit and do not end the Session; the Host keeps
+                    // reading so the next gesture still works. Text failures
+                    // go to the text field, everything else to the Session
+                    // notice, so a key failure is not blamed on the draft.
+                    when (val failure = RecoverableHostError.classify(message.code, message.message)) {
+                        is RecoverableHostError.Text -> {
+                            textError = failure.message
+                            notice = null
+                            onState(connectedState())
+                            Log.w("Wandpad", "Host rejected text: ${failure.message}")
+                        }
+
+                        is RecoverableHostError.Input -> {
+                            notice = failure.message
+                            noticeAtMs = System.currentTimeMillis()
+                            onState(connectedState())
+                            Log.w("Wandpad", "Host rejected input: ${failure.message}")
+                        }
+
+                        null -> {
+                            disconnect(message.message)
+                            webSocket.close(CODE_PROTOCOL_ERROR, "host error")
+                        }
                     }
                 }
 
@@ -346,7 +391,7 @@ class HostConnection(
         const val HEARTBEAT_TIMEOUT_MS = 4_000L
         const val CODE_NORMAL = 1000
         const val CODE_PROTOCOL_ERROR = 1002
-        const val ERROR_INJECTION_FAILED = "injection_failed"
+        const val NOTICE_TTL_MS = 8_000L
         const val REVOKED_MESSAGE = "The Host revoked this Pairing. Pair again to reconnect."
     }
 }
