@@ -51,7 +51,7 @@ wandpad setup             # apply them through pkexec
 
 The command asks the desktop's polkit agent for administrator approval once:
 the privileged steps below run as one quoted `pkexec sh -c` script, not as
-seven separate prompts. The login name comes from the passwd entry behind the
+separate prompts. The login name comes from the passwd entry behind the
 current uid (not `$USER`) and is validated before it is placed in the plan.
 The idempotent steps are:
 
@@ -67,6 +67,8 @@ The idempotent steps are:
 4. `udevadm control --reload-rules` and `udevadm trigger --name-match=uinput`.
 5. Set the group and mode on the current `/dev/uinput` node immediately.
 6. `usermod -aG uinput <login-name>` for the invoking uid.
+7. Record the rule path, whether setup created the group, and the users it
+   added in `/var/lib/wandpad/setup-state.json`.
 
 The `uinput` group is deliberately not the `input` group: `input` also grants
 read access to every physical keyboard. No rule is installed for
@@ -81,7 +83,18 @@ physical devices.
 
 Every step is checked before it runs, so running `wandpad setup` again is
 safe. It stops at the first failure and leaves a clear message; completed
-steps are skipped.
+steps are skipped. The state file is written last, so a failed `usermod` never
+claims a membership that was not added.
+
+`wandpad setup --remove` reverses the record: it deletes the udev rule and
+reloads udev, removes only the users setup added from the group, and deletes
+the group only when it is empty. A group setup did not create is never
+deleted. It is idempotent and runs directly when already root (the package
+hooks do), otherwise through the usual `pkexec` path. Without a state file
+(from an older setup), the fallback removes the rule only if its bytes are
+still setup's, removes only the invoking user, and leaves the group when it
+still has any member. The package pre-remove hooks call it before the binary
+is deleted; see [Uninstall / rollback](#uninstall--rollback).
 
 ### The one-time re-login
 
@@ -111,7 +124,7 @@ cannot create the Wandpad pointer device (/dev/uinput): permission denied.
 Run `wandpad setup` (it creates the `uinput` group, installs the udev rule
 for /dev/uinput and adds you to the group), then log out and back in so the
 new group membership applies. Manual fix: `sudo modprobe uinput`, install the
-rule from docs/wayland.md, `sudo groupadd --system uinput`,
+rule shown above, `sudo groupadd --system uinput`,
 `sudo usermod -aG uinput "$USER"`, then log out.
 ```
 
@@ -427,14 +440,28 @@ cargo test -p wandpad --lib text::clipboard::tests::the_real_clipboard_round_tri
 
 ## Uninstall / rollback
 
+This is the canonical rollback; `docs/linux.md` links here instead of
+repeating it. The `.deb`, `.rpm` and Arch pre-remove hooks run the first
+command automatically, before the binary is removed. For an AppImage, run it
+through the AppImage before deleting the file:
+
 ```sh
-sudo rm /etc/udev/rules.d/60-wandpad-uinput.rules
-sudo udevadm control --reload-rules
-sudo gpasswd -d "$USER" uinput
-sudo groupdel uinput          # only if nothing else uses it
+wandpad setup --remove     # or: sudo wandpad setup --remove
 ```
 
-Log out and back in after changing membership.
+It reads `/var/lib/wandpad/setup-state.json` and reverses exactly what setup
+recorded. If that file is missing (setup run by an older build, or removed by
+hand), the conservative fallback is:
+
+```sh
+sudo rm -f /etc/udev/rules.d/60-wandpad-uinput.rules   # only if it is setup's rule
+sudo udevadm control --reload-rules
+sudo gpasswd -d "$USER" uinput                         # only the invoking user
+sudo groupdel uinput                                   # only if empty
+```
+
+It never removes accounts that setup did not add and never deletes a
+non-empty group. Log out and back in after changing membership.
 
 ## Verified on the development machine
 

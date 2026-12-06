@@ -386,6 +386,15 @@ mod tests {
     }
 
     #[test]
+    fn the_packaged_unit_is_the_generated_unit_for_the_installed_path() {
+        assert_eq!(
+            include_str!("../../packaging/linux/wandpad.service"),
+            systemd_unit(Path::new("/usr/bin/wandpad")),
+            "the shipped unit must stay byte-identical to the Settings-generated one"
+        );
+    }
+
+    #[test]
     fn the_windows_entry_lives_in_the_per_user_run_key() {
         assert_eq!(
             WINDOWS_RUN_KEY,

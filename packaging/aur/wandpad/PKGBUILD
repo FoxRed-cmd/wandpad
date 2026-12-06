@@ -1,0 +1,75 @@
+# Maintainer: Kirill Blinov <blinovk955@gmail.com>
+#
+# Release package TEMPLATE. It is not publishable until the `v$pkgver` tag
+# exists and `sha256sums` holds the real checksum of that tag's tarball:
+#
+#   curl -fsSL -o wandpad-$pkgver.tar.gz \
+#     "https://github.com/FoxRed-cmd/wandpad/archive/refs/tags/v$pkgver.tar.gz"
+#   sha256sum wandpad-$pkgver.tar.gz
+#
+# Put the value in `sha256sums` and remove this paragraph. CI rejects a
+# non-VCS source that still says `SKIP`. Until then use `wandpad-git`.
+#
+# The package deliberately does not ship the udev rule, create the `uinput`
+# group or change group membership. That is `wandpad setup`'s job (one
+# explicit pkexec prompt); the .install hook removes exactly what setup
+# recorded before the binary is deleted.
+
+pkgname=wandpad
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Wireless pad, keyboard and media remote Host for Android phones"
+arch=('x86_64' 'aarch64')
+url="https://github.com/FoxRed-cmd/wandpad"
+license=('MIT')
+depends=(
+  'libxkbcommon'
+  'libxkbcommon-x11'
+  'wayland'
+  'libx11'
+  'libxcb'
+  'libxcursor'
+  'libxi'
+  'libxrender'
+  'libglvnd'
+)
+makedepends=('cargo')
+optdepends=(
+  'xdg-desktop-portal: full Unicode text on GNOME and KDE Wayland'
+  'xdg-desktop-portal-gnome: RemoteDesktop portal backend on GNOME'
+  'xdg-desktop-portal-kde: RemoteDesktop portal backend on KDE Plasma'
+)
+install=wandpad.install
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+# Release-time input: the sha256 of the v$pkgver tarball. A literal `SKIP`
+# here is rejected because this is not a VCS source.
+sha256sums=('REPLACE_WITH_RELEASE_TARBALL_SHA256')
+
+build() {
+  cd "$pkgname-$pkgver"
+  export CARGO_TARGET_DIR="$srcdir/target"
+  cargo build --release --locked
+}
+
+check() {
+  "$srcdir/target/release/wandpad" --version | grep -Fqx "wandpad $pkgver"
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+
+  install -Dm755 "$srcdir/target/release/wandpad" "$pkgdir/usr/bin/wandpad"
+  install -Dm644 packaging/linux/wandpad.service \
+    "$pkgdir/usr/lib/systemd/user/wandpad.service"
+  install -Dm644 packaging/linux/wandpad.desktop \
+    "$pkgdir/usr/share/applications/wandpad.desktop"
+  install -Dm644 packaging/linux/wandpad.svg \
+    "$pkgdir/usr/share/icons/hicolor/scalable/apps/wandpad.svg"
+  install -Dm644 packaging/linux/wandpad-256.png \
+    "$pkgdir/usr/share/icons/hicolor/256x256/apps/wandpad.png"
+
+  install -Dm644 LICENSE-MIT "$pkgdir/usr/share/licenses/wandpad/LICENSE"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/wandpad/README.md"
+  install -Dm644 docs/linux.md "$pkgdir/usr/share/doc/wandpad/linux.md"
+  install -Dm644 docs/wayland.md "$pkgdir/usr/share/doc/wandpad/wayland.md"
+}

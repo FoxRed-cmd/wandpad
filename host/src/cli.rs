@@ -64,6 +64,9 @@ pub enum Command {
         /// Print the privileged steps without changing the system.
         #[arg(long)]
         dry_run: bool,
+        /// Remove the rule and group memberships that setup created.
+        #[arg(long)]
+        remove: bool,
     },
 }
 
@@ -75,7 +78,7 @@ pub fn run() -> ExitCode {
         Some(Command::Status) => status(),
         Some(Command::Disconnect) => disconnect(),
         Some(Command::Pair) => pair(),
-        Some(Command::Setup { dry_run }) => setup::run(dry_run),
+        Some(Command::Setup { dry_run, remove }) => setup::run(dry_run, remove),
         None => host(cli.port, cli.input, cli.minimized),
     }
 }
@@ -585,13 +588,28 @@ mod tests {
         let cli = Cli::try_parse_from(["wandpad", "setup"]).expect("setup parses");
         assert!(matches!(
             cli.command,
-            Some(Command::Setup { dry_run: false })
+            Some(Command::Setup {
+                dry_run: false,
+                remove: false
+            })
         ));
 
         let cli = Cli::try_parse_from(["wandpad", "setup", "--dry-run"]).expect("dry-run parses");
         assert!(matches!(
             cli.command,
-            Some(Command::Setup { dry_run: true })
+            Some(Command::Setup {
+                dry_run: true,
+                remove: false
+            })
+        ));
+
+        let cli = Cli::try_parse_from(["wandpad", "setup", "--remove"]).expect("remove parses");
+        assert!(matches!(
+            cli.command,
+            Some(Command::Setup {
+                dry_run: false,
+                remove: true
+            })
         ));
     }
 
