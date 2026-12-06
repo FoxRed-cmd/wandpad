@@ -6,7 +6,7 @@ use clap::{Parser, Subcommand};
 
 use crate::config::{self, Config};
 use crate::identity::HostIdentity;
-use crate::input::{BackendChoice, BackendKind, InputBackend, choose};
+use crate::input::{BackendChoice, BackendKind, Capabilities, InputBackend, TextInjector, choose};
 use crate::net::Server;
 use crate::pairing::{self, HostAdvertisement, PAIRINGS_FILE, PairingManager};
 use crate::session::SessionConfig;
@@ -136,18 +136,18 @@ fn host(port_override: Option<u16>, input: BackendChoice) -> ExitCode {
         }
     };
 
-    // The portal worker owns the grant and the restore token. Windows and X11
-    // type Unicode themselves, so they publish `text_full: true` through a
-    // native controller and no portal injector: their `text` Commands go
-    // straight to the backend on the same ordered path.
-    let text = text_controller(&runtime, status.clone(), selection.kind);
-    let text_injector: Option<Arc<dyn crate::input::TextInjector>> = if native_text(selection.kind)
-    {
-        None
-    } else {
-        Some(Arc::new(text.clone()))
-    };
+    // The portal worker owns the grant and the restore token. Windows and a
+    // usable X11 keyboard type Unicode themselves, so they publish
+    // `text_full: true` through a native controller and no portal injector:
+    // their `text` Commands go straight to the backend on the same ordered
+    // path. A backend that cannot type must not claim full text.
     let backend_capabilities = selection.backend.capabilities();
+    let (text, text_injector) = text_controller(
+        &runtime,
+        status.clone(),
+        selection.kind,
+        backend_capabilities,
+    );
     let (server, address) = match bind_listener(
         &runtime,
         port,
@@ -200,27 +200,59 @@ fn host(port_override: Option<u16>, input: BackendChoice) -> ExitCode {
     }
 }
 
+/// How this run realizes full-Unicode `text`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextPath {
+    /// The backend types Unicode itself; no portal and no injector.
+    Native,
+    /// The Wayland portal worker types it and publishes the grant state.
+    Portal,
+    /// No backend can type arbitrary Unicode right now.
+    Unavailable,
+}
+
+/// The one place that decides whether a backend may claim `text_full`.
+///
+/// X11 and Windows type natively, but only when the backend's keyboard
+/// capability is usable: an X11 keymap that cannot carry Wandpad's keys would
+/// reject the `text` Command with `capability_denied`, so it must advertise
+/// `text_full: false` instead.
+fn text_path(kind: BackendKind, capabilities: Capabilities) -> TextPath {
+    match kind {
+        BackendKind::Uinput => TextPath::Portal,
+        BackendKind::X11 | BackendKind::Windows if capabilities.keyboard => TextPath::Native,
+        BackendKind::X11 | BackendKind::Windows | BackendKind::Fake => TextPath::Unavailable,
+    }
+}
+
 fn text_controller(
     runtime: &tokio::runtime::Runtime,
     status: StatusHandle,
     kind: BackendKind,
-) -> TextController {
-    match kind {
-        BackendKind::Uinput => {
-            crate::text::start_wayland(runtime.handle(), status, TokenStore::in_config_dir())
+    capabilities: Capabilities,
+) -> (TextController, Option<Arc<dyn TextInjector>>) {
+    match text_path(kind, capabilities) {
+        TextPath::Portal => {
+            let controller =
+                crate::text::start_wayland(runtime.handle(), status, TokenStore::in_config_dir());
+            let injector: Arc<dyn TextInjector> = Arc::new(controller.clone());
+            (controller, Some(injector))
         }
-        // Both backends type arbitrary Unicode without a portal grant.
-        BackendKind::X11 | BackendKind::Windows => TextController::native(status),
-        BackendKind::Fake => TextController::without_portal(
-            status,
-            "the fake backend records Commands instead of typing",
-        ),
+        TextPath::Native => (TextController::native(status), None),
+        TextPath::Unavailable => {
+            let reason = match kind {
+                BackendKind::Fake => "the fake backend records Commands instead of typing",
+                BackendKind::Windows => {
+                    "the Windows keyboard backend is not usable; full text is unavailable"
+                }
+                _ => {
+                    "the X11 keyboard mapping does not cover Wandpad's keys; \
+                      full text is unavailable"
+                }
+            };
+            (TextController::without_portal(status, reason), None)
+        }
     }
-}
-
-/// Whether `text` Commands reach a backend that types Unicode itself.
-fn native_text(kind: BackendKind) -> bool {
-    matches!(kind, BackendKind::X11 | BackendKind::Windows)
 }
 
 fn describe(kind: BackendKind) -> &'static str {
@@ -387,10 +419,76 @@ mod tests {
 
     #[test]
     fn native_text_backends_bypass_the_portal_injector() {
-        assert!(native_text(BackendKind::X11));
-        assert!(native_text(BackendKind::Windows));
-        assert!(!native_text(BackendKind::Uinput));
-        assert!(!native_text(BackendKind::Fake));
+        assert_eq!(
+            text_path(BackendKind::X11, Capabilities::ALL),
+            TextPath::Native
+        );
+        assert_eq!(
+            text_path(BackendKind::Windows, Capabilities::ALL),
+            TextPath::Native
+        );
+        assert_eq!(
+            text_path(BackendKind::Uinput, Capabilities::ALL),
+            TextPath::Portal
+        );
+        assert_eq!(
+            text_path(BackendKind::Fake, Capabilities::ALL),
+            TextPath::Unavailable
+        );
+    }
+
+    #[test]
+    fn an_unusable_keyboard_cannot_claim_native_text() {
+        assert_eq!(
+            text_path(BackendKind::X11, Capabilities::MOUSE_ONLY),
+            TextPath::Unavailable
+        );
+        assert_eq!(
+            text_path(BackendKind::Windows, Capabilities::MOUSE_ONLY),
+            TextPath::Unavailable
+        );
+    }
+
+    #[test]
+    fn a_usable_x11_keyboard_advertises_full_text_with_no_injector() {
+        let runtime = build_runtime().expect("build the async runtime");
+        let status = StatusHandle::new(DEFAULT_PORT);
+
+        let (controller, injector) = text_controller(
+            &runtime,
+            status.clone(),
+            BackendKind::X11,
+            Capabilities::ALL,
+        );
+
+        assert!(injector.is_none(), "native text has no portal injector");
+        assert!(controller.is_full_text());
+        assert!(status.snapshot().text_full);
+        assert_eq!(status.snapshot().text_state, crate::text::TextState::Native);
+    }
+
+    #[test]
+    fn an_unusable_x11_keymap_advertises_no_full_text() {
+        let runtime = build_runtime().expect("build the async runtime");
+        let status = StatusHandle::new(DEFAULT_PORT);
+
+        let (controller, injector) = text_controller(
+            &runtime,
+            status.clone(),
+            BackendKind::X11,
+            Capabilities::MOUSE_ONLY,
+        );
+
+        assert!(injector.is_none());
+        assert!(!controller.is_full_text(), "this keymap cannot type");
+        assert!(!status.snapshot().text_full);
+        assert_eq!(
+            status.snapshot().text_state,
+            crate::text::TextState::Unavailable,
+            "an unusable keyboard has no grant that could fix it"
+        );
+        let notice = status.snapshot().text_notice.unwrap_or_default();
+        assert!(notice.contains("keyboard mapping"), "{notice}");
     }
 
     #[test]

@@ -22,8 +22,11 @@ use crate::status::TextFull;
 /// The portal types one keysym per character with the documented 2 ms pause,
 /// so 1024 characters take about two seconds. Without a bound a pasted novel
 /// would hold the injection worker for minutes; the Client gets a clear
-/// `text_too_long` error instead. Pings, pongs and a disconnect stay
-/// responsive because they never wait for the text.
+/// `text_too_long` error instead and the Session stays open. Pings, pongs and
+/// a disconnect stay responsive because they never wait for the text.
+///
+/// The Client's `MAX_TEXT_CODE_POINTS` (`keyboard/TextField.kt`) mirrors this
+/// value; protocol 1 has no shared fixture for the limit.
 pub const MAX_TEXT_CHARS: usize = 1024;
 
 /// Tunables for one Session.
@@ -69,6 +72,11 @@ impl Default for SessionConfig {
 pub enum Step {
     /// Send this message and keep reading.
     Reply(Message),
+    /// Send this error and keep the Session open.
+    ///
+    /// Used for a per-Command failure the Client can recover from by
+    /// changing the Command, such as an over-limit `text`.
+    Error(Error),
     /// Nothing to send.
     Continue,
     /// Send the error, then close the connection.
@@ -165,10 +173,14 @@ impl Session {
             Message::Text(text) => {
                 let characters = text.text.chars().count();
                 if characters > MAX_TEXT_CHARS {
-                    return Step::Reject(rejection(
-                        proto::error_code::TEXT_TOO_LONG,
-                        format!("text is {characters} characters; the limit is {MAX_TEXT_CHARS}"),
-                    ));
+                    // A shorter text can succeed, so this is a per-Command
+                    // failure like `injection_failed`, not a protocol error.
+                    return Step::Error(Error {
+                        code: proto::error_code::TEXT_TOO_LONG.to_owned(),
+                        message: format!(
+                            "text is {characters} characters; the limit is {MAX_TEXT_CHARS}"
+                        ),
+                    });
                 }
                 self.queue.push(Command::Text { text: text.text });
             }
@@ -459,7 +471,7 @@ mod tests {
     }
 
     #[test]
-    fn an_overlong_text_command_is_rejected_with_a_clear_code() {
+    fn an_overlong_text_command_is_reported_and_the_session_stays_open() {
         let (mut session, now) = started();
         let at_limit = "x".repeat(MAX_TEXT_CHARS);
         assert_eq!(
@@ -468,13 +480,29 @@ mod tests {
         );
 
         let too_long = "x".repeat(MAX_TEXT_CHARS + 1);
-        let Step::Reject(rejection) =
+        let Step::Error(error) =
             session.on_text(&format!(r#"{{"t":"text","text":"{too_long}"}}"#), now)
         else {
-            panic!("an overlong text is rejected");
+            panic!("an overlong text is reported without closing");
         };
-        assert_eq!(rejection.error.code, "text_too_long");
-        assert!(rejection.error.message.contains("1024"));
+        assert_eq!(error.code, "text_too_long");
+        assert!(error.message.contains("1024"));
+
+        // The Session is intact: the next Command still reaches the queue.
+        assert_eq!(
+            session.on_text(r#"{"t":"key","code":30,"down":true}"#, now),
+            Step::Continue
+        );
+        assert_eq!(
+            session.take_commands(),
+            vec![
+                Command::Text { text: at_limit },
+                Command::Key {
+                    code: 30,
+                    down: true
+                },
+            ]
+        );
     }
 
     fn started() -> (Session, Instant) {

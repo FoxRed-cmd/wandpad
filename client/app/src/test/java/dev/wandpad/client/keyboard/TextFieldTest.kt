@@ -55,9 +55,15 @@ class TextFieldTest {
 
         val (after, result) = emoji.let { TextFieldState(draft = it).submit() }
 
-        assertTrue(result == TextSend.TooLong(MAX_TEXT_CODE_POINTS + 1))
+        assertTrue(result == TextSend.TooLong)
         assertEquals("the rejected draft stays editable", emoji, after.draft)
         assertTrue(after.error == TextFieldError.TooLong(MAX_TEXT_CODE_POINTS + 1))
+    }
+
+    @Test
+    fun theTextLimitIsTheHostProtocolLimit() {
+        // docs/spec.md section 5 and host/src/session.rs::MAX_TEXT_CHARS.
+        assertEquals(1024, MAX_TEXT_CODE_POINTS)
     }
 
     @Test
@@ -91,5 +97,23 @@ class TextFieldTest {
             failed.error == TextFieldError.Host("text is 1100 characters; the limit is 1024"),
         )
         assertNull(failed.edit("short").error)
+    }
+
+    @Test
+    fun aHostFailureIsRetiredByAStateChangeButALocalLimitIsNot() {
+        val hostFailure = TextFieldState().hostFailed("the Host lost the text grant")
+        assertNull(
+            "a text_full flip is a new state",
+            hostFailure.capabilityChanged(true).error,
+        )
+
+        val tooLong = TextFieldState(draft = "x".repeat(MAX_TEXT_CODE_POINTS + 1))
+            .submit().first
+        assertTrue(
+            "a draft-local error still describes the draft",
+            tooLong.capabilityChanged(true).error is TextFieldError.TooLong,
+        )
+        assertNull(hostFailure.errorResolved().error)
+        assertTrue(tooLong.errorResolved().error is TextFieldError.TooLong)
     }
 }

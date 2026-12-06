@@ -25,6 +25,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -139,8 +140,9 @@ private fun TextComposer(
         supportingText = {
             when (error) {
                 is TextFieldError.TooLong -> Text(
-                    stringResource(
-                        R.string.keyboard_text_too_long,
+                    pluralStringResource(
+                        R.plurals.keyboard_text_too_long,
+                        error.codePoints,
                         error.codePoints,
                         MAX_TEXT_CODE_POINTS,
                     ),

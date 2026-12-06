@@ -156,7 +156,10 @@ pointer motion, buttons, scroll, plain keys and media; the portal is only a
 text injector (ADR-0001/0002). X11 and Windows do not use the portal at all:
 Windows sends UTF-16 code units through `KEYEVENTF_UNICODE`, and X11 remaps a
 spare keycode to the character's keysym for each press, restoring the original
-mapping afterwards (#11). Both report `text_full: true` without a grant.
+mapping afterwards (#11). Both report `text_full: true` without a grant, but
+only while the backend's keyboard capability is usable: an X11 keymap that
+cannot carry Wandpad's keys reports `text_full: false` and `unavailable`,
+because a `text` Command would be rejected as `capability_denied`.
 
 ### Grant and restore flow
 
@@ -203,7 +206,9 @@ The state shown by the window and `wandpad status` is one of:
 | `unavailable` | probing, no portal, or the screen is locked | `false` |
 
 This table describes the Wayland portal. The X11 and Windows backends show
-`native` and keep `text_full: true`; they never offer a portal action.
+`native` and keep `text_full: true` while their keyboard capability is usable;
+they never offer a portal action. An unusable X11 keymap shows `unavailable`
+with a keyboard-mapping notice instead.
 
 The grant policy is the only place that decides `text_full`; `StatusHandle`
 stores the policy's value and the protocol reads that one live value at send
@@ -230,14 +235,17 @@ being silently dropped. Text is compose-then-send, not live typing.
 One `text` Command is capped at 1024 characters (`session::MAX_TEXT_CHARS`,
 about two seconds at 2 ms per keysym); a longer frame is rejected with
 `text_too_long` instead of stalling the ordered injection path for minutes.
+Like `injection_failed`, that is a recoverable error frame: the Session stays
+open so the user can shorten the text and send again.
 Text and keys/buttons share that one path: a `text` Command is awaited before
 anything queued after it is injected, and if the grant disappears while the
 text waits, the layout fallback types it rather than dropping it.
 
-The fallback remains US-layout keycodes from the keyboard device. Other Host
-layouts still return the visible "only the `us` layout" error until the
-xkbcommon fallback slice; the portal path itself is layout-independent, so a
-granted Host types any layout's characters.
+On Wayland the fallback remains US-layout keycodes from the keyboard device.
+Other Host layouts still return the visible "only the `us` layout" error until
+the xkbcommon fallback slice; the portal path itself is layout-independent, so
+a granted Host types any layout's characters. X11 and Windows do not use this
+fallback for `text`: their backends type each character natively.
 
 Key Commands carry evdev keycodes, so shortcuts and modifier combinations are
 sent as ordinary press/release pairs. Media Commands use the consumer-control
@@ -261,9 +269,10 @@ device: play/pause, next, previous, volume up/down and mute.
   fallback.
 - `host/src/input/unicode.rs` — the pure Unicode → event plan shared by
   Windows (UTF-16 units, surrogate pairs) and X11 (keysyms); newlines become
-  Return, tabs Tab and CRLF one Return.
-- `host/src/input/windows.rs` — `KEYEVENTF_UNICODE` typing in bounded input
-  batches.
+  Return, tabs Tab and CRLF one Return. `windows_batches` puts every 128-record
+  boundary between characters, so a surrogate pair is never split.
+- `host/src/input/windows.rs` — `KEYEVENTF_UNICODE` typing, one `SendInput`
+  call per planned batch.
 - `host/src/input/x11.rs` — temporary remap of a fully unmapped keycode,
   press/release, restore even on failure; the XWayland probe is an ignored
   test that also checks the mapping was restored.
@@ -273,10 +282,11 @@ device: play/pause, next, previous, volume up/down and mute.
   `text_full` updates to attached Sessions.
 
 Layout-keycode routing lives in `host/src/input/wayland/backend.rs`; the
-portal is chosen by the injection worker, so the backend's `text` there is
-always the configured layout (the fallback). On X11 and Windows there is no
-injector: the same worker hands `text` to the backend, which types Unicode
-directly. The backend selection and `--input` behaviour are unchanged.
+portal is chosen by the injection worker, so the Wayland backend's `text`
+there is always the configured layout (the fallback). On X11 and Windows there
+is no injector: the same worker hands `text` to the backend, which types
+Unicode directly (and the fake backend records it). The backend selection and
+`--input` behaviour are unchanged.
 
 ## Manual checks still needed
 
@@ -292,6 +302,14 @@ grant and typing still need a human on the named desktop:
       the greeter remains unsupported after logout.
 - [ ] X11 regression: `--input auto` still chooses XTest and native X11
       clients move.
+- [ ] X11 native text: type `Привет, hello 🎉` into a real X11 text editor,
+      confirm the mixed scripts and one emoji glyph arrive in order, and that
+      `xmodmap -pke` is unchanged afterwards. `wandpad status` should say
+      `native` with `text_full: true`; an X11 keymap that fails the keyboard
+      capability must instead say `unavailable` and `text_full: false`.
+- [ ] Windows native text: type the same string into a Windows 10/11 text
+      editor and confirm one emoji glyph; the Windows adapter has only
+      compile-only evidence so far.
 - [ ] Media keys in a real player (play/pause, next/previous, volume, mute).
 - [ ] Pointer feel: the Client's acceleration plus desktop pointer
       acceleration can compound; record whether the absolute-tablet fallback

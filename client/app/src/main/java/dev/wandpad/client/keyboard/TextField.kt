@@ -4,7 +4,10 @@ package dev.wandpad.client.keyboard
  * The Host's per-Command text limit (`docs/spec.md` section 5).
  *
  * It counts Unicode code points, not UTF-16 units, so an emoji is one
- * character and a draft is judged exactly the way the Host judges it.
+ * character and a draft is judged exactly the way the Host judges it. The Host
+ * constant is `session::MAX_TEXT_CHARS` (1024); protocol 1 has no shared
+ * fixture for the limit, so the two comments point at each other. Keep them
+ * equal.
  */
 const val MAX_TEXT_CODE_POINTS = 1024
 
@@ -16,8 +19,11 @@ sealed interface TextSend {
     /** The whole draft goes out as one `text` Command. */
     data class Send(val text: String) : TextSend
 
-    /** The draft exceeds [MAX_TEXT_CODE_POINTS]; nothing was sent. */
-    data class TooLong(val codePoints: Int) : TextSend
+    /**
+     * The draft exceeds [MAX_TEXT_CODE_POINTS]; nothing was sent. The count
+     * lives once, in [TextFieldError.TooLong].
+     */
+    data object TooLong : TextSend
 }
 
 /** A visible failure in the text field. */
@@ -25,7 +31,7 @@ sealed interface TextFieldError {
     /** The draft is too long; the Host would reject it with `text_too_long`. */
     data class TooLong(val codePoints: Int) : TextFieldError
 
-    /** The Host reported `text_too_long` or `injection_failed`. */
+    /** The Host rejected the `text` Command (for example `text_too_long`). */
     data class Host(val message: String) : TextFieldError
 }
 
@@ -49,12 +55,26 @@ data class TextFieldState(
     /** The user typed or pasted; an old error no longer describes the draft. */
     fun edit(value: String): TextFieldState = copy(draft = value, error = null)
 
-    /** A live `text_full` value arrived from the Host. */
-    fun capabilityChanged(full: Boolean): TextFieldState = copy(textFull = full)
+    /**
+     * A live `text_full` value arrived from the Host. A capability change
+     * retires a Host error raised by the previous state; a local TooLong
+     * still describes the draft and stays.
+     */
+    fun capabilityChanged(full: Boolean): TextFieldState = copy(
+        textFull = full,
+        error = if (error is TextFieldError.Host) null else error,
+    )
 
     /** The Host reported a text failure for this Session. */
     fun hostFailed(message: String): TextFieldState =
         copy(error = TextFieldError.Host(message))
+
+    /**
+     * The Host's text failure no longer applies (a new Session state or a
+     * capability update). Local draft validation is left alone.
+     */
+    fun errorResolved(): TextFieldState =
+        if (error is TextFieldError.Host) copy(error = null) else this
 
     /**
      * One Send. Returns the cleared state and at most one Command.
@@ -67,8 +87,7 @@ data class TextFieldState(
         return when {
             draft.isBlank() -> this to TextSend.Nothing
             codePoints > MAX_TEXT_CODE_POINTS -> {
-                copy(error = TextFieldError.TooLong(codePoints)) to
-                    TextSend.TooLong(codePoints)
+                copy(error = TextFieldError.TooLong(codePoints)) to TextSend.TooLong
             }
             else -> copy(draft = "", error = null) to TextSend.Send(draft)
         }

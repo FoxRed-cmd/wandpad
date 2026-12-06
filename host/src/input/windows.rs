@@ -19,7 +19,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use crate::proto::{MediaAction, MouseButton};
 
 use super::keymap;
-use super::unicode::{self, WindowsTextEvent};
+use super::unicode::{self, WindowsInput};
 use super::wheel::windows_scroll;
 use super::{Capabilities, InputBackend, InputError, InputResult, MAX_NOTCHES, take_whole};
 
@@ -46,8 +46,8 @@ impl KeyStroke {
 ///
 /// The limit is not a hard OS maximum; it keeps one `text` Command from
 /// building one huge input array (the desktop input queue is also bounded) and
-/// lets a long paste make progress before the next batch. A surrogate pair is
-/// always added whole, so a batch can never split it.
+/// lets a long paste make progress before the next batch. Boundaries are
+/// placed between characters, so a surrogate pair is never split.
 const TEXT_BATCH_INPUTS: usize = 128;
 
 /// One keyboard transition as a `SendInput` record.
@@ -77,6 +77,20 @@ fn key_input(stroke: KeyStroke, down: bool) -> INPUT {
                 dwExtraInfo: 0,
             },
         },
+    }
+}
+
+/// Build the `INPUT` for one planned text record.
+fn input_record(input: WindowsInput) -> INPUT {
+    match input {
+        WindowsInput::Unicode { unit, down } => unicode_input(unit, down),
+        WindowsInput::Scan { scan, down } => key_input(
+            KeyStroke::Scan {
+                scan,
+                extended: false,
+            },
+            down,
+        ),
     }
 }
 
@@ -162,32 +176,13 @@ impl WindowsBackend {
     ///
     /// The text is planned first and then sent in order in bounded batches; a
     /// `SendInput` that accepts only part of a batch is an error, never a
-    /// silent drop. The error frame reaches the Client through the injection
-    /// worker while the Session stays open.
+    /// silent drop. Batch boundaries fall between characters, so a surrogate
+    /// pair is never split across two calls. The error frame reaches the
+    /// Client through the injection worker while the Session stays open.
     fn type_text(&self, text: &str) -> InputResult {
-        let mut batch: Vec<INPUT> = Vec::with_capacity(TEXT_BATCH_INPUTS);
-        for event in unicode::windows_events(text) {
-            match event {
-                WindowsTextEvent::Unit(unit) => {
-                    batch.push(unicode_input(unit, true));
-                    batch.push(unicode_input(unit, false));
-                }
-                WindowsTextEvent::Control(control) => {
-                    let stroke = KeyStroke::Scan {
-                        scan: control.windows_scan(),
-                        extended: false,
-                    };
-                    batch.push(key_input(stroke, true));
-                    batch.push(key_input(stroke, false));
-                }
-            }
-            if batch.len() >= TEXT_BATCH_INPUTS {
-                self.send(&batch)?;
-                batch.clear();
-            }
-        }
-        if !batch.is_empty() {
-            self.send(&batch)?;
+        for batch in unicode::windows_batches(text, TEXT_BATCH_INPUTS) {
+            let inputs: Vec<INPUT> = batch.into_iter().map(input_record).collect();
+            self.send(&inputs)?;
         }
         Ok(())
     }

@@ -302,10 +302,14 @@ fun SessionScreen(
             textField = textField.capabilityChanged(connected.textFull)
         }
     }
-    LaunchedEffect(connected?.notice) {
-        val notice = connected?.notice
-        if (!notice.isNullOrBlank()) {
-            textField = textField.hostFailed(notice)
+    LaunchedEffect(connected?.textError) {
+        if (connected != null) {
+            val error = connected.textError
+            textField = if (error.isNullOrBlank()) {
+                textField.errorResolved()
+            } else {
+                textField.hostFailed(error)
+            }
         }
     }
 
@@ -337,6 +341,7 @@ fun SessionScreen(
     LaunchedEffect(state) {
         if (state !is SessionState.Connected) {
             keyboardController.releaseAll()
+            textField = textField.errorResolved()
         }
     }
 
@@ -346,6 +351,17 @@ fun SessionScreen(
             .systemBarsPadding(),
     ) {
         StatusRow(state)
+        // A key/button/scroll/media failure is not a text problem: show it
+        // beside the Session, not in the text field.
+        val sessionNotice = (state as? SessionState.Connected)?.notice
+        if (!sessionNotice.isNullOrBlank()) {
+            Text(
+                text = stringResource(R.string.session_input_error, sessionNotice),
+                color = MaterialTheme.colorScheme.error,
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+            )
+        }
         when (state) {
             is SessionState.Connected -> {
                 val keyboardAvailable = Capability.KEYBOARD in state.capabilities

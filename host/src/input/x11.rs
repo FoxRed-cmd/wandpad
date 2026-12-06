@@ -16,39 +16,13 @@ use x11rb::rust_connection::RustConnection;
 use crate::proto::{MediaAction, MouseButton};
 use crate::text::keysym::{XK_BACKSPACE, XK_RETURN, XK_TAB};
 
-use super::keymap;
+use super::keymap::{self, Keymap};
 use super::unicode::{self, ControlKey, X11TextEvent};
 use super::wheel::x11_scroll;
 use super::{Capabilities, InputBackend, InputError, InputResult, MAX_NOTCHES, take_whole};
 
 /// XTest motion `detail` value for relative coordinates.
 const RELATIVE: u8 = 1;
-
-/// The keymap view of one server, used for capability checks and media
-/// keycode lookup.
-#[derive(Debug)]
-struct Keymap {
-    keysyms: Vec<u32>,
-    per_keycode: u8,
-    first_keycode: u8,
-    max_keycode: u8,
-}
-
-impl Keymap {
-    /// Whether every key this backend can send is actually mapped.
-    fn keyboard_usable(&self) -> bool {
-        keymap::x11_keyboard_usable(
-            &self.keysyms,
-            self.per_keycode,
-            self.first_keycode,
-            self.max_keycode,
-        )
-    }
-
-    fn keycode_for(&self, keysym: u32) -> Option<u8> {
-        keymap::find_keysym_keycode(&self.keysyms, self.per_keycode, self.first_keycode, keysym)
-    }
-}
 
 /// Capabilities are what the backend can really deliver, not what the trait
 /// could in principle deliver. Mouse/scroll always work through XTest; the
@@ -110,12 +84,12 @@ impl X11Backend {
         let keycode_count = max_keycode.saturating_sub(first_keycode) + 1;
         let keymap = match connection.get_keyboard_mapping(first_keycode, keycode_count) {
             Ok(cookie) => match cookie.reply() {
-                Ok(mapping) => Some(Keymap {
-                    keysyms: mapping.keysyms,
-                    per_keycode: mapping.keysyms_per_keycode,
+                Ok(mapping) => Some(Keymap::new(
+                    mapping.keysyms,
+                    mapping.keysyms_per_keycode,
                     first_keycode,
                     max_keycode,
-                }),
+                )),
                 Err(error) => {
                     eprintln!(
                         "wandpad: cannot read the X11 keyboard mapping ({error}); \
@@ -164,7 +138,7 @@ impl X11Backend {
     }
 
     /// Read the server's full keyboard mapping as it is right now.
-    fn current_mapping(&self) -> Result<(Vec<u32>, u8, u8, u8), InputError> {
+    fn current_mapping(&self) -> Result<Keymap, InputError> {
         let setup = self.connection.setup();
         let first = setup.min_keycode;
         let max = setup.max_keycode;
@@ -175,7 +149,12 @@ impl X11Backend {
             .map_err(|error| InputError::new(format!("cannot request the X11 keymap: {error}")))?
             .reply()
             .map_err(|error| InputError::new(format!("cannot read the X11 keymap: {error}")))?;
-        Ok((reply.keysyms, reply.keysyms_per_keycode, first, max))
+        Ok(Keymap::new(
+            reply.keysyms,
+            reply.keysyms_per_keycode,
+            first,
+            max,
+        ))
     }
 
     /// Replace one keycode's keysyms and wait until the server applied it.
@@ -222,21 +201,20 @@ impl X11Backend {
             return Ok(());
         }
         let events = unicode::x11_events(text);
-        if events.is_empty() {
-            return Ok(());
-        }
 
         let _serialized = self.text.lock().expect("x11 text lock");
-        let (keysyms, per_keycode, first_keycode, max_keycode) = self.current_mapping()?;
-        let keycode = keymap::find_spare_keycode(&keysyms, per_keycode, first_keycode, max_keycode)
-            .ok_or_else(|| {
-                InputError::new(
-                    "the X11 server has no unused keycode left for Unicode text; \
+        let keymap = self.current_mapping()?;
+        let keycode = keymap.spare_keycode().ok_or_else(|| {
+            InputError::new(
+                "the X11 server has no unused keycode left for Unicode text; \
                  free a keycode or use the uinput backend",
-                )
-            })?;
-        let start = usize::from(keycode - first_keycode) * usize::from(per_keycode);
-        let original = keysyms[start..start + usize::from(per_keycode)].to_vec();
+            )
+        })?;
+        let per_keycode = keymap.per_keycode();
+        let original = keymap
+            .keysyms_for(keycode)
+            .expect("a spare keycode is inside the mapping")
+            .to_vec();
 
         let typed = self.send_text_events(&events, keycode, per_keycode);
         let restored = self.set_keycode_mapping(keycode, per_keycode, &original);
@@ -370,8 +348,7 @@ impl InputBackend for X11Backend {
                  add the XF86 keysym to the layout or use another backend"
             )));
         };
-        self.fake(xproto::KEY_PRESS_EVENT, keycode, 0, 0)?;
-        self.fake(xproto::KEY_RELEASE_EVENT, keycode, 0, 0)
+        self.press_keycode(keycode)
     }
 }
 
@@ -403,12 +380,7 @@ mod tests {
     }
 
     fn keymap(keysyms: Vec<u32>, per_keycode: u8) -> Keymap {
-        Keymap {
-            keysyms,
-            per_keycode,
-            first_keycode: 8,
-            max_keycode: 255,
-        }
+        Keymap::new(keysyms, per_keycode, 8, 255)
     }
 
     #[test]
@@ -447,9 +419,9 @@ mod tests {
         let backend = X11Backend::new().expect("connect to the X11 display");
         let connection = &backend.connection;
         let root = backend.root;
-        let (before, per_keycode, first_keycode, max_keycode) =
-            backend.current_mapping().expect("read the keymap");
-        let keycode = keymap::find_spare_keycode(&before, per_keycode, first_keycode, max_keycode)
+        let before = backend.current_mapping().expect("read the keymap");
+        let keycode = before
+            .spare_keycode()
             .expect("a free keycode on the test display");
 
         let window = connection.generate_id().expect("allocate a window id");
@@ -488,9 +460,15 @@ mod tests {
             .is_ok();
         connection.sync().expect("sync the scratch window");
         if !grabbed {
-            println!(
+            // Without the grab the synthetic keys would go to whatever window
+            // has focus: never type into an unrelated application.
+            connection
+                .destroy_window(window)
+                .expect("destroy the scratch window");
+            connection.sync().expect("sync the cleanup");
+            panic!(
                 "X11 text probe: could not grab keycode {keycode}; \
-                 only the mapping restore can be checked here"
+                 refusing to type into an ungrabbed window"
             );
         }
 
@@ -512,9 +490,10 @@ mod tests {
             sleep(Duration::from_millis(2));
         }
 
-        let after = backend.current_mapping().expect("read the keymap back").0;
+        let after = backend.current_mapping().expect("read the keymap back");
         assert_eq!(
-            before, after,
+            before.keysyms(),
+            after.keysyms(),
             "typing must restore every keysym it temporarily replaced"
         );
         println!(
@@ -537,11 +516,9 @@ mod tests {
             assert_eq!(releases, presses);
         }
 
-        if grabbed {
-            connection
-                .ungrab_key(keycode, window, xproto::ModMask::ANY)
-                .expect("release the probe key grab");
-        }
+        connection
+            .ungrab_key(keycode, window, xproto::ModMask::ANY)
+            .expect("release the probe key grab");
         connection
             .destroy_window(window)
             .expect("destroy the scratch window");
