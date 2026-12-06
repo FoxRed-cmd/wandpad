@@ -15,6 +15,16 @@ use tokio::sync::Notify;
 
 use crate::input::{Capabilities, Command};
 use crate::proto::{self, CloseDecision, Error, Message, MouseButton, Pong, Rejection};
+use crate::status::TextFull;
+
+/// The longest single `text` Command the Host accepts.
+///
+/// The portal types one keysym per character with the documented 2 ms pause,
+/// so 1024 characters take about two seconds. Without a bound a pasted novel
+/// would hold the injection worker for minutes; the Client gets a clear
+/// `text_too_long` error instead. Pings, pongs and a disconnect stay
+/// responsive because they never wait for the text.
+pub const MAX_TEXT_CHARS: usize = 1024;
 
 /// Tunables for one Session.
 #[derive(Debug, Clone)]
@@ -23,8 +33,10 @@ pub struct SessionConfig {
     pub host_name: String,
     /// Host version advertised in `challenge`.
     pub version: String,
-    /// Whether the Host can type arbitrary Unicode.
-    pub text_full: bool,
+    /// The Host's live full-text capability. Every advertisement
+    /// (`hello_ok`, `challenge`, `auth_ok`, mid-Session `text_full`) reads
+    /// this one value at send time.
+    pub text_full: TextFull,
     /// What the chosen input backend can inject.
     pub capabilities: Capabilities,
     /// How often the connection checks for silence.
@@ -42,7 +54,7 @@ impl Default for SessionConfig {
         Self {
             host_name: "wandpad".to_owned(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
-            text_full: false,
+            text_full: TextFull::new(false),
             capabilities: Capabilities::ALL,
             heartbeat_interval: Duration::from_secs(1),
             silence_timeout: Duration::from_secs(4),
@@ -150,7 +162,16 @@ impl Session {
                     down: key.down,
                 });
             }
-            Message::Text(text) => self.queue.push(Command::Text { text: text.text }),
+            Message::Text(text) => {
+                let characters = text.text.chars().count();
+                if characters > MAX_TEXT_CHARS {
+                    return Step::Reject(rejection(
+                        proto::error_code::TEXT_TOO_LONG,
+                        format!("text is {characters} characters; the limit is {MAX_TEXT_CHARS}"),
+                    ));
+                }
+                self.queue.push(Command::Text { text: text.text });
+            }
             Message::Media(media) => self.queue.push(Command::Media {
                 action: media.action,
             }),
@@ -432,9 +453,28 @@ mod tests {
         SessionConfig {
             host_name: "desk".to_owned(),
             version: "0.1.0".to_owned(),
-            text_full: true,
+            text_full: TextFull::from(true),
             ..SessionConfig::default()
         }
+    }
+
+    #[test]
+    fn an_overlong_text_command_is_rejected_with_a_clear_code() {
+        let (mut session, now) = started();
+        let at_limit = "x".repeat(MAX_TEXT_CHARS);
+        assert_eq!(
+            session.on_text(&format!(r#"{{"t":"text","text":"{at_limit}"}}"#), now),
+            Step::Continue
+        );
+
+        let too_long = "x".repeat(MAX_TEXT_CHARS + 1);
+        let Step::Reject(rejection) =
+            session.on_text(&format!(r#"{{"t":"text","text":"{too_long}"}}"#), now)
+        else {
+            panic!("an overlong text is rejected");
+        };
+        assert_eq!(rejection.error.code, "text_too_long");
+        assert!(rejection.error.message.contains("1024"));
     }
 
     fn started() -> (Session, Instant) {

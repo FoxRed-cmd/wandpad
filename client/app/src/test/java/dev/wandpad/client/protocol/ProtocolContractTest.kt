@@ -60,6 +60,16 @@ class ProtocolContractTest {
     }
 
     @Test
+    fun textFullUpdatesCarryTheLiveCapability() {
+        val revoked = Protocol.decode(File(fixtures, "text_full.json").readText())
+        assertTrue("expected TextFull, got $revoked", revoked is TextFull)
+        assertEquals(false, (revoked as TextFull).v)
+
+        val granted = Protocol.decode("""{"t":"text_full","v":true}""") as TextFull
+        assertEquals(true, granted.v)
+    }
+
+    @Test
     fun helloNegotiatesProtocolVersionOne() {
         val hello = Protocol.decode(File(fixtures, "hello.json").readText()) as Hello
 

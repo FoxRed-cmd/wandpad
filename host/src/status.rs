@@ -3,10 +3,19 @@
 //! `docs/spec.md` §8 asks the window to show the port, whether the listener is
 //! running and the active Session state. The same snapshot is what
 //! `wandpad status` prints, so both surfaces stay consistent.
+//!
+//! `text_full` is a live value, not a copy: the grant policy is the only
+//! decider, and the protocol advertises whatever [`TextFull`] holds at the
+//! moment a frame is sent. A `watch` channel wakes the live Sessions when the
+//! value flips so they can tell the Client.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use tokio::sync::watch;
+
 use crate::identity::Fingerprint;
+use crate::text::TextState;
 
 /// One immutable view of the Host at a point in time.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,9 +26,14 @@ pub struct HostStatus {
     pub listening: bool,
     /// How many Sessions are connected right now.
     pub active_sessions: usize,
-    /// Whether the Host can type arbitrary Unicode (placeholder until the
-    /// portal/back-end slices land).
+    /// Whether the Host can type arbitrary Unicode right now, read from the
+    /// one live [`TextFull`] value.
     pub text_full: bool,
+    /// The reason behind `text_full`: unavailable, needs grant, granted or
+    /// restore failed.
+    pub text_state: TextState,
+    /// A short explanation for the window banner when full text is limited.
+    pub text_notice: Option<String>,
     /// The stable Host identity the Client pins. `None` before the identity is
     /// loaded.
     pub identity_fingerprint: Option<Fingerprint>,
@@ -32,17 +46,58 @@ impl HostStatus {
             "running on port {}; {}; full text {}",
             self.port,
             session_summary(self.active_sessions),
-            if self.text_full {
-                "available"
-            } else {
-                "unavailable"
-            }
+            self.text_state.label()
         );
         if let Some(fingerprint) = &self.identity_fingerprint {
             use std::fmt::Write as _;
             let _ = write!(summary, "; host identity {fingerprint}");
         }
         summary
+    }
+}
+
+/// A cloneable view of the Host's one live `text_full` value.
+///
+/// The text controller writes it from the grant policy's snapshot; the
+/// protocol reads it at send time and subscribes for mid-Session updates. No
+/// other surface keeps its own copy, so the window, the CLI, `hello_ok` and a
+/// running Session cannot disagree about how much text the Host can type.
+#[derive(Debug, Clone)]
+pub struct TextFull {
+    value: Arc<AtomicBool>,
+    updates: Arc<watch::Sender<bool>>,
+}
+
+impl TextFull {
+    /// A value that starts at `text_full`.
+    pub fn new(text_full: bool) -> Self {
+        let (updates, _) = watch::channel(text_full);
+        Self {
+            value: Arc::new(AtomicBool::new(text_full)),
+            updates: Arc::new(updates),
+        }
+    }
+
+    /// Whether full text is available right now.
+    pub fn get(&self) -> bool {
+        self.value.load(Ordering::SeqCst)
+    }
+
+    /// Wake whenever [`TextFull::get`] changes.
+    pub fn subscribe(&self) -> watch::Receiver<bool> {
+        self.updates.subscribe()
+    }
+
+    fn set(&self, text_full: bool) {
+        if self.value.swap(text_full, Ordering::SeqCst) != text_full {
+            self.updates.send_replace(text_full);
+        }
+    }
+}
+
+impl From<bool> for TextFull {
+    fn from(text_full: bool) -> Self {
+        Self::new(text_full)
     }
 }
 
@@ -59,20 +114,44 @@ pub fn session_summary(active_sessions: usize) -> String {
 #[derive(Debug, Clone)]
 pub struct StatusHandle {
     inner: Arc<Mutex<HostStatus>>,
+    text_full: TextFull,
 }
 
 impl StatusHandle {
-    /// A handle that is not listening yet.
-    pub fn new(port: u16, text_full: bool) -> Self {
+    /// A handle that is not listening yet and knows nothing about full text.
+    pub fn new(port: u16) -> Self {
         Self {
             inner: Arc::new(Mutex::new(HostStatus {
                 port,
                 listening: false,
                 active_sessions: 0,
-                text_full,
+                text_full: false,
+                text_state: TextState::Unavailable,
+                text_notice: None,
                 identity_fingerprint: None,
             })),
+            text_full: TextFull::new(false),
         }
+    }
+
+    /// The live `text_full` value, for the protocol and the text controller.
+    pub fn text_full(&self) -> TextFull {
+        self.text_full.clone()
+    }
+
+    /// Record the full-text state, its explanation and the policy's
+    /// authoritative `text_full`.
+    ///
+    /// `text_full` comes from the grant policy's [`crate::text::Snapshot`]; it
+    /// is stored here only so the window and the CLI read one consistent
+    /// snapshot. No surface derives it again.
+    pub fn set_text(&self, state: TextState, notice: Option<String>, text_full: bool) {
+        // Publish the state and the live value under one lock so a snapshot
+        // can never pair the new state with the previous `text_full`.
+        let mut status = self.lock();
+        self.text_full.set(text_full);
+        status.text_state = state;
+        status.text_notice = notice;
     }
 
     /// Record the stable Host identity shown to the user and pinned by Clients.
@@ -106,7 +185,9 @@ impl StatusHandle {
 
     /// A consistent copy of the current state.
     pub fn snapshot(&self) -> HostStatus {
-        self.lock().clone()
+        let mut status = self.lock().clone();
+        status.text_full = self.text_full.get();
+        status
     }
 
     /// The one-line state printed by `wandpad status`.
@@ -123,17 +204,21 @@ impl StatusHandle {
 mod tests {
     use super::*;
 
+    const P: u16 = 17321;
+
     #[test]
     fn a_new_handle_is_idle_and_not_listening() {
-        let status = StatusHandle::new(17321, false);
+        let status = StatusHandle::new(P);
 
         assert_eq!(
             status.snapshot(),
             HostStatus {
-                port: 17321,
+                port: P,
                 listening: false,
                 active_sessions: 0,
                 text_full: false,
+                text_state: TextState::Unavailable,
+                text_notice: None,
                 identity_fingerprint: None,
             }
         );
@@ -141,7 +226,7 @@ mod tests {
 
     #[test]
     fn listening_and_sessions_are_reflected_in_the_summary() {
-        let status = StatusHandle::new(17321, false);
+        let status = StatusHandle::new(P);
         status.set_listening(18000);
         status.session_started();
 
@@ -152,6 +237,8 @@ mod tests {
                 listening: true,
                 active_sessions: 1,
                 text_full: false,
+                text_state: TextState::Unavailable,
+                text_notice: None,
                 identity_fingerprint: None,
             }
         );
@@ -163,7 +250,7 @@ mod tests {
 
     #[test]
     fn the_identity_fingerprint_is_part_of_the_status_summary() {
-        let status = StatusHandle::new(17321, false);
+        let status = StatusHandle::new(P);
         let fingerprint = Fingerprint::from_bytes([0xAB; 32]);
         status.set_identity_fingerprint(fingerprint);
 
@@ -177,7 +264,7 @@ mod tests {
 
     #[test]
     fn session_count_never_underflows() {
-        let status = StatusHandle::new(17321, false);
+        let status = StatusHandle::new(P);
         status.session_ended();
 
         assert_eq!(status.snapshot().active_sessions, 0);
@@ -189,19 +276,91 @@ mod tests {
 
     #[test]
     fn several_sessions_are_pluralized_and_full_text_is_reported() {
-        let status = StatusHandle::new(17321, true);
+        let status = StatusHandle::new(P);
+        status.set_text(TextState::Granted, None, true);
         status.session_started();
         status.session_started();
 
         assert_eq!(
             status.summary(),
-            "running on port 17321; 2 active Sessions; full text available"
+            "running on port 17321; 2 active Sessions; full text granted"
         );
     }
 
     #[test]
+    fn text_full_follows_the_policy_value_that_was_recorded() {
+        let status = StatusHandle::new(P);
+
+        status.set_text(
+            TextState::NeedsGrant,
+            Some("needs a grant".to_owned()),
+            false,
+        );
+        assert!(!status.snapshot().text_full);
+        assert_eq!(status.snapshot().text_state, TextState::NeedsGrant);
+        assert_eq!(
+            status.summary(),
+            "running on port 17321; no active Session; full text needs grant"
+        );
+
+        status.set_text(TextState::Granted, None, true);
+        assert!(status.snapshot().text_full);
+        assert_eq!(
+            status.summary(),
+            "running on port 17321; no active Session; full text granted"
+        );
+
+        status.set_text(
+            TextState::RestoreFailed,
+            Some("the token expired".to_owned()),
+            false,
+        );
+        assert!(!status.snapshot().text_full);
+        assert_eq!(
+            status.summary(),
+            "running on port 17321; no active Session; full text restore failed"
+        );
+        assert_eq!(
+            status.snapshot().text_notice.as_deref(),
+            Some("the token expired")
+        );
+    }
+
+    #[test]
+    fn the_live_value_and_the_snapshot_cannot_disagree() {
+        let status = StatusHandle::new(P);
+        let live = status.text_full();
+
+        status.set_text(TextState::Granted, None, true);
+        assert!(live.get());
+        assert!(status.snapshot().text_full);
+
+        status.set_text(TextState::NeedsGrant, None, false);
+        assert!(!live.get());
+        assert!(!status.snapshot().text_full);
+    }
+
+    #[test]
+    fn subscribers_are_woken_only_when_the_value_flips() {
+        let status = StatusHandle::new(P);
+        let mut updates = status.text_full().subscribe();
+
+        assert!(updates.has_changed().is_ok_and(|changed| !changed));
+
+        status.set_text(TextState::NeedsGrant, None, false);
+        assert!(
+            !updates.has_changed().expect("the channel stays open"),
+            "recording the same value must not wake a Session"
+        );
+
+        status.set_text(TextState::Granted, None, true);
+        assert!(updates.has_changed().expect("the channel stays open"));
+        assert!(*updates.borrow_and_update());
+    }
+
+    #[test]
     fn clones_share_the_same_state() {
-        let status = StatusHandle::new(17321, false);
+        let status = StatusHandle::new(P);
         let clone = status.clone();
         clone.session_started();
 
@@ -217,7 +376,7 @@ mod tests {
 
     #[test]
     fn a_stopped_listener_is_not_reported_as_running() {
-        let status = StatusHandle::new(17321, false);
+        let status = StatusHandle::new(P);
         status.set_listening(18000);
 
         status.set_stopped();

@@ -27,7 +27,7 @@ async fn start() -> RunningHost {
         SessionConfig {
             host_name: "desk".to_owned(),
             version: "0.1.0".to_owned(),
-            text_full: true,
+            text_full: true.into(),
             ..SessionConfig::default()
         },
     )
@@ -323,7 +323,7 @@ async fn a_mouse_only_backend_never_grants_keyboard_or_media() {
         SessionConfig {
             host_name: "desk".to_owned(),
             version: "0.1.0".to_owned(),
-            text_full: true,
+            text_full: true.into(),
             ..SessionConfig::default()
         },
     )

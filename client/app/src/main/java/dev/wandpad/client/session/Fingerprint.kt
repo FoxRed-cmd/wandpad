@@ -56,4 +56,3 @@ data class Fingerprint private constructor(val hex: String) {
         }
     }
 }
-

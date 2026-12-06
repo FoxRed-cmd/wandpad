@@ -16,6 +16,7 @@ import dev.wandpad.client.protocol.Ping
 import dev.wandpad.client.protocol.Pong
 import dev.wandpad.client.protocol.Protocol
 import dev.wandpad.client.protocol.ProtocolError
+import dev.wandpad.client.protocol.TextFull
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -72,11 +73,18 @@ class HostConnection(
     @Volatile
     private var hostVersion: String = ""
 
+    /**
+     * The Host's live full-text capability. `hello_ok`/`challenge`/`auth_ok`
+     * seed it and a `text_full` message updates it while the Session is open.
+     */
     @Volatile
     private var textFull: Boolean = false
 
     @Volatile
     private var capabilities: Set<dev.wandpad.client.protocol.Capability> = emptySet()
+
+    @Volatile
+    private var lastRttMs: Long? = null
 
     @Volatile
     private var lastPongMs = 0L
@@ -152,7 +160,7 @@ class HostConnection(
         }
     }
 
-    private fun connectedState(rttMs: Long? = null): SessionState.Connected =
+    private fun connectedState(rttMs: Long? = lastRttMs): SessionState.Connected =
         SessionState.Connected(
             hostName = hostName,
             version = hostVersion,
@@ -204,9 +212,21 @@ class HostConnection(
         startHeartbeat()
     }
 
+    /** The Host's grant was made, lost, denied or suspended by the lock screen. */
+    private fun onTextFull(update: TextFull) {
+        // Only an authenticated Session may update the capability; a frame
+        // before `auth_ok` must not make the UI look connected.
+        if (!connected) {
+            return
+        }
+        textFull = update.v
+        onState(connectedState())
+    }
+
     private fun onPong(pong: Pong) {
         lastPongMs = System.currentTimeMillis()
         val rtt = (lastPongMs - pong.ts).coerceAtLeast(0L)
+        lastRttMs = rtt
         onState(connectedState(rtt))
     }
 
@@ -242,6 +262,7 @@ class HostConnection(
 
             when (message) {
                 is HelloOk -> onHelloOk(message)
+                is TextFull -> onTextFull(message)
                 is Challenge -> onChallenge(message)
                 is AuthOk -> onAuthOk(message)
                 is AuthFail -> {

@@ -201,6 +201,21 @@ data class Text(
     override val type: String get() = serializer().descriptor.serialName
 }
 
+/**
+ * H→C: the Host's full-text capability changed while the Session is open.
+ *
+ * `hello_ok` carries the value at handshake time; this keeps the Client
+ * truthful when a grant is made, denied, lost or suspended by the lock
+ * screen. The field is `v` so the payload stays a single boolean.
+ */
+@Serializable
+@SerialName("text_full")
+data class TextFull(
+    val v: Boolean,
+) : Message() {
+    override val type: String get() = serializer().descriptor.serialName
+}
+
 /** C→H: a media key press. */
 @Serializable
 @SerialName("media")

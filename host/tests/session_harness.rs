@@ -10,6 +10,8 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use wandpad::input::{Capabilities, Command, InputBackend, InputError, InputResult};
 use wandpad::proto::{self, MediaAction, Message, MouseButton};
 use wandpad::session::SessionConfig;
+use wandpad::status::TextFull;
+use wandpad::text::TextState;
 
 use crate::common::{RunningHost, Ws};
 
@@ -24,7 +26,7 @@ fn config() -> SessionConfig {
     SessionConfig {
         host_name: "desk".to_owned(),
         version: "0.1.0".to_owned(),
-        text_full: true,
+        text_full: TextFull::from(true),
         ..SessionConfig::default()
     }
 }
@@ -178,6 +180,113 @@ async fn a_socket_is_only_counted_as_a_session_after_auth() {
     .await
     .expect("the Session count drops when the socket closes");
 
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn hello_ok_and_challenge_advertise_the_live_full_text_state() {
+    let host = RunningHost::start_paired("session-live-text", config()).await;
+    host.status.set_text(TextState::NeedsGrant, None, false);
+    let mut socket = host.connect().await;
+
+    send(&mut socket, HELLO).await;
+    let Message::HelloOk(hello_ok) = timeout(DEADLINE, next_message(&mut socket))
+        .await
+        .expect("hello is answered")
+        .expect("the connection stays open")
+    else {
+        panic!("expected hello_ok");
+    };
+    assert!(
+        !hello_ok.text_full,
+        "hello_ok must read the live value, not one sampled at accept"
+    );
+    let Message::Challenge(challenge) = timeout(DEADLINE, next_message(&mut socket))
+        .await
+        .expect("the challenge follows")
+        .expect("the connection stays open")
+    else {
+        panic!("expected challenge");
+    };
+    assert!(!challenge.text_full);
+
+    drop(socket);
+
+    host.status.set_text(TextState::Granted, None, true);
+    let mut socket = host.connect().await;
+    send(&mut socket, HELLO).await;
+    let Message::HelloOk(hello_ok) = timeout(DEADLINE, next_message(&mut socket))
+        .await
+        .expect("hello is answered")
+        .expect("the connection stays open")
+    else {
+        panic!("expected hello_ok");
+    };
+    assert!(hello_ok.text_full, "a live grant is advertised at once");
+
+    drop(socket);
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn an_attached_session_is_told_when_text_full_flips() {
+    let host = RunningHost::start_paired("session-text-update", config()).await;
+    let mut socket = host.connect().await;
+    host.login(&mut socket).await;
+
+    host.status.set_text(
+        TextState::NeedsGrant,
+        Some("the grant was lost".to_owned()),
+        false,
+    );
+    let message = timeout(DEADLINE, next_message(&mut socket))
+        .await
+        .expect("a flip reaches the Client")
+        .expect("the connection stays open");
+    assert_eq!(
+        message,
+        Message::TextFull(proto::TextFullUpdate { v: false }),
+        "the Client must see the lost grant, not the handshake value"
+    );
+
+    host.status.set_text(TextState::Granted, None, true);
+    let message = timeout(DEADLINE, next_message(&mut socket))
+        .await
+        .expect("the grant reaches the Client")
+        .expect("the connection stays open");
+    assert_eq!(
+        message,
+        Message::TextFull(proto::TextFullUpdate { v: true })
+    );
+
+    // Recording the same value again does not spam the Client.
+    host.status.set_text(TextState::Granted, None, true);
+    assert!(
+        timeout(Duration::from_millis(100), next_message(&mut socket))
+            .await
+            .is_err(),
+        "an unchanged value sends no frame"
+    );
+
+    drop(socket);
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn a_socket_without_hello_is_not_told_about_text_full() {
+    let host = RunningHost::start_paired("session-text-before-hello", config()).await;
+    let mut socket = host.connect().await;
+
+    host.status.set_text(TextState::NeedsGrant, None, false);
+
+    assert!(
+        timeout(Duration::from_millis(100), next_message(&mut socket))
+            .await
+            .is_err(),
+        "a socket is not a Session until auth starts it"
+    );
+
+    drop(socket);
     host.stop().await;
 }
 

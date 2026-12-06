@@ -15,6 +15,7 @@ use crate::single_instance::{
     self, Control, InstanceLock, IpcServer, REQUEST_SHOW, REQUEST_STATUS,
 };
 use crate::status::StatusHandle;
+use crate::text::{TextController, TokenStore};
 use crate::ui;
 
 /// Wireless pad, keyboard and media remote for a computer.
@@ -117,7 +118,7 @@ fn host(port_override: Option<u16>, input: BackendChoice) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-    let status = StatusHandle::new(port, false);
+    let status = StatusHandle::new(port);
 
     let ipc = match start_ipc(&status, Arc::clone(&control)) {
         Ok(ipc) => ipc,
@@ -135,12 +136,16 @@ fn host(port_override: Option<u16>, input: BackendChoice) -> ExitCode {
         }
     };
 
+    // The portal worker owns the grant and the restore token. Backends
+    // without a portal get a controller that truthfully reports unavailable.
+    let text = text_controller(&runtime, status.clone(), selection.kind);
     let backend_capabilities = selection.backend.capabilities();
     let (server, address) = match bind_listener(
         &runtime,
         port,
         &status,
         selection.backend,
+        Some(Arc::new(text.clone())),
         identity,
         Arc::clone(&pairing),
     ) {
@@ -171,6 +176,7 @@ fn host(port_override: Option<u16>, input: BackendChoice) -> ExitCode {
         pairing,
         capabilities: backend_capabilities,
         port_override,
+        text,
     });
 
     let _ = shutdown.send(());
@@ -183,6 +189,30 @@ fn host(port_override: Option<u16>, input: BackendChoice) -> ExitCode {
             eprintln!("wandpad: could not open the window: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+fn text_controller(
+    runtime: &tokio::runtime::Runtime,
+    status: StatusHandle,
+    kind: BackendKind,
+) -> TextController {
+    match kind {
+        BackendKind::Uinput => {
+            crate::text::start_wayland(runtime.handle(), status, TokenStore::in_config_dir())
+        }
+        BackendKind::X11 => TextController::without_portal(
+            status,
+            "the X11 backend does not provide full text in this build",
+        ),
+        BackendKind::Windows => TextController::without_portal(
+            status,
+            "Unicode text on Windows arrives with the keyboard slice (#10)",
+        ),
+        BackendKind::Fake => TextController::without_portal(
+            status,
+            "the fake backend records Commands instead of typing",
+        ),
     }
 }
 
@@ -233,6 +263,7 @@ fn bind_listener(
     port: u16,
     status: &StatusHandle,
     backend: Arc<dyn InputBackend>,
+    text: Option<Arc<dyn crate::input::TextInjector>>,
     identity: HostIdentity,
     pairing: Arc<PairingManager>,
 ) -> Result<(Server, std::net::SocketAddr), String> {
@@ -241,6 +272,7 @@ fn bind_listener(
         .block_on(Server::bind_with_status(
             ("0.0.0.0", port),
             backend,
+            text,
             session_config,
             status.clone(),
             identity,

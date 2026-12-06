@@ -131,14 +131,14 @@ impl ConnectionAuth {
             hello_ok: Message::HelloOk(proto::HelloOk {
                 host_name: self.config.host_name.clone(),
                 version: self.config.version.clone(),
-                text_full: self.config.text_full,
+                text_full: self.config.text_full.get(),
                 capabilities: Some(pairing::from_input_capabilities(self.config.capabilities)),
             }),
             challenge: Message::Challenge(Challenge {
                 host_name: self.config.host_name.clone(),
                 version: self.config.version.clone(),
                 nonce,
-                text_full: self.config.text_full,
+                text_full: self.config.text_full.get(),
             }),
         }
     }
@@ -188,7 +188,7 @@ impl ConnectionAuth {
                             reply: Message::AuthOk(AuthOk {
                                 capabilities: granted,
                                 host_name: self.config.host_name.clone(),
-                                text_full: self.config.text_full,
+                                text_full: self.config.text_full.get(),
                             }),
                         }
                     }
@@ -286,7 +286,7 @@ mod tests {
         SessionConfig {
             host_name: "desk".to_owned(),
             version: "0.1.0".to_owned(),
-            text_full: true,
+            text_full: crate::status::TextFull::from(true),
             ..SessionConfig::default()
         }
     }
@@ -344,6 +344,86 @@ mod tests {
             "hello_ok advertises the actual backend, not the Default guess"
         );
         assert_eq!(challenge.nonce.len(), 64);
+    }
+
+    #[test]
+    fn every_greeting_reads_the_live_text_full_value() {
+        use crate::status::StatusHandle;
+        use crate::text::TextState;
+
+        let directory = TempDir::new();
+        let pairing = Arc::new(
+            PairingManager::load(directory.0.join("pairings.toml"), advertisement())
+                .expect("pairing store"),
+        );
+        let status = StatusHandle::new(0);
+        let now = Instant::now();
+
+        status.set_text(TextState::NeedsGrant, None, false);
+        let mut auth = ConnectionAuth::new(
+            SessionConfig {
+                text_full: status.text_full(),
+                ..config()
+            },
+            Arc::clone(&pairing),
+            "192.168.1.50".parse().unwrap(),
+            now,
+        );
+        let AuthStep::Greeting {
+            hello_ok: Message::HelloOk(hello_ok),
+            challenge: Message::Challenge(challenge),
+        } = auth.on_text(HELLO, now)
+        else {
+            panic!("hello_ok then challenge");
+        };
+        assert!(!hello_ok.text_full, "hello_ok must read the live value");
+        assert!(!challenge.text_full, "challenge must read the live value");
+        let nonce = challenge.nonce;
+
+        // An auth_ok emitted while the value is still false must not repeat a
+        // stale handshake copy either.
+        let session = pairing.start_pairing(now);
+        let PairSubmission::Pending { id, .. } =
+            pairing.submit_pair(&session.code, "Pixel", "192.168.1.50".parse().unwrap(), now)
+        else {
+            panic!("pending");
+        };
+        let result = pairing
+            .approve(&id, vec![proto::Capability::Keyboard], now)
+            .expect("approved");
+        let id = result.pairing_id.expect("id");
+        let secret = result.secret.expect("secret");
+        let mac = hmac_hex(&secret, &nonce);
+        let AuthStep::Authenticated { reply, .. } = auth.on_text(
+            &format!(r#"{{"t":"auth","pairing_id":"{id}","mac":"{mac}"}}"#),
+            now,
+        ) else {
+            panic!("expected auth_ok");
+        };
+        let Message::AuthOk(ok) = reply else {
+            panic!("auth_ok");
+        };
+        assert!(!ok.text_full, "auth_ok must read the live value");
+
+        status.set_text(TextState::Granted, None, true);
+        let mut auth = ConnectionAuth::new(
+            SessionConfig {
+                text_full: status.text_full(),
+                ..config()
+            },
+            pairing,
+            "192.168.1.50".parse().unwrap(),
+            now,
+        );
+        let AuthStep::Greeting {
+            hello_ok: Message::HelloOk(hello_ok),
+            challenge: Message::Challenge(challenge),
+        } = auth.on_text(HELLO, now)
+        else {
+            panic!("hello_ok then challenge");
+        };
+        assert!(hello_ok.text_full, "a later connection sees the grant");
+        assert!(challenge.text_full);
     }
 
     #[test]

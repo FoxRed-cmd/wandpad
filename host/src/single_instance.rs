@@ -306,7 +306,7 @@ mod tests {
     }
 
     fn start(name: &str) -> (IpcServer, StatusHandle, Arc<Control>, Arc<AtomicUsize>) {
-        let status = StatusHandle::new(17321, false);
+        let status = StatusHandle::new(17321);
         status.set_listening(17321);
         let control = Control::new();
         let wakes = Arc::new(AtomicUsize::new(0));
@@ -382,7 +382,7 @@ mod tests {
 
         // Unix abstract sockets are exclusive. On Windows the named pipe is
         // not, which is why the lock file is the real single-instance claim.
-        let second = IpcServer::start(&name, StatusHandle::new(17321, false), Control::new());
+        let second = IpcServer::start(&name, StatusHandle::new(17321), Control::new());
 
         assert!(second.is_err(), "only one IPC listener may own the name");
         drop(server);

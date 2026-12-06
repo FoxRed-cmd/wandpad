@@ -109,6 +109,9 @@ impl<S: EventSink + 'static> InputBackend for UinputBackend<S> {
     }
 
     fn text(&self, text: &str) -> InputResult {
+        // The portal is chosen by the injection worker, which serializes it
+        // with every other Command. This path is always the configured layout:
+        // it is the fallback and the no-grant route.
         let layout = encoding::layout(&self.layout).map_err(InputError::new)?;
         let encoded =
             encoding::text(text, layout).map_err(|error| InputError::new(error.to_string()))?;

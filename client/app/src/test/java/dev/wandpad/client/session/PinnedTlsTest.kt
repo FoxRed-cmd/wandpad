@@ -133,4 +133,3 @@ class PinnedTlsTest {
         const val AUTH_TYPE = "ECDHE_ECDSA"
     }
 }
-

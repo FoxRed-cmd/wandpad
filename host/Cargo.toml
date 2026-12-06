@@ -45,7 +45,13 @@ toml = "1.2"
 tungstenite = "0.29"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# `screencast` looks unused but ashpd 0.13's `remote_desktop` module imports
+# `screencast::Stream` unconditionally, so the feature is required to compile:
+# with only `remote_desktop`, ashpd fails with "unresolved import super::screencast".
+ashpd = { version = "0.13", features = ["remote_desktop", "screencast"] }
 evdev = "0.13"
+# The portal watcher owns the `Session.Closed` signal stream.
+futures-util = "0.3"
 x11rb = { version = "0.14", features = ["xtest"] }
 
 [target.'cfg(unix)'.dependencies]
