@@ -80,6 +80,23 @@
     </plurals>
     <string name="keyboard_text_host_error">Host не смог напечатать текст: %1$s</string>
     <string name="session_input_error">Ввод не доставлен: %1$s</string>
+    <string name="keyboard_tab_media">Медиа</string>
+    <string name="media_title">Медиа</string>
+    <string name="media_prev">Предыдущий</string>
+    <string name="media_play_pause">Пауза / играть</string>
+    <string name="media_next">Следующий</string>
+    <string name="media_volume_down">Громкость −</string>
+    <string name="media_mute">Без звука</string>
+    <string name="media_volume_up">Громкость +</string>
+    <string name="media_symbol_prev">⏮</string>
+    <string name="media_symbol_play_pause">⏯</string>
+    <string name="media_symbol_next">⏭</string>
+    <string name="media_symbol_volume_down">−</string>
+    <string name="media_symbol_mute">🔇</string>
+    <string name="media_symbol_volume_up">+</string>
+    <string name="media_volume_hint">Удерживайте громкость, чтобы менять её шагами.</string>
+    <string name="media_keys_only">Только медиа-клавиши: Host отправляет штатные клавиши системы, включая экранный индикатор громкости.</string>
+    <string name="media_not_granted">В этом Pairing нет Capability media. Host отклонил бы медиа-команды, поэтому кнопки отключены. Подключите Host заново, разрешив управление медиа.</string>
     <string name="keyboard_ctrl">Ctrl</string>
     <string name="keyboard_alt">Alt</string>
     <string name="keyboard_shift">Shift</string>

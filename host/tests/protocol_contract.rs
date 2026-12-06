@@ -206,6 +206,32 @@ fn unknown_fields_are_ignored_so_new_fields_do_not_break_old_parsers() {
 }
 
 #[test]
+fn media_actions_round_trip_the_shared_fixture_and_every_action() {
+    let text =
+        fs::read_to_string(protocol_dir().join("fixtures/media.json")).expect("read media.json");
+    let Message::Media(fixture) = proto::decode(&text).expect("media fixture decodes") else {
+        panic!("media fixture is a media message");
+    };
+    assert_eq!(fixture.action, proto::MediaAction::PlayPause);
+
+    for (action, wire) in [
+        (proto::MediaAction::PlayPause, "play_pause"),
+        (proto::MediaAction::Next, "next"),
+        (proto::MediaAction::Prev, "prev"),
+        (proto::MediaAction::VolumeUp, "volume_up"),
+        (proto::MediaAction::VolumeDown, "volume_down"),
+        (proto::MediaAction::Mute, "mute"),
+    ] {
+        let frame = Message::Media(proto::Media { action }).encode();
+        assert_eq!(frame, format!(r#"{{"t":"media","action":"{wire}"}}"#));
+        let Message::Media(decoded) = proto::decode(&frame).expect("media frame decodes") else {
+            panic!("{frame} decodes as media");
+        };
+        assert_eq!(decoded.action, action);
+    }
+}
+
+#[test]
 fn every_fixture_round_trips_through_typed_messages() {
     for (name, text) in fixture_texts() {
         let original: Value =

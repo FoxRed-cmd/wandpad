@@ -70,6 +70,25 @@ class ProtocolContractTest {
     }
 
     @Test
+    fun theMediaFixtureDecodesAsPlayPauseAndEveryActionRoundTrips() {
+        val fixture = Protocol.decode(File(fixtures, "media.json").readText())
+        assertEquals(Media(MediaAction.PLAY_PAUSE), fixture)
+
+        for ((action, wire) in listOf(
+            MediaAction.PLAY_PAUSE to "play_pause",
+            MediaAction.NEXT to "next",
+            MediaAction.PREV to "prev",
+            MediaAction.VOLUME_UP to "volume_up",
+            MediaAction.VOLUME_DOWN to "volume_down",
+            MediaAction.MUTE to "mute",
+        )) {
+            val frame = Protocol.encode(Media(action))
+            assertEquals("""{"t":"media","action":"$wire"}""", frame)
+            assertEquals(Media(action), Protocol.decode(frame))
+        }
+    }
+
+    @Test
     fun helloNegotiatesProtocolVersionOne() {
         val hello = Protocol.decode(File(fixtures, "hello.json").readText()) as Hello
 

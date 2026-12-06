@@ -562,6 +562,60 @@ mod tests {
     }
 
     #[test]
+    fn media_without_the_capability_is_rejected_and_closes() {
+        let now = Instant::now();
+        let mut session = Session::authenticated(
+            config(),
+            now,
+            Capabilities {
+                mouse: true,
+                keyboard: true,
+                media: false,
+            },
+        );
+
+        let Step::Reject(rejection) = session.on_text(r#"{"t":"media","action":"mute"}"#, now)
+        else {
+            panic!("a media Command must be rejected");
+        };
+        assert_eq!(rejection.error.code, "capability_denied");
+        assert!(rejection.error.message.contains("media"));
+        assert!(rejection.error.message.contains("Capability"));
+    }
+
+    #[test]
+    fn every_media_action_is_queued_once_in_wire_order() {
+        let (mut session, now) = started();
+        let cases = [
+            (
+                r#"{"t":"media","action":"play_pause"}"#,
+                MediaAction::PlayPause,
+            ),
+            (r#"{"t":"media","action":"next"}"#, MediaAction::Next),
+            (r#"{"t":"media","action":"prev"}"#, MediaAction::Prev),
+            (
+                r#"{"t":"media","action":"volume_up"}"#,
+                MediaAction::VolumeUp,
+            ),
+            (
+                r#"{"t":"media","action":"volume_down"}"#,
+                MediaAction::VolumeDown,
+            ),
+            (r#"{"t":"media","action":"mute"}"#, MediaAction::Mute),
+        ];
+
+        for (frame, _) in cases {
+            assert_eq!(session.on_text(frame, now), Step::Continue, "{frame}");
+        }
+
+        let expected: Vec<_> = cases
+            .iter()
+            .map(|(_, action)| Command::Media { action: *action })
+            .collect();
+        assert_eq!(session.take_commands(), expected);
+    }
+
+    #[test]
     fn a_malformed_frame_is_rejected_with_bad_message() {
         let (mut session, now) = started();
 
