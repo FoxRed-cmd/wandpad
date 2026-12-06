@@ -5,7 +5,12 @@
 ; against the script's directory, not the caller's):
 ;
 ;   cd packaging/windows
-;   makensis /DVERSION=0.1.0 wandpad.nsi
+;   makensis /DVERSION=0.1.0 /DVI_VERSION=0.1.0.0 wandpad.nsi
+;
+; /DVERSION is the package version and may carry a prerelease suffix.
+; /DVI_VERSION is the numeric MAJOR.MINOR.PATCH.0 that VIProductVersion and
+; VIFileVersion require; it defaults to "${VERSION}.0", so a prerelease local
+; build must pass it explicitly. CI derives it from the workspace version.
 ;
 ; CI passes /DSRCDIR (an absolute path to the release directory), because its
 ; target directory is not the repository's default. See docs/windows.md for
@@ -18,11 +23,12 @@
 ;     host/src/autostart.rs::windows_run_value writes.
 ;   * The Start Menu shortcut must carry AppUserModelID dev.wandpad.Host,
 ;     because host/src/notify.rs uses that id for toasts.
-;   * A fresh install seeds config.toml with autostart = true and
-;     start_minimized = true; the Host reconciles the Run value from that
-;     config at startup and removes the value when autostart is false.
-;     An existing config is never overwritten, so a user's choice survives
-;     upgrades.
+;   * A fresh install seeds config.toml with autostart = true only; serde
+;     fills every other field from Config::default(). The Run value still
+;     passes --minimized, so login autostart is hidden even though the saved
+;     start_minimized default is false. An existing config is never
+;     overwritten, so a user's choices survive upgrades.
+;   * Silent install and uninstall stop a running Host instead of prompting.
 
 Unicode true
 SetCompressor /SOLID lzma
@@ -33,6 +39,10 @@ RequestExecutionLevel user
 
 !ifndef VERSION
   !define VERSION "0.0.0"
+!endif
+
+!ifndef VI_VERSION
+  !define VI_VERSION "${VERSION}.0"
 !endif
 
 ; `${__FILEDIR__}` has a trailing separator only when the script path has a
@@ -48,6 +58,7 @@ RequestExecutionLevel user
 !define APP_ID "dev.wandpad.Host"
 !define RUN_KEY "Software\Microsoft\Windows\CurrentVersion\Run"
 !define RUN_VALUE "Wandpad"
+!define AUMID_KEY "Software\Classes\AppUserModelId\${APP_ID}"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Wandpad"
 !define APP_KEY "Software\Wandpad"
 
@@ -56,18 +67,18 @@ OutFile "Wandpad-${VERSION}-setup.exe"
 InstallDir "$LOCALAPPDATA\Programs\Wandpad"
 InstallDirRegKey HKCU "${APP_KEY}" "InstallDir"
 BrandingText "${APP_NAME} ${VERSION}"
-VIProductVersion "${VERSION}.0"
+VIProductVersion "${VI_VERSION}"
 VIAddVersionKey "ProductName" "${APP_NAME}"
 VIAddVersionKey "ProductVersion" "${VERSION}"
 VIAddVersionKey "FileDescription" "${APP_NAME} Host installer"
-VIAddVersionKey "FileVersion" "${VERSION}.0"
+VIAddVersionKey "FileVersion" "${VI_VERSION}"
 VIAddVersionKey "LegalCopyright" "MIT licensed"
 
 !define MUI_ABORTWARNING
 !define MUI_ICON "${PACKAGING}wandpad.ico"
 !define MUI_UNICON "${PACKAGING}wandpad.ico"
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${APP_EXE}"
-!define MUI_FINISHPAGE_RUN_TEXT "Start Wandpad now (it opens in the notification area)"
+!define MUI_FINISHPAGE_RUN_TEXT "Start Wandpad now"
 !define MUI_FINISHPAGE_LINK "Windows install and troubleshooting notes"
 !define MUI_FINISHPAGE_LINK_LOCATION "https://github.com/FoxRed-cmd/wandpad/blob/main/docs/windows.md"
 
@@ -82,34 +93,70 @@ VIAddVersionKey "LegalCopyright" "MIT licensed"
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
 
-; Stamp System.AppUserModel.ID onto a .lnk. NSIS cannot do this itself.
+; Create a .lnk and stamp System.AppUserModel.ID onto it. NSIS cannot write
+; the property itself, so the script does both. The shortcut path is passed to
+; PowerShell as an argument after -File; -File treats arguments as literal
+; strings, so `$` or a backtick in the user's profile path is not expanded.
 !macro SetAumid SHORTCUT
   DetailPrint "Registering ${SHORTCUT} for Windows notifications"
   nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\set-aumid.ps1" -ShortcutPath "${SHORTCUT}" -TargetPath "$INSTDIR\${APP_EXE}" -Aumid "${APP_ID}" -IconPath "$INSTDIR\wandpad.ico"'
   Pop $0
   Pop $1
   ${If} $0 != "0"
-    DetailPrint "Could not stamp the AppUserModelID (exit $0): $1"
-    MessageBox MB_ICONEXCLAMATION|MB_OK "The shortcut was created, but Windows toast notifications could not be registered. Reinstalling Wandpad may fix this." /SD IDOK
+    DetailPrint "Could not create ${SHORTCUT} (exit $0): $1"
+    MessageBox MB_ICONEXCLAMATION|MB_OK "Windows could not create or register the Wandpad shortcut. Reinstalling Wandpad may fix this." /SD IDOK
   ${EndIf}
 !macroend
 
-; Refuse to install over a running Host. Opening the executable for append
-; fails with a sharing violation while the image is loaded and changes
-; nothing otherwise, so it needs no process-listing plugin.
-Function .onInit
-  SetShellVarContext current
-  IfSilent done
+; Set $0 to "running" when the Host holds its executable open. Interactive
+; mode asks the user to quit it; silent mode stops it with taskkill because
+; nobody can answer a prompt, and aborts with a non-zero exit code if it
+; still cannot replace the binary. The uninstaller needs its own copy of the
+; function, hence the prefix.
+!macro DefineCheckHostRunning prefix
+Function ${prefix}CheckHostRunning
+  StrCpy $0 ""
   IfFileExists "$INSTDIR\${APP_EXE}" 0 done
   ClearErrors
-  FileOpen $0 "$INSTDIR\${APP_EXE}" a
-  IfErrors running
-  FileClose $0
+  FileOpen $1 "$INSTDIR\${APP_EXE}" a
+  IfErrors 0 writable
+  ${If} ${Silent}
+    DetailPrint "Stopping the running Wandpad Host"
+    nsExec::ExecToStack '"$SYSDIR\taskkill.exe" /F /IM "${APP_EXE}"'
+    Pop $2
+    Pop $3
+    Sleep 750
+    ClearErrors
+    FileOpen $1 "$INSTDIR\${APP_EXE}" a
+    IfErrors 0 writable
+    SetErrorLevel 2
+    Abort
+  ${EndIf}
+  StrCpy $0 "running"
   Goto done
-running:
-  MessageBox MB_OKCANCEL|MB_ICONEXCLAMATION "Wandpad is running. Quit it from the tray, then click OK to continue, or Cancel to abort the installation." /SD IDOK IDOK done
-  Abort
+writable:
+  FileClose $1
 done:
+FunctionEnd
+!macroend
+
+!insertmacro DefineCheckHostRunning ""
+!insertmacro DefineCheckHostRunning "un."
+
+; Both initialisers share this guard; only the message and the function prefix
+; differ. Silent mode returns here with nothing to prompt about because
+; CheckHostRunning either stopped the Host or aborted.
+!macro HostRunningGuard checkFunction message
+  SetShellVarContext current
+  Call ${checkFunction}
+  ${If} $0 == "running"
+    MessageBox MB_OKCANCEL|MB_ICONEXCLAMATION "${message}" /SD IDOK IDOK +2
+    Abort
+  ${EndIf}
+!macroend
+
+Function .onInit
+  !insertmacro HostRunningGuard CheckHostRunning "Wandpad is running. Quit it from the tray, then click OK to continue, or Cancel to abort the installation."
 FunctionEnd
 
 Section "Wandpad Host" SEC_APP
@@ -120,35 +167,40 @@ Section "Wandpad Host" SEC_APP
   File "${PACKAGING}wandpad.ico"
   File "${PACKAGING}set-aumid.ps1"
 
-  ; First install only: seed a config that agrees with the Run value this
-  ; script writes. The Host removes a Run value whose config says
-  ; autostart = false, so writing the value without this file would make
-  ; autostart silently disappear on first launch.
+  ; First install only: seed autostart and nothing else. serde's defaults fill
+  ; port, sensitivity, host_layout and start_minimized, so these values stay
+  ; owned by config.rs instead of being duplicated here. The Run value passes
+  ; --minimized, which is what keeps the login launch hidden.
   ;
   ; An existing config means an upgrade (or a deliberately customised
-  ; install). Leave it untouched: its autostart/start_minimized choices and
-  ; port stay as the user saved them, and the Host reconciles the Run value
-  ; from them at startup.
+  ; install). Leave it untouched. If its Run value still exists, rewrite it to
+  ; this install directory so a relocated install does not keep the old path;
+  ; if it is absent, the user disabled autostart and it stays absent.
   IfFileExists "$APPDATA\Wandpad\config.toml" config_exists
     CreateDirectory "$APPDATA\Wandpad"
     FileOpen $0 "$APPDATA\Wandpad\config.toml" w
-    FileWrite $0 "port = 17321$\r$\n"
-    FileWrite $0 "sensitivity = 1.0$\r$\n"
-    FileWrite $0 'host_layout = "us"$\r$\n'
     FileWrite $0 "autostart = true$\r$\n"
-    FileWrite $0 "start_minimized = true$\r$\n"
     FileClose $0
     WriteRegStr HKCU "${RUN_KEY}" "${RUN_VALUE}" '"$INSTDIR\${APP_EXE}" --minimized'
+    Goto run_done
   config_exists:
+    ReadRegStr $0 HKCU "${RUN_KEY}" "${RUN_VALUE}"
+    StrCmp $0 "" run_done
+    WriteRegStr HKCU "${RUN_KEY}" "${RUN_VALUE}" '"$INSTDIR\${APP_EXE}" --minimized'
+  run_done:
 
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
-  ; Start Menu shortcut and folder. The .lnk stays at this path so Windows
-  ; finds the AUMID-bearing shortcut for toasts.
+  ; Start Menu shortcut and folder. The script creates the .lnk and stamps
+  ; the exact AUMID toast identity at this path.
   CreateDirectory "$SMPROGRAMS\Wandpad"
-  CreateShortCut "$SMPROGRAMS\Wandpad\Wandpad.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\wandpad.ico" 0 SW_SHOWNORMAL "" "Wandpad Host"
-  CreateShortCut "$SMPROGRAMS\Wandpad\Uninstall Wandpad.lnk" "$INSTDIR\uninstall.exe" "" "$INSTDIR\wandpad.ico" 0
   !insertmacro SetAumid "$SMPROGRAMS\Wandpad\Wandpad.lnk"
+  CreateShortCut "$SMPROGRAMS\Wandpad\Uninstall Wandpad.lnk" "$INSTDIR\uninstall.exe" "" "$INSTDIR\wandpad.ico" 0
+
+  ; Register the same AUMID with a display name and icon so toasts show a
+  ; Wandpad identity even though the executable has no embedded icon.
+  WriteRegStr HKCU "${AUMID_KEY}" "DisplayName" "${APP_NAME}"
+  WriteRegStr HKCU "${AUMID_KEY}" "IconUri" "$INSTDIR\${APP_EXE}"
 
   WriteRegStr HKCU "${APP_KEY}" "InstallDir" "$INSTDIR"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "Wandpad"
@@ -163,8 +215,10 @@ Section "Wandpad Host" SEC_APP
 SectionEnd
 
 Section "Desktop shortcut" SEC_DESKTOP
-  CreateShortCut "$DESKTOP\Wandpad.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\wandpad.ico" 0 SW_SHOWNORMAL "" "Wandpad Host"
   !insertmacro SetAumid "$DESKTOP\Wandpad.lnk"
+  ; Remember that this installer owns the desktop shortcut. Uninstall removes
+  ; it only when this marker is set, never a user's unrelated Wandpad.lnk.
+  WriteRegStr HKCU "${APP_KEY}" "DesktopShortcut" "1"
 SectionEnd
 
 LangString DESC_SEC_APP ${LANG_ENGLISH} "The Wandpad Host, Start Menu shortcut and login autostart. Required."
@@ -176,29 +230,24 @@ LangString DESC_SEC_DESKTOP ${LANG_ENGLISH} "Add a Wandpad shortcut to the deskt
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
 
 Function un.onInit
-  SetShellVarContext current
-  IfSilent done
-  IfFileExists "$INSTDIR\${APP_EXE}" 0 done
-  ClearErrors
-  FileOpen $0 "$INSTDIR\${APP_EXE}" a
-  IfErrors running
-  FileClose $0
-  Goto done
-running:
-  MessageBox MB_OKCANCEL|MB_ICONEXCLAMATION "Wandpad is running. Quit it from the tray, then click OK to continue, or Cancel to keep it installed." /SD IDOK IDOK done
-  Abort
-done:
+  !insertmacro HostRunningGuard un.CheckHostRunning "Wandpad is running. Quit it from the tray, then click OK to continue, or Cancel to keep it installed."
 FunctionEnd
 
 Section "Uninstall"
+  ; Read the ownership marker before the APP_KEY itself is deleted.
+  ReadRegStr $0 HKCU "${APP_KEY}" "DesktopShortcut"
+
   DeleteRegValue HKCU "${RUN_KEY}" "${RUN_VALUE}"
   DeleteRegKey HKCU "${UNINSTALL_KEY}"
+  DeleteRegKey HKCU "${AUMID_KEY}"
   DeleteRegKey HKCU "${APP_KEY}"
 
   Delete "$SMPROGRAMS\Wandpad\Wandpad.lnk"
   Delete "$SMPROGRAMS\Wandpad\Uninstall Wandpad.lnk"
   RMDir "$SMPROGRAMS\Wandpad"
-  Delete "$DESKTOP\Wandpad.lnk"
+  ${If} $0 == "1"
+    Delete "$DESKTOP\Wandpad.lnk"
+  ${EndIf}
 
   Delete "$INSTDIR\${APP_EXE}"
   Delete "$INSTDIR\wandpad.ico"

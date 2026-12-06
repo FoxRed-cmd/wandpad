@@ -1,9 +1,9 @@
 name: Windows release
 
 # Windows-only for now. #21 unifies the Linux, Windows and Android release
-# workflows and owns creating the release itself; this workflow already
-# produces the installer artifact so the packaging path is tested on every
-# change to it.
+# workflows and owns creating the GitHub Release. This workflow validates the
+# tag, builds the Host and NSIS installer, and uploads the installer artifact;
+# it has no write token and must not publish anything itself.
 on:
   push:
     tags: ["v*"]
@@ -29,8 +29,6 @@ jobs:
     name: NSIS installer
     runs-on: windows-latest
     timeout-minutes: 30
-    permissions:
-      contents: write # attach the artifact to a v* release
     steps:
       - name: Check out the repository
         uses: actions/checkout@v5
@@ -38,12 +36,28 @@ jobs:
       - name: Install the pinned Rust toolchain
         run: rustup show
 
+      - name: Validate the release tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          if ($tag -notmatch '^v(\d+\.\d+\.\d+)(-[0-9A-Za-z.-]+)?$') {
+            throw "Release tags must look like vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-prerelease (got '$tag')"
+          }
+          $tagVersion = $tag.Substring(1)
+          $metadata = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+          $workspaceVersion = ($metadata.packages | Where-Object { $_.name -eq "wandpad" }).version
+          if (-not $workspaceVersion) { throw "Could not read the wandpad package version" }
+          if ($tagVersion -ne $workspaceVersion) {
+            throw "Tag $tag names version $tagVersion, but Cargo.toml says $workspaceVersion"
+          }
+
       - name: Build the Host
         run: cargo build --release -p wandpad
 
       - name: Install NSIS
         run: |
-          choco install nsis --no-progress -y
+          choco install nsis --version=3.11.0 --no-progress -y --allow-downgrade
           "C:\Program Files (x86)\NSIS" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - name: Build the installer
@@ -52,11 +66,19 @@ jobs:
           $metadata = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
           $version = ($metadata.packages | Where-Object { $_.name -eq "wandpad" }).version
           if (-not $version) { throw "Could not read the wandpad package version" }
-          Write-Host "Building Wandpad $version installer"
+          # VIProductVersion needs four numeric parts. Take MAJOR.MINOR.PATCH
+          # from the package version and append a zero, so a prerelease such as
+          # 1.0.0-rc1 still yields a valid 1.0.0.0 resource version.
+          $core = ($version -split '[-+]')[0]
+          if ($core -notmatch '^\d+\.\d+\.\d+$') {
+            throw "The wandpad version '$version' does not start with MAJOR.MINOR.PATCH"
+          }
+          $numericVersion = "$core.0"
+          Write-Host "Building Wandpad $version installer (VI version $numericVersion)"
           # NSIS resolves relative File/Icon paths against the script's
           # directory, so pass the script as an absolute path.
           $script = (Resolve-Path "packaging/windows/wandpad.nsi").Path
-          makensis /V3 "/DVERSION=$version" "/DSRCDIR=$($env:GITHUB_WORKSPACE)\target\release" $script
+          makensis /V3 "/DVERSION=$version" "/DVI_VERSION=$numericVersion" "/DSRCDIR=$($env:GITHUB_WORKSPACE)\target\release" $script
           if (-not (Test-Path "packaging/windows/Wandpad-$version-setup.exe")) {
             throw "makensis did not produce the expected installer"
           }
@@ -68,10 +90,3 @@ jobs:
           name: wandpad-windows-installer
           path: packaging/windows/Wandpad-${{ env.WANDPAD_VERSION }}-setup.exe
           if-no-files-found: error
-
-      - name: Attach the installer to the GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: packaging/windows/Wandpad-${{ env.WANDPAD_VERSION }}-setup.exe
-          fail_on_unmatched_files: true

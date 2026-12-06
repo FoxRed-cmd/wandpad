@@ -4,6 +4,25 @@ Wandpad ships on Windows 10 and 11 as a per-user NSIS installer. It does not
 need administrator rights, a development toolchain, or a system-wide service:
 the Host runs in the user's session and listens on the LAN.
 
+## Verification status
+
+The installer script, the Host build and the artifact upload are checked by CI.
+The manual acceptance criteria are still **pending**: no clean Windows 10/11 VM
+has yet run the installer, accepted the firewall prompt, paired a phone and
+controlled the PC. Treat the install, firewall and first-run steps below as the
+expected behaviour to verify, not as test results. A local `makensis` build on
+Linux is a packaging/toolchain smoke test only; it is not Windows evidence.
+
+## Release builds
+
+`.github/workflows/release-windows.yml` builds on `v*` tags but does not create
+a GitHub Release; that belongs to the unified release workflow. A tag must be
+`vMAJOR.MINOR.PATCH` with an optional prerelease suffix (`v1.0.0-rc1` is fine),
+and its version must equal the `wandpad` workspace version in `Cargo.toml`,
+otherwise CI fails before building. `VIProductVersion` and `VIFileVersion` use
+the numeric `MAJOR.MINOR.PATCH.0`, so prerelease tags still produce a valid
+installer.
+
 ## Install
 
 1. Download `Wandpad-<version>-setup.exe` from the GitHub Release.
@@ -30,32 +49,40 @@ The installer writes the HKCU value
 `Software\Microsoft\Windows\CurrentVersion\Run\Wandpad` with exactly
 `"<install dir>\wandpad.exe" --minimized`, the same format
 `host/src/autostart.rs` writes. On a first install it also creates
-`%APPDATA%\Wandpad\config.toml` with `autostart = true` and
-`start_minimized = true`, so the Host's startup reconciliation keeps that Run
-value instead of removing it. The Host removes the Run value whenever the saved
-config says `autostart = false`; the Settings checkbox applies the change
-immediately.
+`%APPDATA%\Wandpad\config.toml` with `autostart = true` only; every other field
+keeps the Host's default (in particular `start_minimized = false`). The Run
+value itself passes `--minimized`, so login autostart is still hidden. The Host
+removes the Run value whenever the saved config says `autostart = false`; the
+Settings checkbox applies the change immediately.
 
 **Upgrades never overwrite an existing `config.toml`.** If the file is present,
 the installer leaves the user's autostart, start-minimized, port and layout
-choices alone, and the Host reconciles the Run value from the config at the
-next start. A fresh install (no config file) gets the defaults above.
+choices alone. If that config still has a Run value, the installer rewrites it
+to the new install directory; if autostart is off, the value stays absent. The
+Host reconciles the Run value from the config at the next start.
+
+A silent install or upgrade (`setup.exe /S`) has no one to answer the
+running-Host prompt, so it stops `wandpad.exe` with `taskkill` before replacing
+it and exits non-zero if the binary is still locked.
 
 ## First run, Pairing and the firewall
 
-A fresh install saves `start_minimized = true`, so the first launch (including
-**Start Wandpad now** on the finish page) opens in the notification area, not
-as a window. Click the Wandpad tray icon to open it. Starting Wandpad again
-from the Start Menu also asks the running Host to show its window.
+A fresh install does not turn on "start minimized", so the first launch
+(including **Start Wandpad now** on the finish page) shows the Host window.
+Click the Wandpad tray icon to hide or show it. A login launch uses
+`--minimized` and therefore starts in the notification area. Starting Wandpad
+again from the Start Menu also asks the running Host to show its window.
 
-In the Host window use **Pair** to show the QR and six-digit code. Scan it with the Client, confirm the code on the Host and
-allow the Pairing. After that, move, click, scroll, type, media keys and the
-Pad work from the phone.
+Pairing and control on a clean VM are **manual checks, still pending**. The
+expected flow: in the Host window use **Pair** to show the QR and six-digit
+code. Scan it with the Client, confirm the code on the Host and allow the
+Pairing. After that, move, click, scroll, type, media keys and the Pad should
+work from the phone.
 
-The first time the Host binds its TCP listener (default port 17321), Windows
-Defender Firewall shows its standard **Windows Security Alert** for
-`wandpad.exe`. Tick **Private networks** and choose **Allow access**. The
-Client then connects over the LAN.
+The firewall check is also pending: the first time the Host binds its TCP
+listener (default port 17321), Windows Defender Firewall is expected to show
+its standard **Windows Security Alert** for `wandpad.exe`. Tick **Private
+networks** and choose **Allow access**. The Client then connects over the LAN.
 
 There is deliberately no firewall rule in the installer: a per-user install
 runs without elevation, and adding an inbound rule requires administrator
@@ -97,34 +124,42 @@ takeover and takeover requests with Windows toast notifications.
 
 An unpackaged desktop app only gets toasts when a Start Menu shortcut carries
 that exact `System.AppUserModel.ID`. NSIS cannot write the property itself, so
-the installer creates the shortcut and then calls
-`packaging/windows/set-aumid.ps1` (Windows PowerShell, no extra download) to
-stamp it. Keep the Start Menu shortcut at its installed path: if it is deleted
-or moved, toasts stop even though the Host still works. Running the installer
-again repairs the shortcut and the property.
+the installer calls `packaging/windows/set-aumid.ps1` (Windows PowerShell, no
+extra download) to create the shortcut and stamp it in one step. The installer
+also registers `HKCU\Software\Classes\AppUserModelId\dev.wandpad.Host` with
+`DisplayName=Wandpad` and an `IconUri` pointing at `wandpad.exe`, so toasts
+show a Wandpad identity. Keep the Start Menu shortcut at its installed path:
+if it is deleted or moved, toasts stop even though the Host still works.
+Running the installer again repairs the shortcut, the property and the
+registration.
 
 ## Autostart
 
-- The installer seeds `autostart = true` / `start_minimized = true` on a
-  fresh install and writes the HKCU Run value. The Host then starts hidden
-  after login, with the tray icon as its surface.
+- The installer seeds `autostart = true` on a fresh install and writes the
+  HKCU Run value with `--minimized`. The Host then starts hidden after login,
+  with the tray icon as its surface.
 - Turn autostart off in **Settings** to remove the Run value; turn it on to
   recreate it. The config remembers the choice.
 - Deleting the Start Menu shortcut does not disable autostart; the Run value
   points straight at `wandpad.exe`.
-- If you move the installed directory by hand, the shortcut and Run value
-  break. Reinstall instead.
+- If you move the installed directory by hand, the Start Menu shortcut keeps
+  pointing at the old path until you reinstall. The Run value is rewritten
+  from the running executable at the next Host start while autostart is
+  enabled, so autostart itself recovers.
 
 ## Uninstall
 
 Use **Settings → Apps → Installed apps → Wandpad → Uninstall**, or run
 `%LOCALAPPDATA%\Programs\Wandpad\uninstall.exe`. Quit Wandpad first if the
-uninstaller asks; Windows cannot delete a running executable.
+uninstaller asks; Windows cannot delete a running executable. A silent
+uninstall (`uninstall.exe /S`) stops the running Host itself and aborts with a
+non-zero exit code if it still cannot replace the files.
 
 The uninstaller removes:
 
-- the HKCU Run value and both per-user registry keys,
-- the Start Menu folder and the desktop shortcut,
+- the HKCU Run value, the two per-user keys and the AppUserModelID registration,
+- the Start Menu folder and, only when this installer created it, the desktop
+  shortcut,
 - `%LOCALAPPDATA%\Programs\Wandpad` and the uninstaller.
 
 It asks whether to delete `%APPDATA%\Wandpad` as well. The default is **No**:

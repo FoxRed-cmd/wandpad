@@ -4,9 +4,9 @@
 
 .DESCRIPTION
     Unpackaged desktop apps need a Start Menu shortcut carrying
-    System.AppUserModel.ID before Windows shows their toasts. NSIS can create
-    the .lnk, but its CreateShortCut instruction cannot write that property,
-    so the installer calls this script afterwards.
+    System.AppUserModel.ID before Windows shows their toasts. NSIS cannot
+    write that property itself, so the installer calls this script to create
+    the .lnk and stamp it in one step.
 
     `host/src/notify.rs` passes the same AUMID to the toast API.
 
@@ -22,14 +22,8 @@
 .PARAMETER IconPath
     Optional .ico used for the shortcut icon.
 
-.PARAMETER Arguments
-    Optional command line. Empty for the Start Menu shortcut.
-
 .PARAMETER WorkingDirectory
-    Optional working directory. Defaults to the target's directory.
-
-.PARAMETER Description
-    Optional shortcut comment.
+    Optional working directory. Defaults to the target executable's directory.
 #>
 
 [CmdletBinding()]
@@ -38,9 +32,7 @@ param(
     [Parameter(Mandatory = $true)][string]$TargetPath,
     [Parameter(Mandatory = $true)][string]$Aumid,
     [string]$IconPath = "",
-    [string]$Arguments = "",
-    [string]$WorkingDirectory = "",
-    [string]$Description = "Wandpad Host"
+    [string]$WorkingDirectory = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -141,9 +133,7 @@ namespace Wandpad
             string targetPath,
             string aumid,
             string iconPath,
-            string arguments,
-            string workingDirectory,
-            string description)
+            string workingDirectory)
         {
             if (String.IsNullOrEmpty(shortcutPath))
                 throw new ArgumentException("shortcutPath");
@@ -154,14 +144,10 @@ namespace Wandpad
 
             IShellLinkW link = (IShellLinkW)new ShellLink();
             link.SetPath(targetPath);
-            if (!String.IsNullOrEmpty(arguments))
-                link.SetArguments(arguments);
             if (!String.IsNullOrEmpty(workingDirectory))
                 link.SetWorkingDirectory(workingDirectory);
             if (!String.IsNullOrEmpty(iconPath))
                 link.SetIconLocation(iconPath, 0);
-            if (!String.IsNullOrEmpty(description))
-                link.SetDescription(description);
             link.SetShowCmd(1 /* SW_SHOWNORMAL */);
 
             PROPERTYKEY key = new PROPERTYKEY();
@@ -200,14 +186,16 @@ try {
 
     Add-Type -TypeDefinition $source -Language CSharp
 
+    if (-not $WorkingDirectory) {
+        $WorkingDirectory = Split-Path -Parent $TargetPath
+    }
+
     [Wandpad.Aumid]::Create(
         $ShortcutPath,
         $TargetPath,
         $Aumid,
         $IconPath,
-        $Arguments,
-        $WorkingDirectory,
-        $Description
+        $WorkingDirectory
     )
 } catch {
     Write-Error "Could not set the AppUserModelID on $ShortcutPath: $_"
