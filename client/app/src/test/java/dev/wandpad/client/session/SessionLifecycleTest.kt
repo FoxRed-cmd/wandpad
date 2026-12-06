@@ -1,5 +1,6 @@
 package dev.wandpad.client.session
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -11,6 +12,35 @@ import org.junit.Test
  * up; the bug this guards against is a bind-only service that never connects.
  */
 class SessionLifecycleTest {
+    @Test
+    fun aColdStartWithoutAPairingNeverStartsAForegroundService() {
+        assertEquals(
+            SessionResume.NoPairing,
+            SessionLifecycle().resume(hasStoredPairing = false),
+        )
+    }
+
+    @Test
+    fun aColdStartWithAPairingGoesForegroundAndConnects() {
+        assertEquals(
+            SessionResume.Connect,
+            SessionLifecycle().resume(hasStoredPairing = true),
+        )
+    }
+
+    @Test
+    fun aReturnToALiveSessionDoesNotRestartTheForegroundService() {
+        val lifecycle = SessionLifecycle()
+
+        assertEquals(SessionResume.Connect, lifecycle.resume(hasStoredPairing = true))
+        lifecycle.connected()
+
+        assertEquals(
+            SessionResume.AlreadyRunning,
+            lifecycle.resume(hasStoredPairing = true),
+        )
+    }
+
     @Test
     fun aFreshStartConnects() {
         assertTrue(SessionLifecycle().start())

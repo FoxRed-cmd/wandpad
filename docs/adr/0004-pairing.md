@@ -38,10 +38,12 @@ reason or on `auth_fail{"unknown pairing"}`.
 
 **Manual path (no camera).** The user types the Host address and 6-digit code.
 Without a fingerprint there is no pre-connection identity check, so this is
-deliberately TOFU: the Client accepts the first certificate only to record its
-fingerprint, the Host still requires Allow, and the pin is saved only after a
-successful `pair_result`. The UI states this lower assurance explicitly. There
-is still no plaintext fallback.
+deliberately TOFU: the Client accepts the first certificate, records its SPKI
+fingerprint from the actual TLS handshake, and shows that value for the user to
+compare with the Host window before it sends `pair`. The Host still requires
+Allow, and the pin and secret are saved only after a successful `pair_result`.
+The UI states this lower assurance explicitly. There is still no plaintext
+fallback.
 
 **Considered options**: a shared password (weaker, reused); trusting any
 certificate on every connection (silent MITM); deriving the secret from the

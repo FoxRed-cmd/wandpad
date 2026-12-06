@@ -19,6 +19,16 @@ sealed interface SessionState {
     ) : SessionState
 
     data class Disconnected(val message: String) : SessionState
+
+    /**
+     * Manual pairing captured the Host certificate. The user must compare this
+     * fingerprint with the Host window before the Client sends `pair`.
+     */
+    data class ConfirmIdentity(
+        val hostName: String,
+        val address: String,
+        val fingerprint: Fingerprint,
+    ) : SessionState
 }
 
 // One paired Host is enough for #8: the QR/manual pairing screen stores its
