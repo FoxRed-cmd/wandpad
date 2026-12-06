@@ -1,4 +1,4 @@
-//! Desktop notifications for Session start and takeover.
+//! Desktop notifications for Session start, takeover and takeover requests.
 //!
 //! The window is often hidden — that is the point of the tray and the
 //! single-instance socket — so the network layer cannot ask egui whether a
@@ -7,15 +7,25 @@
 //! window writes. A visible window is its own notification; nothing is shown
 //! then, so an open window never gets a duplicate popup.
 //!
+//! [`SessionEvent::TakeoverRequested`] is the exception: the publisher emits it
+//! only when the window was hidden or minimized, so it always notifies. That is
+//! what brings the user back to the Allow/Deny banner.
+//!
 //! The platform call is blocking (D-Bus on Linux, WinRT toast on Windows), so
 //! it runs on `spawn_blocking`, never on the listener's task.
-
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::status::{SessionEvent, StatusHandle};
+
+/// The AppUserModelID a Windows toast is shown as.
+///
+/// It must never be PowerShell's identity: the toast would say "Windows
+/// PowerShell". An unpackaged desktop app also needs a Start Menu shortcut
+/// carrying this exact AUMID before Windows will show its toasts; the #18
+/// installer owns creating that shortcut.
+#[cfg(windows)]
+pub const WINDOWS_APP_ID: &str = "dev.wandpad.Host";
 
 /// The text one platform notification carries.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,7 +38,9 @@ pub struct Notice {
 
 /// What to notify for an event, or `None` while the window is visible.
 pub fn notice_for(event: &SessionEvent, window_visible: bool) -> Option<Notice> {
-    if window_visible {
+    // A pending takeover prompt is only published while the window is hidden,
+    // and the user must see it to answer; never suppress it again here.
+    if window_visible && !matches!(event, SessionEvent::TakeoverRequested { .. }) {
         return None;
     }
     match event {
@@ -36,9 +48,17 @@ pub fn notice_for(event: &SessionEvent, window_visible: bool) -> Option<Notice> 
             title: "Wandpad Session started",
             body: format!("{client_name} is connected to this Host"),
         }),
+        SessionEvent::Reconnected { client_name } => Some(Notice {
+            title: "Wandpad Session reconnected",
+            body: format!("{client_name} reconnected to this Host"),
+        }),
         SessionEvent::Takeover { client_name } => Some(Notice {
             title: "Wandpad Session taken over",
             body: format!("{client_name} replaced the previous Session"),
+        }),
+        SessionEvent::TakeoverRequested { client_name } => Some(Notice {
+            title: "Wandpad takeover requested",
+            body: format!("{client_name} wants to take over; open Wandpad to allow or deny"),
         }),
     }
 }
@@ -48,17 +68,14 @@ pub fn notice_for(event: &SessionEvent, window_visible: bool) -> Option<Notice> 
 /// It stops when the status is dropped (the process is leaving) or when the
 /// runtime shuts down. The returned join handle is deliberately ignored by the
 /// caller; the worker owns no process lifetime.
-pub fn spawn(
-    runtime: &tokio::runtime::Handle,
-    status: &StatusHandle,
-    window_visible: Arc<AtomicBool>,
-) {
+pub fn spawn(runtime: &tokio::runtime::Handle, status: &StatusHandle) {
     let mut events = status.subscribe_events();
+    let status = status.clone();
     runtime.spawn(async move {
         loop {
             match events.recv().await {
                 Ok(event) => {
-                    let visible = window_visible.load(Ordering::SeqCst);
+                    let visible = status.window_visible();
                     let Some(notice) = notice_for(&event, visible) else {
                         continue;
                     };
@@ -73,6 +90,17 @@ pub fn spawn(
     });
 }
 
+/// Escape the small markup subset freedesktop notification bodies may parse.
+///
+/// The Client chooses its own name, so it is untrusted text. Escaping it keeps
+/// a name like `<b>phone</b>` visible as characters instead of markup.
+#[cfg(target_os = "linux")]
+fn escape_markup(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
 #[cfg(target_os = "linux")]
 fn show(notice: &Notice) {
     // Any failure (no notification daemon, sandbox, D-Bus gone) is silence by
@@ -80,18 +108,19 @@ fn show(notice: &Notice) {
     let _ = notify_rust::Notification::new()
         .appname("Wandpad")
         .summary(notice.title)
-        .body(&notice.body)
+        .body(&escape_markup(&notice.body))
         .timeout(notify_rust::Timeout::Milliseconds(5000))
         .show();
 }
 
 #[cfg(windows)]
 fn show(notice: &Notice) {
-    let _ =
-        tauri_winrt_notification::Toast::new(tauri_winrt_notification::Toast::POWERSHELL_APP_ID)
-            .title(notice.title)
-            .text1(&notice.body)
-            .show();
+    // `text1` is escaped by the WinRT XML builder, so the Client name cannot
+    // become markup there. The AppUserModelID is Wandpad's, not PowerShell's.
+    let _ = tauri_winrt_notification::Toast::new(WINDOWS_APP_ID)
+        .title(notice.title)
+        .text1(&notice.body)
+        .show();
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
@@ -102,9 +131,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_visible_window_suppresses_both_events() {
+    fn a_visible_window_suppresses_session_events() {
         for event in [
             SessionEvent::Started {
+                client_name: "Phone A".to_owned(),
+            },
+            SessionEvent::Reconnected {
                 client_name: "Phone A".to_owned(),
             },
             SessionEvent::Takeover {
@@ -130,6 +162,21 @@ mod tests {
     }
 
     #[test]
+    fn a_same_pairing_reconnect_does_not_claim_a_takeover() {
+        let notice = notice_for(
+            &SessionEvent::Reconnected {
+                client_name: "Phone A".to_owned(),
+            },
+            false,
+        )
+        .expect("a hidden window gets a notification");
+
+        assert!(!notice.title.contains("taken over"), "{}", notice.title);
+        assert!(notice.body.contains("reconnected"), "{}", notice.body);
+        assert!(!notice.body.contains("replaced"), "{}", notice.body);
+    }
+
+    #[test]
     fn a_hidden_window_announces_a_takeover() {
         let notice = notice_for(
             &SessionEvent::Takeover {
@@ -141,5 +188,34 @@ mod tests {
 
         assert!(notice.title.contains("taken over"), "{}", notice.title);
         assert!(notice.body.contains("Phone B"), "{}", notice.body);
+        assert!(notice.body.contains("replaced"), "{}", notice.body);
+    }
+
+    #[test]
+    fn a_takeover_request_always_reaches_the_user() {
+        let notice = notice_for(
+            &SessionEvent::TakeoverRequested {
+                client_name: "Phone B".to_owned(),
+            },
+            true,
+        )
+        .expect("the prompt must not be suppressed");
+
+        assert!(
+            notice.title.contains("takeover requested"),
+            "{}",
+            notice.title
+        );
+        assert!(notice.body.contains("Phone B"), "{}", notice.body);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_linux_body_escapes_a_client_chosen_name() {
+        assert_eq!(
+            escape_markup("<b>Phone & Co</b>"),
+            "&lt;b&gt;Phone &amp; Co&lt;/b&gt;"
+        );
+        assert_eq!(escape_markup("Phone A"), "Phone A");
     }
 }

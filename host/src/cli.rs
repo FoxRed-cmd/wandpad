@@ -1,6 +1,6 @@
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
@@ -49,9 +49,15 @@ pub struct Cli {
 pub enum Command {
     /// Print the running Host's state, or "not running".
     Status,
-    /// End the active Session immediately; prints "not running" without a Host.
+    /// End the active Session immediately.
+    ///
+    /// Prints the Host's reply ("disconnected", "no active Session") and exits
+    /// zero. With no running Host it prints "not running" and exits non-zero.
     Disconnect,
-    /// Show the window on the Pair page; prints "not running" without a Host.
+    /// Show the window on the Pair page.
+    ///
+    /// With no running Host it prints "not running" and exits non-zero; start
+    /// Wandpad first and pair from its window.
     Pair,
     /// Grant this user access to /dev/uinput for Wayland input.
     Setup {
@@ -82,20 +88,40 @@ fn status() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn disconnect() -> ExitCode {
-    match single_instance::request(&single_instance::socket_name(), REQUEST_DISCONNECT) {
-        Ok(_) => println!("disconnected"),
-        Err(_) => println!("not running"),
+/// Print exactly what the running Host answered.
+///
+/// A fixed CLI request cannot normally produce `unknown request`, but matching
+/// the reply instead of assuming success keeps an older or newer Host from
+/// making this command lie.
+fn report_reply(reply: std::io::Result<String>) -> ExitCode {
+    match reply {
+        Ok(line) if line.starts_with("unknown request") => {
+            println!("{line}");
+            ExitCode::FAILURE
+        }
+        Ok(line) => {
+            println!("{line}");
+            ExitCode::SUCCESS
+        }
+        Err(_) => {
+            println!("not running");
+            ExitCode::FAILURE
+        }
     }
-    ExitCode::SUCCESS
+}
+
+fn disconnect() -> ExitCode {
+    report_reply(single_instance::request(
+        &single_instance::socket_name(),
+        REQUEST_DISCONNECT,
+    ))
 }
 
 fn pair() -> ExitCode {
-    match single_instance::request(&single_instance::socket_name(), REQUEST_PAIR) {
-        Ok(_) => println!("opening the Pair page"),
-        Err(_) => println!("not running"),
-    }
-    ExitCode::SUCCESS
+    report_reply(single_instance::request(
+        &single_instance::socket_name(),
+        REQUEST_PAIR,
+    ))
 }
 
 /// Whether this launch starts with the window hidden.
@@ -105,7 +131,14 @@ fn start_hidden(config: &Config, minimized_flag: bool) -> bool {
 
 /// Start the Host, or ask the one that already owns this user's lock to show.
 fn host(port_override: Option<u16>, input: BackendChoice, minimized: bool) -> ExitCode {
-    let (config, warning) = load_config();
+    let config_dir = match config::config_dir() {
+        Ok(directory) => directory,
+        Err(error) => {
+            eprintln!("wandpad: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let (config, warning) = load_config(&config_dir.join("config.toml"));
     let selection = match choose(input, &config.host_layout) {
         Ok(selection) => selection,
         Err(error) => {
@@ -133,7 +166,7 @@ fn host(port_override: Option<u16>, input: BackendChoice, minimized: bool) -> Ex
     };
 
     let port = effective_port(&config, port_override);
-    let identity = match HostIdentity::load_or_generate(&config::config_dir()) {
+    let identity = match HostIdentity::load_or_generate(&config_dir) {
         Ok(identity) => identity,
         Err(error) => {
             eprintln!("wandpad: {error}");
@@ -146,16 +179,18 @@ fn host(port_override: Option<u16>, input: BackendChoice, minimized: bool) -> Ex
         fingerprint: identity.fingerprint().colon_hex(),
         name: "wandpad".to_owned(),
     };
-    let pairing =
-        match PairingManager::load(config::config_dir().join(PAIRINGS_FILE), advertisement) {
-            Ok(pairing) => Arc::new(pairing),
-            Err(error) => {
-                eprintln!("wandpad: {error}");
-                return ExitCode::FAILURE;
-            }
-        };
+    let pairing = match PairingManager::load(config_dir.join(PAIRINGS_FILE), advertisement) {
+        Ok(pairing) => Arc::new(pairing),
+        Err(error) => {
+            eprintln!("wandpad: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
     let status = StatusHandle::new(port);
     let hidden = start_hidden(&config, minimized);
+    // The window has not drawn yet; this is the truth until its first pass.
+    status.set_window_visible(!hidden);
+    reconcile_autostart(config.autostart);
 
     let runtime = match build_runtime() {
         Ok(runtime) => runtime,
@@ -178,6 +213,7 @@ fn host(port_override: Option<u16>, input: BackendChoice, minimized: bool) -> Ex
         selection.kind,
         backend_capabilities,
         Arc::clone(&backend),
+        TokenStore::at(config_dir.join(crate::text::TOKEN_FILE_NAME)),
     );
     let (server, address) = match bind_listener(
         &runtime,
@@ -194,6 +230,7 @@ fn host(port_override: Option<u16>, input: BackendChoice, minimized: bool) -> Ex
             return ExitCode::FAILURE;
         }
     };
+    let server = server.with_control(Arc::clone(&control));
     let disconnects = server.disconnect_handle();
     let arbiter = server.arbiter();
     let ipc = match start_ipc(&status, Arc::clone(&control), disconnects.clone()) {
@@ -203,10 +240,9 @@ fn host(port_override: Option<u16>, input: BackendChoice, minimized: bool) -> Ex
             return ExitCode::FAILURE;
         }
     };
-    let window_visible = Arc::new(AtomicBool::new(!hidden));
     // Subscribe before serving: a Client must never start in the gap before
     // the notifier has its receiver.
-    crate::notify::spawn(runtime.handle(), &status, Arc::clone(&window_visible));
+    crate::notify::spawn(runtime.handle(), &status);
     // The tray degrades to nothing on a desktop without a StatusNotifier host;
     // the window and CLI remain.
     crate::tray::spawn(Arc::clone(&control), disconnects.clone(), status.clone());
@@ -222,7 +258,7 @@ fn host(port_override: Option<u16>, input: BackendChoice, minimized: bool) -> Ex
 
     let window = ui::run(ui::Startup {
         config,
-        config_path: Config::path(),
+        config_path: config_dir.join("config.toml"),
         config_warning: warning,
         status,
         disconnects,
@@ -233,7 +269,6 @@ fn host(port_override: Option<u16>, input: BackendChoice, minimized: bool) -> Ex
         port_override,
         text,
         start_visible: !hidden,
-        window_visible,
     });
 
     let _ = shutdown.send(());
@@ -296,6 +331,7 @@ fn text_controller(
     kind: BackendKind,
     capabilities: Capabilities,
     backend: Arc<dyn InputBackend>,
+    token_store: TokenStore,
 ) -> (TextController, Option<Arc<dyn TextInjector>>) {
     // The Linux clipboard arm consumes the backend; no other non-Linux arm
     // needs it.
@@ -318,8 +354,7 @@ fn text_controller(
             None,
         ),
         TextPath::Portal => {
-            let controller =
-                crate::text::start_wayland(runtime.handle(), status, TokenStore::in_config_dir());
+            let controller = crate::text::start_wayland(runtime.handle(), status, token_store);
             let injector: Arc<dyn TextInjector> = Arc::new(controller.clone());
             (controller, Some(injector))
         }
@@ -364,11 +399,33 @@ fn claim_instance() -> std::io::Result<Option<InstanceLock>> {
     Ok(Some(lock))
 }
 
-fn load_config() -> (Config, Option<String>) {
-    match Config::load() {
+fn load_config(path: &Path) -> (Config, Option<String>) {
+    match Config::load_from(path) {
         Ok(config) => (config, None),
         Err(error) => (Config::default(), Some(error.to_string())),
     }
+}
+
+/// The executable an autostart entry points at, as chosen by
+/// [`crate::autostart::executable`] (the AppImage artifact when set).
+fn autostart_executable() -> PathBuf {
+    crate::autostart::executable()
+}
+
+/// Apply a persisted `autostart` setting off the startup path.
+///
+/// A pre-#17 config can say `autostart = true` while no unit or Run key exists,
+/// because installation used to happen only when the checkbox changed. This
+/// idempotently brings the real entry in line without blocking the window.
+fn reconcile_autostart(enabled: bool) {
+    let executable = autostart_executable();
+    let _ = std::thread::Builder::new()
+        .name("wandpad-autostart-reconcile".to_owned())
+        .spawn(move || {
+            if let Err(error) = crate::autostart::set_enabled(enabled, &executable) {
+                eprintln!("wandpad: could not reconcile autostart: {error}");
+            }
+        });
 }
 
 /// The port this run binds, without mutating the persisted config.
@@ -621,6 +678,7 @@ mod tests {
     fn a_usable_x11_keyboard_advertises_full_text_with_no_injector() {
         let runtime = build_runtime().expect("build the async runtime");
         let status = StatusHandle::new(DEFAULT_PORT);
+        let store = TokenStore::at(std::env::temp_dir().join("wandpad-x11-token"));
 
         let (controller, injector) = text_controller(
             &runtime,
@@ -628,6 +686,7 @@ mod tests {
             BackendKind::X11,
             Capabilities::ALL,
             Arc::new(FakeBackend::new()),
+            store,
         );
 
         assert!(injector.is_none(), "native text has no portal injector");
@@ -640,6 +699,7 @@ mod tests {
     fn an_unusable_x11_keymap_advertises_no_full_text() {
         let runtime = build_runtime().expect("build the async runtime");
         let status = StatusHandle::new(DEFAULT_PORT);
+        let store = TokenStore::at(std::env::temp_dir().join("wandpad-x11-token-2"));
 
         let (controller, injector) = text_controller(
             &runtime,
@@ -647,6 +707,7 @@ mod tests {
             BackendKind::X11,
             Capabilities::MOUSE_ONLY,
             Arc::new(FakeBackend::new()),
+            store,
         );
 
         assert!(injector.is_none());

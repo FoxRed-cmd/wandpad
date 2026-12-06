@@ -30,8 +30,8 @@ pub struct TokenStore {
 
 impl TokenStore {
     /// The token beside the Host config.
-    pub fn in_config_dir() -> Self {
-        Self::at(crate::config::config_dir().join(TOKEN_FILE_NAME))
+    pub fn in_config_dir() -> Result<Self, crate::config::ConfigError> {
+        Ok(Self::at(crate::config::config_dir()?.join(TOKEN_FILE_NAME)))
     }
 
     /// A store at an explicit path (tests and unusual layouts).

@@ -164,8 +164,10 @@ pub struct InstanceLock {
 }
 
 /// The lock file used by this user.
-pub fn lock_path() -> PathBuf {
-    config_dir().join("wandpad.lock")
+pub fn lock_path() -> io::Result<PathBuf> {
+    config_dir()
+        .map(|directory| directory.join("wandpad.lock"))
+        .map_err(io::Error::other)
 }
 
 /// Try to become the one Host for this user.
@@ -173,7 +175,7 @@ pub fn lock_path() -> PathBuf {
 /// `Ok(None)` means another Host already holds the lock. The lock is released
 /// when the returned value is dropped (or the process exits).
 pub fn acquire_instance_lock() -> io::Result<Option<InstanceLock>> {
-    acquire_lock_at(&lock_path())
+    acquire_lock_at(&lock_path()?)
 }
 
 fn acquire_lock_at(path: &Path) -> io::Result<Option<InstanceLock>> {
@@ -208,17 +210,6 @@ pub struct IpcServer {
 }
 
 impl IpcServer {
-    /// Bind the single-instance name and serve requests until dropped.
-    ///
-    /// Binding happens on the calling thread. Windows named pipes are not
-    /// exclusive by themselves, so [`acquire_instance_lock`] is the authority
-    /// on both platforms; this server is only the request channel.
-    pub fn start(name: &str, status: StatusHandle, control: Arc<Control>) -> io::Result<Self> {
-        let (disconnect, _) = tokio::sync::broadcast::channel(1);
-        let disconnects = crate::net::DisconnectHandle::from_sender(disconnect);
-        Self::start_with_disconnect(name, status, control, disconnects)
-    }
-
     /// Start the channel with a handle to the live Sessions, so
     /// `wandpad disconnect` ends them through the same path as the footer.
     pub fn start_with_disconnect(
@@ -304,11 +295,16 @@ fn serve_connection(
         REQUEST_STATUS => status.summary(),
         REQUEST_PAIR => {
             control.request_pair();
-            "ok".to_owned()
+            "opening the Pair page".to_owned()
         }
         REQUEST_DISCONNECT => {
-            disconnects.disconnect_all();
-            "ok".to_owned()
+            // An idle Host must not claim a Session was ended.
+            if status.is_active() {
+                disconnects.disconnect_all();
+                "disconnected".to_owned()
+            } else {
+                "no active Session".to_owned()
+            }
         }
         other => format!("unknown request: {other}"),
     };
@@ -386,8 +382,8 @@ mod tests {
         control.attach_waker(move || {
             wake_counter.fetch_add(1, Ordering::SeqCst);
         });
-        let (disconnect, signals) = tokio::sync::broadcast::channel(4);
-        let disconnects = crate::net::DisconnectHandle::from_sender(disconnect);
+        let (disconnect, signals) = crate::net::DisconnectHandle::new();
+        let disconnects = disconnect;
         let server = IpcServer::start_with_disconnect(
             name,
             status.clone(),
@@ -406,7 +402,7 @@ mod tests {
 
         let response = request(&name, REQUEST_PAIR).expect("ask the running Host");
 
-        assert_eq!(response, "ok");
+        assert_eq!(response, "opening the Pair page");
         assert!(control.take_pair_request(), "the Pair page is requested");
         assert!(
             control.take_show_request(),
@@ -419,14 +415,30 @@ mod tests {
     #[test]
     fn a_disconnect_request_ends_the_live_session() {
         let name = unique_name();
+        let (server, status, _control, _wakes, _disconnects, mut signals) = start_full(&name);
+        status.session_started();
+
+        let response = request(&name, REQUEST_DISCONNECT).expect("ask the running Host");
+
+        assert_eq!(response, "disconnected");
+        assert!(
+            signals.try_recv().is_ok(),
+            "the running Sessions receive the disconnect signal"
+        );
+        drop(server);
+    }
+
+    #[test]
+    fn an_idle_disconnect_does_not_claim_a_session_was_ended() {
+        let name = unique_name();
         let (server, _status, _control, _wakes, _disconnects, mut signals) = start_full(&name);
 
         let response = request(&name, REQUEST_DISCONNECT).expect("ask the running Host");
 
-        assert_eq!(response, "ok");
+        assert_eq!(response, "no active Session");
         assert!(
-            signals.try_recv().is_ok(),
-            "the running Sessions receive the disconnect signal"
+            signals.try_recv().is_err(),
+            "no Session exists to disconnect"
         );
         drop(server);
     }
@@ -494,7 +506,13 @@ mod tests {
 
         // Unix abstract sockets are exclusive. On Windows the named pipe is
         // not, which is why the lock file is the real single-instance claim.
-        let second = IpcServer::start(&name, StatusHandle::new(17321), Control::new());
+        let (second_disconnects, _second_signals) = crate::net::DisconnectHandle::new();
+        let second = IpcServer::start_with_disconnect(
+            &name,
+            StatusHandle::new(17321),
+            Control::new(),
+            second_disconnects,
+        );
 
         assert!(second.is_err(), "only one IPC listener may own the name");
         drop(server);

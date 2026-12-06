@@ -92,12 +92,48 @@ pub fn spawn(control: Arc<Control>, disconnects: DisconnectHandle, status: Statu
     platform::spawn(control, disconnects, status);
 }
 
+/// Polls the one Session state and reports only changes.
+///
+/// Both platform shells need the same "did the active Session flip?" check;
+/// keeping it here means the icon, tooltip and Disconnect enabled state cannot
+/// drift or repeat the `active_sessions > 0` test.
+struct ActiveWatcher {
+    status: StatusHandle,
+    active: bool,
+}
+
+impl ActiveWatcher {
+    fn new(status: &StatusHandle) -> Self {
+        Self {
+            status: status.clone(),
+            active: status.is_active(),
+        }
+    }
+
+    fn active(&self) -> bool {
+        self.active
+    }
+
+    /// The new state when it changed since the last call.
+    fn changed(&mut self) -> Option<bool> {
+        let next = self.status.is_active();
+        if next == self.active {
+            return None;
+        }
+        self.active = next;
+        Some(next)
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod platform {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use super::{Control, DisconnectHandle, MENU, StatusHandle, TrayAction, icon_rgba, tooltip};
+    use super::{
+        ActiveWatcher, Control, DisconnectHandle, MENU, StatusHandle, TrayAction, icon_rgba,
+        tooltip,
+    };
 
     pub fn spawn(control: Arc<Control>, disconnects: DisconnectHandle, status: StatusHandle) {
         let _ = std::thread::Builder::new()
@@ -108,10 +144,11 @@ mod platform {
     fn run(control: Arc<Control>, disconnects: DisconnectHandle, status: StatusHandle) {
         use ksni::blocking::TrayMethods;
 
+        let mut watcher = ActiveWatcher::new(&status);
         let tray = KsniTray {
             control,
             disconnects,
-            active: status.snapshot().active_sessions > 0,
+            active: watcher.active(),
         };
         // `assume_sni_available` turns a missing org.kde.StatusNotifierWatcher
         // (plain GNOME) into `watcher_offline` instead of an error, and the
@@ -120,14 +157,11 @@ mod platform {
             return;
         };
 
-        let mut active = status.snapshot().active_sessions > 0;
         loop {
             std::thread::sleep(Duration::from_millis(750));
-            let next = status.snapshot().active_sessions > 0;
-            if next == active {
+            let Some(next) = watcher.changed() else {
                 continue;
-            }
-            active = next;
+            };
             if handle
                 .update(|tray: &mut KsniTray| tray.active = next)
                 .is_none()
@@ -223,7 +257,7 @@ mod platform {
     use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
     use tray_icon::{Icon, TrayIconBuilder};
 
-    use super::{Control, DisconnectHandle, MENU, StatusHandle, icon_rgba, tooltip};
+    use super::{ActiveWatcher, Control, DisconnectHandle, MENU, StatusHandle, icon_rgba, tooltip};
 
     pub fn spawn(control: Arc<Control>, disconnects: DisconnectHandle, status: StatusHandle) {
         let _ = std::thread::Builder::new()
@@ -244,14 +278,14 @@ mod platform {
             return;
         }
 
-        let mut active = status.snapshot().active_sessions > 0;
-        let Some(initial_icon) = build_icon(active) else {
+        let mut watcher = ActiveWatcher::new(&status);
+        let Some(initial_icon) = build_icon(watcher.active()) else {
             return;
         };
         let Ok(tray) = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
             .with_icon(initial_icon)
-            .with_tooltip(tooltip(active))
+            .with_tooltip(tooltip(watcher.active()))
             .build()
         else {
             return;
@@ -279,13 +313,11 @@ mod platform {
 
             if last_check.elapsed() >= Duration::from_millis(500) {
                 last_check = std::time::Instant::now();
-                let next = status.snapshot().active_sessions > 0;
-                if next != active {
-                    active = next;
-                    if let Some(icon) = build_icon(active) {
+                if let Some(next) = watcher.changed() {
+                    if let Some(icon) = build_icon(next) {
                         let _ = tray.set_icon(Some(icon));
                     }
-                    let _ = tray.set_tooltip(Some(tooltip(active)));
+                    let _ = tray.set_tooltip(Some(tooltip(next)));
                 }
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -359,5 +391,23 @@ mod tests {
         assert_eq!(&pixels[0..4], &[0, 0, 0, 0], "the corner is transparent");
         let center = ((8 * 16) + 8) * 4;
         assert_eq!(pixels[center + 3], 255, "the center is opaque");
+    }
+
+    #[test]
+    fn the_active_watcher_reports_only_changes() {
+        let status = StatusHandle::new(17321);
+        let mut watcher = ActiveWatcher::new(&status);
+
+        assert!(!watcher.active());
+        assert_eq!(watcher.changed(), None, "no change without a Session");
+
+        status.session_started();
+        assert_eq!(watcher.changed(), Some(true));
+        assert!(watcher.active());
+        assert_eq!(watcher.changed(), None);
+
+        status.session_ended();
+        assert_eq!(watcher.changed(), Some(false));
+        assert!(!watcher.active());
     }
 }

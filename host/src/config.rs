@@ -57,7 +57,7 @@ impl Default for Config {
 impl Config {
     /// Read the Host config, or return defaults when it does not exist yet.
     pub fn load() -> Result<Self, ConfigError> {
-        Self::load_from(&Self::path())
+        Self::load_from(&Self::path()?)
     }
 
     /// Read settings from `path`.
@@ -81,7 +81,7 @@ impl Config {
 
     /// Persist the settings to the Host config path.
     pub fn save(&self) -> Result<(), ConfigError> {
-        self.save_to(&Self::path())
+        self.save_to(&Self::path()?)
     }
 
     /// Persist the settings to `path`, creating its directory if needed.
@@ -102,37 +102,50 @@ impl Config {
     }
 
     /// The Host config file path for this platform.
-    pub fn path() -> PathBuf {
-        config_dir().join("config.toml")
+    pub fn path() -> Result<PathBuf, ConfigError> {
+        Ok(config_dir()?.join("config.toml"))
     }
 }
 
 /// The user's config root: `$XDG_CONFIG_HOME` or `~/.config` on Unix.
 ///
 /// The Linux autostart unit lives under this root (`systemd/user`), not inside
-/// the Host's own `wandpad` directory.
-pub fn config_home() -> PathBuf {
-    if let Some(xdg) = env::var_os("XDG_CONFIG_HOME")
+/// the Host's own `wandpad` directory. A missing home is an error: writing a
+/// system file relative to the current directory would be worse than refusing.
+pub fn config_home() -> Result<PathBuf, ConfigError> {
+    config_home_from(env::var_os("XDG_CONFIG_HOME"), home_dir())
+}
+
+/// The pure part of [`config_home`], testable without touching the process
+/// environment.
+fn config_home_from(
+    xdg: Option<std::ffi::OsString>,
+    home: Option<PathBuf>,
+) -> Result<PathBuf, ConfigError> {
+    if let Some(xdg) = xdg
         && !xdg.is_empty()
     {
-        return PathBuf::from(xdg);
+        return Ok(PathBuf::from(xdg));
     }
 
-    home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".config")
+    home.map(|home| home.join(".config")).ok_or_else(|| {
+        ConfigError::new(
+            "neither XDG_CONFIG_HOME nor HOME/USERPROFILE is set; refusing to write config into \
+             the current directory",
+        )
+    })
 }
 
 /// `$XDG_CONFIG_HOME/wandpad` or `%APPDATA%\Wandpad`.
-pub fn config_dir() -> PathBuf {
+pub fn config_dir() -> Result<PathBuf, ConfigError> {
     if cfg!(windows)
         && let Some(appdata) = env::var_os("APPDATA")
         && !appdata.is_empty()
     {
-        return PathBuf::from(appdata).join("Wandpad");
+        return Ok(PathBuf::from(appdata).join("Wandpad"));
     }
 
-    config_home().join("wandpad")
+    config_home().map(|home| home.join("wandpad"))
 }
 
 fn home_dir() -> Option<PathBuf> {
@@ -337,5 +350,20 @@ mod tests {
             Config::load_from(&path).expect("empty is valid"),
             Config::default()
         );
+    }
+
+    #[test]
+    fn the_config_home_prefers_xdg_and_never_falls_back_to_the_cwd() {
+        assert_eq!(
+            config_home_from(Some("/xdg".into()), Some(PathBuf::from("/home/me")))
+                .expect("xdg wins"),
+            PathBuf::from("/xdg")
+        );
+        assert_eq!(
+            config_home_from(None, Some(PathBuf::from("/home/me"))).expect("home is used"),
+            PathBuf::from("/home/me/.config")
+        );
+        let error = config_home_from(None, None).expect_err("no home is an error");
+        assert!(error.message().contains("current directory"), "{error}");
     }
 }
