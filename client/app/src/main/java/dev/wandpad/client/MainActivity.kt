@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
@@ -91,6 +92,9 @@ import dev.wandpad.client.session.SessionEnd
 import dev.wandpad.client.session.SessionService
 import dev.wandpad.client.session.SessionState
 import dev.wandpad.client.session.TakeoverPhase
+import dev.wandpad.client.update.UpdateChecker
+import dev.wandpad.client.update.UpdateDecision
+import dev.wandpad.client.update.UpdateNotice
 import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
@@ -346,6 +350,15 @@ fun SessionScreen(
         }
     }
 
+    // One non-blocking check per process; the result is cached by UpdateCache.
+    // The app never downloads or installs an APK: the banner only opens the
+    // GitHub release page in the user's browser.
+    val updateChecker = remember { UpdateChecker() }
+    var updateNotice by remember { mutableStateOf<UpdateNotice?>(null) }
+    LaunchedEffect(Unit) {
+        updateNotice = UpdateDecision.notice(updateChecker.check(BuildConfig.VERSION_NAME))
+    }
+
     // One description of the saved-Hosts surface, shared by the Connected,
     // Busy and Disconnected states instead of three near-identical calls.
     val hostsActions = HostsScreenActions(
@@ -422,6 +435,18 @@ fun SessionScreen(
                 null
             },
         )
+        updateNotice?.let { notice ->
+            UpdateBanner(
+                notice = notice,
+                onOpen = {
+                    runCatching {
+                        context.startActivity(
+                            Intent(Intent.ACTION_VIEW, Uri.parse(notice.url)),
+                        )
+                    }
+                },
+            )
+        }
         // A key/button/scroll/media failure is not a text problem: show it
         // beside the Session, not in the text field.
         val sessionNotice = (state as? SessionState.Connected)?.notice
@@ -850,6 +875,28 @@ private fun PairingForm(
     )
     Button(onClick = attemptPair, modifier = Modifier.fillMaxWidth()) {
         Text(stringResource(R.string.pair_pair))
+    }
+}
+
+/** A non-blocking "newer release exists" row; it only opens the release page. */
+@Composable
+private fun UpdateBanner(notice: UpdateNotice, onOpen: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(MaterialTheme.colorScheme.secondaryContainer)
+            .padding(horizontal = 16.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(
+            text = stringResource(R.string.update_available, notice.version),
+            style = MaterialTheme.typography.bodySmall,
+            modifier = Modifier.weight(1f),
+        )
+        TextButton(onClick = onOpen) {
+            Text(stringResource(R.string.update_open_release))
+        }
     }
 }
 

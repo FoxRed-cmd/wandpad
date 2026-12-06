@@ -78,6 +78,8 @@
     </plurals>
     <string name="keyboard_text_host_error">The Host could not type the text: %1$s</string>
     <string name="session_input_error">Input was not delivered: %1$s</string>
+    <string name="update_available">Wandpad %1$s is available</string>
+    <string name="update_open_release">Open release</string>
     <string name="media_tab">Media</string>
     <string name="media_prev">Previous</string>
     <string name="media_play_pause">Play / pause</string>

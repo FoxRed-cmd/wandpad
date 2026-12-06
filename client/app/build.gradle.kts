@@ -4,6 +4,39 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
 }
 
+// Release signing comes from the environment (CI) or the user's
+// ~/.gradle/gradle.properties. Nothing secret is ever written into the repo:
+// the keystore path points outside it and the passwords stay in Gradle
+// properties or CI secrets.
+fun releaseSigningValue(environment: String, property: String): String? =
+    providers.environmentVariable(environment).orNull
+        ?: providers.gradleProperty(property).orNull
+
+val releaseKeystorePath =
+    releaseSigningValue("WANDPAD_KEYSTORE_PATH", "wandpad.keystore.path")
+val releaseKeystorePassword =
+    releaseSigningValue("WANDPAD_KEYSTORE_PASSWORD", "wandpad.keystore.password")
+val releaseKeyAlias =
+    releaseSigningValue("WANDPAD_KEY_ALIAS", "wandpad.key.alias")
+val releaseKeyPassword =
+    releaseSigningValue("WANDPAD_KEY_PASSWORD", "wandpad.key.password")
+val hasReleaseSigning = listOf(
+    releaseKeystorePath,
+    releaseKeystorePassword,
+    releaseKeyAlias,
+    releaseKeyPassword,
+).all { !it.isNullOrBlank() }
+
+if (!hasReleaseSigning) {
+    logger.warn(
+        "Release signing is not configured: assembleRelease produces an explicitly " +
+            "unsigned app-release-unsigned.apk. Set WANDPAD_KEYSTORE_PATH, " +
+            "WANDPAD_KEYSTORE_PASSWORD, WANDPAD_KEY_ALIAS and WANDPAD_KEY_PASSWORD " +
+            "(or the wandpad.keystore.path, wandpad.keystore.password, " +
+            "wandpad.key.alias and wandpad.key.password Gradle properties).",
+    )
+}
+
 android {
     namespace = "dev.wandpad.client"
     compileSdk = 36
@@ -18,6 +51,27 @@ android {
 
     buildFeatures {
         compose = true
+        // BuildConfig.VERSION_NAME feeds the in-app update comparison.
+        buildConfig = true
+    }
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = rootProject.file(releaseKeystorePath!!)
+                storePassword = releaseKeystorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
+        }
     }
 
     compileOptions {

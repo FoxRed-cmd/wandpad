@@ -49,12 +49,36 @@ cd client
 
 The unit tests read the shared fixtures from `protocol/fixtures`; Gradle passes their location to the tests, so no extra setup is needed.
 
+## Install the Android Client
+
+Every [GitHub Release](https://github.com/FoxRed-cmd/wandpad/releases) carries a signed
+`app-release.apk`.
+
+1. On the phone, open the release page and download `app-release.apk`.
+2. Allow installs from that source: Android 8.0+ asks once under **Install unknown
+   apps**; enable it for the browser or file manager you use.
+3. Open the downloaded file and install it. The Client needs Android 8.0 or newer.
+   It does **not** need Google Play Services, a Play Store account or any Google
+   app.
+4. First run: open **Pair** in the Host window, scan the QR code, then approve the
+   request at the Host. Without a camera, enter the Host address and the 6-digit
+   code by hand and compare the fingerprint shown at both ends.
+
+Updates are manual downloads. Once per process the app asks GitHub for the latest
+release and, when it is newer, shows a non-blocking **Open release** link. It never
+downloads or installs an APK on its own. The Client contains no telemetry and no
+analytics SDK, and does not depend on Google Play Services.
+
 ## CI
 
 `.github/workflows/ci.yml` runs on every push to `main` and every pull request:
 
 - Host: `cargo fmt --check`, clippy with warnings denied and tests, on Linux and Windows.
 - Client: `assembleDebug`, unit tests and lint with JDK 21.
+
+`.github/workflows/release-android.yml` builds and signs the APK for a `v*` tag (or
+a manual `workflow_dispatch` run) and attaches it to the GitHub Release. The signing
+secrets are documented in [docs/release-android.md](docs/release-android.md).
 
 ## License
 
