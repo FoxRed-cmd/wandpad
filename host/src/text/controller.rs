@@ -187,6 +187,14 @@ impl Shared {
     fn has_grant(&self) -> bool {
         self.policy.lock().expect("text policy lock").has_grant()
     }
+
+    #[cfg(target_os = "linux")]
+    fn is_clipboard_lost(&self) -> bool {
+        self.policy
+            .lock()
+            .expect("text policy lock")
+            .is_clipboard_lost()
+    }
 }
 
 /// The Host's handle to the full-text worker.
@@ -199,18 +207,24 @@ pub struct TextController {
 }
 
 impl TextController {
+    /// A controller with no worker: one initial event sets the state, and the
+    /// request channel has no receiver, so a grant request is a no-op.
+    fn closed(status: StatusHandle, event: Event) -> Self {
+        let shared = Arc::new(Shared {
+            policy: Mutex::new(GrantPolicy::new()),
+            status,
+        });
+        shared.apply(event);
+        let (requests, _receiver) = mpsc::unbounded_channel();
+        Self { shared, requests }
+    }
+
     /// A controller for a backend that has no portal (X11, Windows, fake).
     ///
     /// It publishes `unavailable` so `text_full` is truthful, and keeps the
     /// worker channel closed: a grant request is a no-op.
     pub fn without_portal(status: StatusHandle, reason: impl Into<String>) -> Self {
-        let shared = Arc::new(Shared {
-            policy: Mutex::new(GrantPolicy::new()),
-            status,
-        });
-        shared.apply(Event::NoPortal(reason.into()));
-        let (requests, _receiver) = mpsc::unbounded_channel();
-        Self { shared, requests }
+        Self::closed(status, Event::NoPortal(reason.into()))
     }
 
     /// A controller for a backend that types arbitrary Unicode itself.
@@ -220,13 +234,47 @@ impl TextController {
     /// channel stays closed because there is nothing to grant; Commands reach
     /// the backend directly instead of a [`TextInjector`].
     pub fn native(status: StatusHandle) -> Self {
-        let shared = Arc::new(Shared {
-            policy: Mutex::new(GrantPolicy::new()),
-            status,
+        Self::closed(status, Event::Native)
+    }
+
+    /// A controller for the wlroots data-control clipboard path.
+    ///
+    /// The clipboard needs no grant, so `text_full` is true while it is
+    /// usable; [`TextController::clipboard_lost`] flips it to false and keeps
+    /// the Session on layout keycodes. The worker channel stays closed.
+    pub fn clipboard(status: StatusHandle) -> Self {
+        Self::closed(status, Event::ClipboardReady)
+    }
+
+    /// Report that the clipboard stopped working and degrade the live value.
+    pub fn clipboard_lost(&self, reason: impl Into<String>) {
+        self.shared.apply(Event::ClipboardLost(reason.into()));
+    }
+
+    /// Report that the clipboard is usable again after a compositor restart.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn clipboard_ready(&self) {
+        self.shared.apply(Event::ClipboardReady);
+    }
+
+    /// Whether the route is currently in the lost-clipboard fallback (as
+    /// opposed to merely locked or never available).
+    #[cfg(target_os = "linux")]
+    pub(crate) fn is_clipboard_lost(&self) -> bool {
+        self.shared.is_clipboard_lost()
+    }
+
+    /// Apply a lock-state change without the worker channel.
+    ///
+    /// The portal worker receives the same event through [`Request::Locked`];
+    /// the clipboard route has no worker, so its logind watcher calls this.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn apply_lock(&self, locked: bool) {
+        self.shared.apply(if locked {
+            Event::Locked
+        } else {
+            Event::Unlocked
         });
-        shared.apply(Event::Native);
-        let (requests, _receiver) = mpsc::unbounded_channel();
-        Self { shared, requests }
     }
 
     /// Start the worker on `runtime`.
@@ -545,6 +593,35 @@ async fn poll_lock(probe: Box<dyn LockProbe>, requests: mpsc::UnboundedSender<Re
     }
 }
 
+/// Poll logind for a route with no worker (the wlroots clipboard).
+///
+/// The portal path reports lock changes through [`Request::Locked`]; the
+/// clipboard controller has no worker channel, so this applies the event
+/// directly. A locked screen suspends the clipboard route and unlock resumes
+/// it, without re-probing data-control.
+#[cfg(target_os = "linux")]
+pub(crate) async fn poll_lock_apply(probe: Box<dyn LockProbe>, controller: TextController) {
+    poll_lock_with(probe, controller, LOCK_POLL_INTERVAL).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn poll_lock_with(probe: Box<dyn LockProbe>, controller: TextController, interval: Duration) {
+    let mut ticker = tokio::time::interval(interval);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    ticker.tick().await;
+    let mut last = false;
+    loop {
+        ticker.tick().await;
+        let Some(locked) = probe.locked().await else {
+            continue;
+        };
+        if locked != last {
+            last = locked;
+            controller.apply_lock(locked);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
@@ -726,6 +803,77 @@ mod tests {
             "there is nothing to grant on a native backend"
         );
         assert!(controller.is_full_text());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_clipboard_route_recovers_and_respects_the_lock_screen() {
+        let status = StatusHandle::new(17321);
+        let controller = TextController::clipboard(status.clone());
+        assert!(controller.is_full_text());
+
+        controller.clipboard_lost("the compositor restarted");
+        assert!(!controller.is_full_text());
+        assert!(controller.is_clipboard_lost());
+        assert_eq!(status.snapshot().text_state, TextState::Unavailable);
+
+        // A failed probe leaves the fallback; a successful one restores it.
+        assert!(controller.is_clipboard_lost());
+        controller.clipboard_ready();
+        assert!(controller.is_full_text());
+        assert_eq!(status.snapshot().text_state, TextState::Clipboard);
+
+        controller.apply_lock(true);
+        assert!(!controller.is_full_text());
+        assert_eq!(status.snapshot().text_state, TextState::Unavailable);
+        assert!(status.snapshot().text_notice.unwrap().contains("locked"));
+
+        controller.apply_lock(false);
+        assert!(controller.is_full_text());
+        assert_eq!(status.snapshot().text_state, TextState::Clipboard);
+    }
+
+    #[cfg(target_os = "linux")]
+    struct FakeLock {
+        locked: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl LockProbe for FakeLock {
+        fn locked(&self) -> BoxFuture<'_, Option<bool>> {
+            Box::pin(async { Some(self.locked.load(std::sync::atomic::Ordering::SeqCst)) })
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_clipboard_lock_watch_suspends_and_resumes_full_text() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let status = StatusHandle::new(17321);
+        let controller = TextController::clipboard(status.clone());
+        let locked = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn(poll_lock_with(
+            Box::new(FakeLock {
+                locked: Arc::clone(&locked),
+            }),
+            controller.clone(),
+            Duration::from_millis(2),
+        ));
+
+        assert!(controller.is_full_text());
+        locked.store(true, Ordering::SeqCst);
+        let snapshot = wait_for(&controller, "the locked clipboard", |snapshot| {
+            snapshot.state == TextState::Unavailable
+        })
+        .await;
+        assert!(!snapshot.text_full);
+        assert!(snapshot.notice.unwrap().contains("locked"));
+
+        locked.store(false, Ordering::SeqCst);
+        wait_state(&controller, TextState::Clipboard).await;
+        assert!(controller.is_full_text());
+        task.abort();
     }
 
     #[tokio::test]

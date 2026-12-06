@@ -25,6 +25,9 @@ pub enum TextState {
     /// The backend types arbitrary Unicode itself (Windows `SendInput`, X11
     /// keysym remapping), so no desktop portal grant is involved.
     Native,
+    /// A wlroots compositor's data-control clipboard is usable; no portal
+    /// grant is involved.
+    Clipboard,
 }
 
 impl TextState {
@@ -36,6 +39,7 @@ impl TextState {
             Self::Granted => "granted",
             Self::RestoreFailed => "restore failed",
             Self::Native => "native",
+            Self::Clipboard => "clipboard",
         }
     }
 
@@ -75,6 +79,8 @@ pub enum FallbackReason {
     SessionLost(String),
     /// The portal service itself disappeared.
     PortalLost(String),
+    /// The wlroots data-control clipboard stopped being usable.
+    ClipboardLost(String),
 }
 
 /// An input to the policy.
@@ -84,6 +90,10 @@ pub enum Event {
     NoPortal(String),
     /// The backend types arbitrary Unicode without a portal grant.
     Native,
+    /// The wlroots data-control clipboard is usable.
+    ClipboardReady,
+    /// The wlroots clipboard disappeared mid-Session.
+    ClipboardLost(String),
     /// A one-time grant is needed; no restore token is available.
     NeedsGrant,
     /// A stored token exists; the user can restore it from the window.
@@ -113,6 +123,7 @@ enum Phase {
     Restoring,
     Granted,
     Native,
+    Clipboard,
     Fallback(FallbackReason),
 }
 
@@ -143,6 +154,10 @@ impl GrantPolicy {
         match event {
             Event::NoPortal(reason) => self.phase = Phase::NoPortal(reason),
             Event::Native => self.phase = Phase::Native,
+            Event::ClipboardReady => self.phase = Phase::Clipboard,
+            Event::ClipboardLost(reason) => {
+                self.phase = Phase::Fallback(FallbackReason::ClipboardLost(reason));
+            }
             Event::NeedsGrant => self.phase = Phase::NeedsGrant,
             Event::RestoreAvailable => self.phase = Phase::RestoreAvailable,
             Event::RestoreStarted => self.phase = Phase::Restoring,
@@ -170,7 +185,9 @@ impl GrantPolicy {
     pub fn text_full(&self) -> bool {
         match self.phase {
             Phase::Native => true,
-            Phase::Granted => !self.locked,
+            // Both routes type into the unlocked session only; the lock
+            // screen suspends them and unlock resumes the same route.
+            Phase::Clipboard | Phase::Granted => !self.locked,
             _ => false,
         }
     }
@@ -182,12 +199,25 @@ impl GrantPolicy {
         matches!(self.phase, Phase::Granted)
     }
 
+    /// Whether the wlroots clipboard route was lost and may be re-probed.
+    ///
+    /// A locked clipboard route is suspended, not lost, so unlock resumes it
+    /// without a probe.
+    pub fn is_clipboard_lost(&self) -> bool {
+        matches!(
+            self.phase,
+            Phase::Fallback(FallbackReason::ClipboardLost(_))
+        )
+    }
+
     /// The state shown by the window and `wandpad status`.
     pub fn state(&self) -> TextState {
         match &self.phase {
             Phase::Granted if !self.locked => TextState::Granted,
             Phase::Granted => TextState::Unavailable,
             Phase::Native => TextState::Native,
+            Phase::Clipboard if !self.locked => TextState::Clipboard,
+            Phase::Clipboard => TextState::Unavailable,
             // Probing is not a grant and cannot offer one yet.
             Phase::Probing | Phase::NoPortal(_) => TextState::Unavailable,
             Phase::NeedsGrant | Phase::RestoreAvailable | Phase::Restoring => TextState::NeedsGrant,
@@ -195,6 +225,7 @@ impl GrantPolicy {
                 TextState::RestoreFailed
             }
             Phase::Fallback(FallbackReason::PortalLost(_)) => TextState::Unavailable,
+            Phase::Fallback(FallbackReason::ClipboardLost(_)) => TextState::Unavailable,
             Phase::Fallback(
                 FallbackReason::Denied | FallbackReason::Cancelled | FallbackReason::GrantFailed(_),
             ) => TextState::NeedsGrant,
@@ -209,6 +240,10 @@ impl GrantPolicy {
             }
             Phase::Granted => None,
             Phase::Native => None,
+            Phase::Clipboard if self.locked => {
+                Some("the screen is locked; using layout keycodes until it is unlocked".to_owned())
+            }
+            Phase::Clipboard => None,
             Phase::Probing => Some("checking for the desktop portal".to_owned()),
             Phase::NoPortal(reason) => Some(format!(
                 "full text is unavailable: {reason}; only layout keycodes can be typed"
@@ -239,6 +274,10 @@ impl GrantPolicy {
             )),
             Phase::Fallback(FallbackReason::PortalLost(reason)) => Some(format!(
                 "the desktop portal was lost ({reason}); restart the portal and this Host"
+            )),
+            Phase::Fallback(FallbackReason::ClipboardLost(reason)) => Some(format!(
+                "the wlroots clipboard is no longer usable ({reason}); \
+                 only layout keycodes can be typed"
             )),
         }
     }
@@ -489,6 +528,88 @@ mod tests {
         assert_eq!(TextState::NeedsGrant.label(), "needs grant");
         assert_eq!(TextState::Granted.label(), "granted");
         assert_eq!(TextState::RestoreFailed.label(), "restore failed");
+        assert_eq!(TextState::Native.label(), "native");
+        assert_eq!(TextState::Clipboard.label(), "clipboard");
+    }
+
+    #[test]
+    fn a_wlroots_clipboard_has_full_text_without_a_grant() {
+        let policy = applied(&[Event::ClipboardReady]);
+
+        assert_eq!(policy.state(), TextState::Clipboard);
+        assert!(policy.text_full());
+        assert_eq!(policy.notice(), None);
+        assert!(!policy.snapshot().can_restore);
+        assert!(!policy.state().offers_regrant());
+        assert!(!policy.has_grant());
+    }
+
+    #[test]
+    fn a_lost_wlroots_clipboard_falls_back_and_does_not_offer_a_grant() {
+        let policy = applied(&[
+            Event::ClipboardReady,
+            Event::ClipboardLost("the compositor restarted".to_owned()),
+        ]);
+
+        assert_eq!(policy.state(), TextState::Unavailable);
+        assert!(!policy.text_full());
+        assert!(!policy.state().offers_regrant());
+        let notice = policy.notice().unwrap();
+        assert!(notice.contains("clipboard"), "{notice}");
+        assert!(notice.contains("compositor restarted"), "{notice}");
+    }
+
+    #[test]
+    fn the_clipboard_transition_fires_text_full_once() {
+        let mut policy = applied(&[Event::ClipboardReady]);
+        let mut seen = vec![policy.text_full()];
+
+        policy.apply(Event::ClipboardLost("gone".to_owned()));
+        seen.push(policy.text_full());
+
+        assert_eq!(seen, vec![true, false]);
+    }
+
+    #[test]
+    fn a_lost_clipboard_recovers_when_data_control_works_again() {
+        let mut policy = applied(&[
+            Event::ClipboardReady,
+            Event::ClipboardLost("the compositor restarted".to_owned()),
+        ]);
+        assert!(policy.is_clipboard_lost());
+        assert!(!policy.text_full());
+
+        policy.apply(Event::ClipboardReady);
+
+        assert_eq!(
+            policy.state(),
+            TextState::Clipboard,
+            "a re-probe that succeeds returns to the clipboard route"
+        );
+        assert!(policy.text_full());
+        assert_eq!(policy.notice(), None);
+        assert!(!policy.is_clipboard_lost());
+    }
+
+    #[test]
+    fn the_lock_screen_suspends_the_clipboard_and_unlock_resumes_it() {
+        let mut policy = applied(&[Event::ClipboardReady]);
+        assert!(policy.text_full());
+
+        policy.apply(Event::Locked);
+
+        assert!(!policy.text_full());
+        assert_eq!(policy.state(), TextState::Unavailable);
+        assert!(policy.notice().unwrap().contains("locked"));
+        assert!(
+            !policy.is_clipboard_lost(),
+            "a locked clipboard is suspended, not lost"
+        );
+
+        policy.apply(Event::Unlocked);
+
+        assert!(policy.text_full());
+        assert_eq!(policy.state(), TextState::Clipboard);
     }
 
     #[test]

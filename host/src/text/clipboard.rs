@@ -1,0 +1,937 @@
+//! Full-Unicode text on wlroots Wayland through the clipboard.
+//!
+//! GNOME and KDE use the RemoteDesktop portal ([`super::controller`]). Sway,
+//! Hyprland and other wlroots-like compositors implement a data-control
+//! protocol instead, which lets a window-less process own the clipboard
+//! (`docs/spec.md` §6, ADR-0002). The Host sets the clipboard to the text,
+//! injects Ctrl+V through the existing uinput keyboard path, waits long enough
+//! for the focused application to fetch the selection, and restores the
+//! previous clipboard best effort.
+//!
+//! The decisions are pure and tested without a compositor:
+//!
+//! - [`Compositor`]/[`route`] choose between the clipboard, the portal and the
+//!   layout-keycode fallback;
+//! - [`restore_action`] decides what to do with the previous clipboard;
+//! - [`paste_sequence`] is the exact Ctrl+V key order.
+//!
+//! [`ClipboardInjector`] realizes the same flow over a [`Clipboard`] seam, so
+//! the fake clipboard test drives set → Ctrl+V → restore without Wayland.
+
+use std::fmt;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use crate::input::keymap;
+use crate::input::{BoxFuture, InputBackend, InputError, InputResult, TextInjector};
+use crate::text::TextController;
+
+/// The evdev code of the left Ctrl key (shared with the keymap table).
+pub const KEY_LEFTCTRL: u32 = keymap::KEY_LEFTCTRL;
+/// The evdev code of the physical key at the QWERTY V position (shared with
+/// the keymap table). It is a position, not the letter.
+pub const KEY_V: u32 = keymap::KEY_V;
+
+/// How long the clipboard stays ours after Ctrl+V before the previous
+/// selection is restored. The focused application fetches the selection while
+/// handling the paste; restoring earlier can race and paste the *old*
+/// clipboard. Clipboard managers may still win the race, which is documented.
+pub const PASTE_RESTORE_DELAY: Duration = Duration::from_millis(150);
+
+/// A desktop family that matters for selecting the text mechanism.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Compositor {
+    /// Sway, Hyprland and other wlroots-like compositors: data-control is the
+    /// native clipboard route.
+    Wlroots,
+    /// GNOME, KDE and anything unrecognised: keep the existing portal policy.
+    Other,
+}
+
+impl Compositor {
+    /// Classify this process's desktop from the environment.
+    pub fn current() -> Self {
+        if !cfg!(target_os = "linux") {
+            return Self::Other;
+        }
+        compositor_from(
+            std::env::var("XDG_CURRENT_DESKTOP").ok().as_deref(),
+            std::env::var("DESKTOP_SESSION").ok().as_deref(),
+            std::env::var("SWAYSOCK").ok().as_deref(),
+            std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok().as_deref(),
+        )
+    }
+}
+
+/// The pure compositor classifier.
+///
+/// Kept separate from [`Compositor::current`] so the matrix is testable
+/// without mutating the process environment. Only names that are actually
+/// wlroots-like select the clipboard; everything else preserves the portal
+/// path it already had.
+pub fn compositor_from(
+    current_desktop: Option<&str>,
+    desktop_session: Option<&str>,
+    sway_socket: Option<&str>,
+    hyprland_signature: Option<&str>,
+) -> Compositor {
+    if sway_socket.is_some_and(|value| !value.is_empty())
+        || hyprland_signature.is_some_and(|value| !value.is_empty())
+    {
+        return Compositor::Wlroots;
+    }
+    let names = [current_desktop, desktop_session];
+    let wlroots = names.into_iter().flatten().any(|name| {
+        name.split([':', ';', ','])
+            .any(|part| is_wlroots_name(part.trim()))
+    });
+    if wlroots {
+        Compositor::Wlroots
+    } else {
+        Compositor::Other
+    }
+}
+
+fn is_wlroots_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "sway" | "hyprland" | "wlroots" | "river" | "wayfire" | "labwc" | "dwl"
+    )
+}
+
+/// Where `text` Commands go on a Wayland Host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardRoute {
+    /// wlroots with data-control: set the clipboard and inject Ctrl+V.
+    Clipboard,
+    /// GNOME/KDE/unknown: the existing RemoteDesktop portal.
+    Portal,
+    /// wlroots without data-control: layout keycodes only, with a warning.
+    LayoutOnly,
+}
+
+/// The pure text-route policy.
+///
+/// A wlroots compositor gets the clipboard only when data-control is usable;
+/// without it there is no portal to fall back to on that desktop, so the
+/// layout keycode path stays and `text_full` is false. Non-wlroots desktops
+/// keep the portal behaviour byte-for-byte.
+pub fn route(compositor: Compositor, data_control: bool) -> ClipboardRoute {
+    match compositor {
+        Compositor::Wlroots if data_control => ClipboardRoute::Clipboard,
+        Compositor::Wlroots => ClipboardRoute::LayoutOnly,
+        Compositor::Other => ClipboardRoute::Portal,
+    }
+}
+
+/// What to do with the clipboard after the paste.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestoreAction {
+    /// Put this text back.
+    Write(String),
+    /// The previous selection had no text; clear ours instead of restoring
+    /// the wrong thing.
+    Clear,
+    /// The previous selection could not be read; leave our text in place
+    /// rather than destroy data we never captured.
+    Leave,
+}
+
+/// Decide the restore from the previous clipboard read.
+///
+/// Best effort is deliberate: a clipboard manager can overwrite the selection
+/// between our set and restore, and non-text selections cannot be captured
+/// through the text API. Only data that was actually read is restored:
+///
+/// - a text selection (even an empty string) is written back;
+/// - an empty clipboard is cleared;
+/// - a selection with *no text MIME* (an image, a file list) and any read
+///   failure leave the pasted text in place instead of clearing a clipboard we
+///   never captured.
+pub fn restore_action(previous: &Result<Option<String>, ClipboardError>) -> RestoreAction {
+    match previous {
+        Ok(Some(text)) => RestoreAction::Write(text.clone()),
+        Ok(None) => RestoreAction::Clear,
+        Err(error) if error.kind() == ClipboardErrorKind::NoText => RestoreAction::Leave,
+        Err(_) => RestoreAction::Leave,
+    }
+}
+
+/// One key transition of the paste shortcut.
+pub type PasteKey = (u32, bool);
+
+/// Ctrl down, V down, V up, Ctrl up — evdev positions.
+///
+/// This works for RU/EN and other layouts that keep the QWERTY letter
+/// positions (positional layouts). A remapped layout such as Dvorak moves the
+/// logical V to a different physical key, and the Host does not detect
+/// layouts, so Ctrl+V can press the wrong letter there.
+pub fn paste_sequence() -> [PasteKey; 4] {
+    [
+        (KEY_LEFTCTRL, true),
+        (KEY_V, true),
+        (KEY_V, false),
+        (KEY_LEFTCTRL, false),
+    ]
+}
+
+/// Why a clipboard read failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardErrorKind {
+    /// The selection has no text representation (an image, say). Nothing was
+    /// read, so the restore must not clear or overwrite it with a guess.
+    NoText,
+    /// The selection could not be read for any other reason.
+    Other,
+}
+
+/// A clipboard error with a message suitable for the log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipboardError {
+    kind: ClipboardErrorKind,
+    message: String,
+}
+
+impl ClipboardError {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            kind: ClipboardErrorKind::Other,
+            message: message.into(),
+        }
+    }
+
+    /// The selection carried no text MIME; there is nothing to restore.
+    pub fn no_text(message: impl Into<String>) -> Self {
+        Self {
+            kind: ClipboardErrorKind::NoText,
+            message: message.into(),
+        }
+    }
+
+    pub fn kind(&self) -> ClipboardErrorKind {
+        self.kind
+    }
+
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+impl fmt::Display for ClipboardError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ClipboardError {}
+
+/// The clipboard operations the injector needs.
+///
+/// `get_text` returns:
+///
+/// - `Ok(Some(text))` for a text selection (including an empty string);
+/// - `Ok(None)` for an empty clipboard with no selection owner;
+/// - `Err(ClipboardError::no_text(...))` when the selection has no text MIME;
+/// - any other `Err` when the selection could not be read.
+///
+/// The distinction matters: [`restore_action`] clears only after an empty
+/// clipboard and leaves the pasted text in place when nothing was read.
+pub trait Clipboard: Send {
+    fn get_text(&mut self) -> Result<Option<String>, ClipboardError>;
+    fn set_text(&mut self, text: &str) -> Result<(), ClipboardError>;
+    fn clear(&mut self) -> Result<(), ClipboardError>;
+}
+
+/// The injector that owns the clipboard and the Ctrl+V keystrokes.
+///
+/// Cloning is cheap and shares the same clipboard, backend and controller.
+#[derive(Clone)]
+pub struct ClipboardInjector {
+    controller: TextController,
+    clipboard: Arc<Mutex<Box<dyn Clipboard>>>,
+    backend: Arc<dyn InputBackend>,
+    restore_delay: Duration,
+}
+
+impl ClipboardInjector {
+    /// Build an injector. `restore_delay` is a parameter so tests can drive
+    /// the whole flow without waiting for the real paste settle time.
+    pub fn new(
+        controller: TextController,
+        clipboard: Box<dyn Clipboard>,
+        backend: Arc<dyn InputBackend>,
+        restore_delay: Duration,
+    ) -> Self {
+        Self {
+            controller,
+            clipboard: Arc::new(Mutex::new(clipboard)),
+            backend,
+            restore_delay,
+        }
+    }
+
+    /// The clipboard route itself failed: it is no longer usable, so tell the
+    /// policy and fall back to layout keycodes.
+    fn clipboard_failed(&self, message: impl Into<String>) -> InputError {
+        let message = message.into();
+        self.controller.clipboard_lost(message.clone());
+        InputError::new(message)
+    }
+
+    /// The clipboard still works, but a keystroke failed. This is a generic
+    /// injection failure, not a reason to declare the clipboard lost.
+    fn key_failed(message: impl Into<String>) -> InputError {
+        InputError::new(message)
+    }
+
+    /// The blocking body: read, set, Ctrl+V, wait, restore.
+    fn inject_blocking(&self, text: &str) -> InputResult {
+        if !self.controller.is_full_text() {
+            return Err(InputError::new(
+                "the wlroots clipboard is not usable; using layout keycodes",
+            ));
+        }
+
+        let previous = match self.clipboard.lock().expect("clipboard lock").get_text() {
+            Ok(previous) => Ok(previous),
+            Err(error) => {
+                // Best effort: if the previous selection cannot be read (or
+                // has no text MIME), do not clear it after the paste;
+                // restore_action(Leave) keeps our text instead of guessing.
+                eprintln!("wandpad: could not read the clipboard before pasting: {error}");
+                Err(error)
+            }
+        };
+        let restore = restore_action(&previous);
+
+        if let Err(error) = self
+            .clipboard
+            .lock()
+            .expect("clipboard lock")
+            .set_text(text)
+        {
+            return Err(
+                self.clipboard_failed(format!("could not set the wlroots clipboard: {error}"))
+            );
+        }
+
+        if let Err(error) = self.send_paste() {
+            // Best effort cleanup; the restore below still runs. The failure
+            // is in the keyboard path, so keep reporting full text: the
+            // clipboard is still usable for the next Command.
+            let _ = self.backend.key(KEY_V, false);
+            let _ = self.backend.key(KEY_LEFTCTRL, false);
+            let _ = self.restore(restore);
+            return Err(Self::key_failed(format!(
+                "could not inject Ctrl+V: {error}"
+            )));
+        }
+
+        if !self.restore_delay.is_zero() {
+            std::thread::sleep(self.restore_delay);
+        }
+
+        if let Err(error) = self.restore(restore) {
+            // A failed restore is not a failed paste: the text arrived and
+            // the replacement clipboard stays. Say so, but keep text_full.
+            eprintln!("wandpad: could not restore the previous clipboard: {error}");
+        }
+        Ok(())
+    }
+
+    fn send_paste(&self) -> InputResult {
+        for (code, down) in paste_sequence() {
+            self.backend.key(code, down)?;
+        }
+        Ok(())
+    }
+
+    fn restore(&self, action: RestoreAction) -> Result<(), ClipboardError> {
+        match action {
+            RestoreAction::Write(text) => self
+                .clipboard
+                .lock()
+                .expect("clipboard lock")
+                .set_text(&text),
+            RestoreAction::Clear => self.clipboard.lock().expect("clipboard lock").clear(),
+            RestoreAction::Leave => Ok(()),
+        }
+    }
+}
+
+impl TextInjector for ClipboardInjector {
+    fn is_full_text(&self) -> bool {
+        self.controller.is_full_text()
+    }
+
+    fn type_text<'a>(&'a self, text: &'a str) -> BoxFuture<'a, InputResult> {
+        let injector = self.clone();
+        let text = text.to_owned();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || injector.inject_blocking(&text))
+                .await
+                .map_err(|error| {
+                    InputError::new(format!("the clipboard worker stopped: {error}"))
+                })?
+        })
+    }
+}
+
+/// The real wl-clipboard-rs adapter (Linux only).
+#[cfg(target_os = "linux")]
+pub struct WlClipboard;
+
+#[cfg(target_os = "linux")]
+impl WlClipboard {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Default for WlClipboard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Decode a selection as UTF-8, refusing to restore mojibake.
+///
+/// `from_utf8_lossy` would replace invalid bytes with U+FFFD and later write
+/// the corrupted string back over the user's clipboard. A selection that is
+/// not valid UTF-8 is treated as unreadable instead, so the restore leaves the
+/// pasted text in place.
+#[cfg(any(target_os = "linux", test))]
+fn text_from_utf8(bytes: &[u8]) -> Result<Option<String>, ClipboardError> {
+    String::from_utf8(bytes.to_vec())
+        .map(Some)
+        .map_err(|_| ClipboardError::new("the clipboard text is not valid UTF-8"))
+}
+
+#[cfg(target_os = "linux")]
+impl Clipboard for WlClipboard {
+    fn get_text(&mut self) -> Result<Option<String>, ClipboardError> {
+        use std::io::Read as _;
+        use wl_clipboard_rs::paste::{ClipboardType, Error, MimeType, Seat, get_contents};
+
+        match get_contents(ClipboardType::Regular, Seat::Unspecified, MimeType::Text) {
+            Ok((mut pipe, _mime)) => {
+                let mut bytes = Vec::new();
+                pipe.read_to_end(&mut bytes).map_err(|error| {
+                    ClipboardError::new(format!("could not read the clipboard: {error}"))
+                })?;
+                text_from_utf8(&bytes)
+            }
+            // No selection at all: clear our text after the paste.
+            Err(Error::ClipboardEmpty) => Ok(None),
+            // An image or other non-text selection: we never captured it, so
+            // the restore must leave the pasted text rather than clear it.
+            Err(Error::NoMimeType) => Err(ClipboardError::no_text(
+                "the clipboard holds no text selection",
+            )),
+            Err(error) => Err(ClipboardError::new(format!(
+                "could not read the clipboard: {error}"
+            ))),
+        }
+    }
+
+    fn set_text(&mut self, text: &str) -> Result<(), ClipboardError> {
+        use wl_clipboard_rs::copy::{MimeType, Options, Source};
+
+        Options::new()
+            .copy(
+                Source::Bytes(text.as_bytes().to_vec().into()),
+                MimeType::Text,
+            )
+            .map_err(|error| ClipboardError::new(format!("could not set the clipboard: {error}")))
+    }
+
+    fn clear(&mut self) -> Result<(), ClipboardError> {
+        use wl_clipboard_rs::copy::{ClipboardType, Seat, clear};
+
+        clear(ClipboardType::Regular, Seat::All)
+            .map_err(|error| ClipboardError::new(format!("could not clear the clipboard: {error}")))
+    }
+}
+
+/// Whether data-control is usable right now, without reading the bytes.
+///
+/// `get_contents` establishes the protocol and asks the selection owner for
+/// the text MIME, then returns a pipe. Dropping that pipe without reading it
+/// proves the compositor supports data-control and avoids transferring a
+/// potentially large selection. Empty and non-text clipboards are still
+/// usable.
+///
+/// This runs synchronously at Host startup, before the listener is bound; it
+/// is not one of the blocking-pool clipboard calls. The recovery watcher also
+/// calls it from a maintenance task while the route is lost.
+#[cfg(target_os = "linux")]
+pub fn data_control_available() -> bool {
+    use wl_clipboard_rs::paste::{ClipboardType, Error, MimeType, Seat, get_contents};
+
+    match get_contents(ClipboardType::Regular, Seat::Unspecified, MimeType::Text) {
+        Ok((pipe, _mime)) => {
+            drop(pipe);
+            true
+        }
+        Err(Error::ClipboardEmpty | Error::NoMimeType | Error::NoSeats) => true,
+        Err(error) => {
+            eprintln!("wandpad: wlroots data-control is unavailable: {error}");
+            false
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn data_control_available() -> bool {
+    false
+}
+
+/// The platform clipboard used by the Host.
+#[cfg(target_os = "linux")]
+pub fn system_clipboard() -> Box<dyn Clipboard> {
+    Box::new(WlClipboard::new())
+}
+
+#[cfg(test)]
+pub(crate) struct FakeClipboard {
+    text: Mutex<Result<Option<String>, ClipboardError>>,
+    log: Arc<Mutex<Vec<String>>>,
+    fail_set: bool,
+}
+
+#[cfg(test)]
+impl FakeClipboard {
+    pub(crate) fn new(
+        text: Result<Option<String>, ClipboardError>,
+        log: Arc<Mutex<Vec<String>>>,
+    ) -> Self {
+        Self {
+            text: Mutex::new(text),
+            log,
+            fail_set: false,
+        }
+    }
+
+    pub(crate) fn failing_set(log: Arc<Mutex<Vec<String>>>) -> Self {
+        Self {
+            text: Mutex::new(Ok(Some("previous".to_owned()))),
+            log,
+            fail_set: true,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Clipboard for FakeClipboard {
+    fn get_text(&mut self) -> Result<Option<String>, ClipboardError> {
+        self.text.lock().unwrap().clone()
+    }
+
+    fn set_text(&mut self, text: &str) -> Result<(), ClipboardError> {
+        if self.fail_set {
+            self.log.lock().unwrap().push("set:failed".to_owned());
+            return Err(ClipboardError::new("the compositor refused the selection"));
+        }
+        self.log.lock().unwrap().push(format!("set:{text}"));
+        *self.text.lock().unwrap() = Ok(Some(text.to_owned()));
+        Ok(())
+    }
+
+    fn clear(&mut self) -> Result<(), ClipboardError> {
+        self.log.lock().unwrap().push("clear".to_owned());
+        *self.text.lock().unwrap() = Ok(None);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+    use crate::input::{Capabilities, InputBackend};
+    use crate::proto::MediaAction;
+    use crate::status::StatusHandle;
+    use crate::text::TextState;
+
+    #[test]
+    fn sway_and_hyprland_select_wlroots() {
+        assert_eq!(
+            compositor_from(Some("sway"), None, None, None),
+            Compositor::Wlroots
+        );
+        assert_eq!(
+            compositor_from(Some("Hyprland"), None, None, None),
+            Compositor::Wlroots
+        );
+        assert_eq!(
+            compositor_from(None, Some("sway"), None, None),
+            Compositor::Wlroots
+        );
+        assert_eq!(
+            compositor_from(None, None, Some("/run/user/1000/sway-ipc.sock"), None),
+            Compositor::Wlroots
+        );
+        assert_eq!(
+            compositor_from(None, None, None, Some("instance")),
+            Compositor::Wlroots
+        );
+    }
+
+    #[test]
+    fn gnome_kde_and_unknown_keep_the_portal() {
+        for name in [Some("GNOME"), Some("KDE"), Some("ubuntu:GNOME"), None] {
+            assert_eq!(
+                compositor_from(name, None, None, None),
+                Compositor::Other,
+                "{name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_wlroots_with_data_control_uses_the_clipboard() {
+        assert_eq!(route(Compositor::Wlroots, true), ClipboardRoute::Clipboard);
+        assert_eq!(
+            route(Compositor::Wlroots, false),
+            ClipboardRoute::LayoutOnly,
+            "a wlroots compositor without data-control must not fall into the portal"
+        );
+        assert_eq!(route(Compositor::Other, true), ClipboardRoute::Portal);
+        assert_eq!(route(Compositor::Other, false), ClipboardRoute::Portal);
+    }
+
+    #[test]
+    fn a_readable_selection_is_restored_even_when_empty() {
+        assert_eq!(
+            restore_action(&Ok(Some("привет".to_owned()))),
+            RestoreAction::Write("привет".to_owned())
+        );
+        assert_eq!(
+            restore_action(&Ok(Some(String::new()))),
+            RestoreAction::Write(String::new()),
+            "an empty text selection is restored as empty text"
+        );
+    }
+
+    #[test]
+    fn an_empty_selection_is_cleared() {
+        assert_eq!(restore_action(&Ok(None)), RestoreAction::Clear);
+    }
+
+    #[test]
+    fn a_non_text_selection_is_not_cleared() {
+        assert_eq!(
+            restore_action(&Err(ClipboardError::no_text(
+                "the clipboard holds no text selection"
+            ))),
+            RestoreAction::Leave,
+            "an image the Host never captured must not be replaced with nothing"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_selection_is_left_alone() {
+        assert_eq!(
+            restore_action(&Err(ClipboardError::new("no protocol"))),
+            RestoreAction::Leave
+        );
+    }
+
+    #[test]
+    fn only_valid_utf8_is_restored() {
+        assert_eq!(
+            text_from_utf8("Привет 🎉".as_bytes()).expect("valid UTF-8"),
+            Some("Привет 🎉".to_owned())
+        );
+        assert_eq!(
+            text_from_utf8(b"").expect("an empty text selection"),
+            Some(String::new())
+        );
+        let error = text_from_utf8(&[0xFF, 0xFE]).expect_err("invalid UTF-8 is not restored");
+        assert!(error.message().contains("UTF-8"), "{error}");
+    }
+
+    #[test]
+    fn ctrl_v_is_ctrl_down_v_down_v_up_ctrl_up() {
+        assert_eq!(
+            paste_sequence(),
+            [
+                (KEY_LEFTCTRL, true),
+                (KEY_V, true),
+                (KEY_V, false),
+                (KEY_LEFTCTRL, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_keyboard_capability_does_not_grow_a_clipboard_flag() {
+        // Clipboard is a future Capability (spec §4). Destructuring without
+        // `..` makes a new field a compile error, so the wire surface cannot
+        // silently gain one.
+        let Capabilities {
+            mouse,
+            keyboard,
+            media,
+        } = Capabilities::ALL;
+        assert!(mouse && keyboard && media);
+    }
+
+    #[tokio::test]
+    async fn a_lost_clipboard_updates_the_live_text_full_value() {
+        let status = StatusHandle::new(17321);
+        let controller = TextController::clipboard(status.clone());
+        let live = status.text_full();
+        let mut updates = live.subscribe();
+        assert!(*updates.borrow_and_update());
+
+        controller.clipboard_lost("the compositor restarted");
+
+        assert!(!*updates.borrow_and_update());
+        assert!(!live.get());
+        assert!(!status.snapshot().text_full);
+        assert_eq!(status.snapshot().text_state, TextState::Unavailable);
+        let notice = status.snapshot().text_notice.unwrap_or_default();
+        assert!(notice.contains("compositor restarted"), "{notice}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs a wlroots compositor with data-control; expected to fail on GNOME/KDE"]
+    fn the_real_clipboard_round_trips_text_and_restores_it() {
+        assert!(
+            data_control_available(),
+            "data-control is missing; this is expected on GNOME/KDE"
+        );
+        let mut clipboard = WlClipboard::new();
+        let previous = clipboard.get_text().expect("read the previous selection");
+        clipboard
+            .set_text("wandpad probe 🎉")
+            .expect("set the clipboard");
+        assert_eq!(
+            clipboard.get_text().expect("read back").as_deref(),
+            Some("wandpad probe 🎉")
+        );
+        match previous {
+            Some(text) => clipboard.set_text(&text).expect("restore the selection"),
+            None => clipboard.clear().expect("clear the probe selection"),
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct RecordingBackend {
+        log: Arc<Mutex<Vec<String>>>,
+        fail_key: bool,
+    }
+
+    impl InputBackend for RecordingBackend {
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::ALL
+        }
+
+        fn move_pointer(&self, _dx: f64, _dy: f64) -> InputResult {
+            Ok(())
+        }
+
+        fn button(&self, _button: crate::proto::MouseButton, _down: bool) -> InputResult {
+            Ok(())
+        }
+
+        fn scroll(&self, _dx: f64, _dy: f64, _finish: bool) -> InputResult {
+            Ok(())
+        }
+
+        fn key(&self, code: u32, down: bool) -> InputResult {
+            if self.fail_key {
+                return Err(InputError::new("the virtual keyboard rejected the key"));
+            }
+            self.log.lock().unwrap().push(format!("key:{code}:{down}"));
+            Ok(())
+        }
+
+        fn text(&self, text: &str) -> InputResult {
+            self.log.lock().unwrap().push(format!("layout:{text}"));
+            Ok(())
+        }
+
+        fn media(&self, _action: MediaAction) -> InputResult {
+            Ok(())
+        }
+    }
+
+    fn fake_flow(
+        previous: Result<Option<String>, ClipboardError>,
+        fail_set: bool,
+        fail_key: bool,
+    ) -> (
+        StatusHandle,
+        TextController,
+        Arc<Mutex<Vec<String>>>,
+        ClipboardInjector,
+    ) {
+        let status = StatusHandle::new(17321);
+        let controller = TextController::clipboard(status.clone());
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let clipboard = if fail_set {
+            FakeClipboard::failing_set(log.clone())
+        } else {
+            FakeClipboard::new(previous, log.clone())
+        };
+        let backend = Arc::new(RecordingBackend {
+            log: log.clone(),
+            fail_key,
+        });
+        let injector = ClipboardInjector::new(
+            controller.clone(),
+            Box::new(clipboard),
+            backend,
+            Duration::ZERO,
+        );
+        (status, controller, log, injector)
+    }
+
+    #[tokio::test]
+    async fn the_fake_flow_sets_pastes_and_restores_in_order() {
+        let (status, _controller, log, injector) =
+            fake_flow(Ok(Some("previous".to_owned())), false, false);
+
+        injector
+            .type_text("Привет, hello 🎉")
+            .await
+            .expect("the fake flow succeeds");
+
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                "set:Привет, hello 🎉".to_owned(),
+                format!("key:{KEY_LEFTCTRL}:true"),
+                format!("key:{KEY_V}:true"),
+                format!("key:{KEY_V}:false"),
+                format!("key:{KEY_LEFTCTRL}:false"),
+                "set:previous".to_owned(),
+            ]
+        );
+        assert!(status.snapshot().text_full);
+        assert_eq!(status.snapshot().text_state, TextState::Clipboard);
+    }
+
+    #[tokio::test]
+    async fn an_empty_previous_selection_is_cleared_after_the_paste() {
+        let (_status, _controller, log, injector) = fake_flow(Ok(None), false, false);
+
+        injector
+            .type_text("hi")
+            .await
+            .expect("the fake flow succeeds");
+
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                "set:hi".to_owned(),
+                format!("key:{KEY_LEFTCTRL}:true"),
+                format!("key:{KEY_V}:true"),
+                format!("key:{KEY_V}:false"),
+                format!("key:{KEY_LEFTCTRL}:false"),
+                "clear".to_owned(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_previous_selection_is_not_overwritten() {
+        let (_status, _controller, log, injector) = fake_flow(
+            Err(ClipboardError::new("selection owner did not answer")),
+            false,
+            false,
+        );
+
+        injector
+            .type_text("hi")
+            .await
+            .expect("the fake flow succeeds");
+
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                "set:hi".to_owned(),
+                format!("key:{KEY_LEFTCTRL}:true"),
+                format!("key:{KEY_V}:true"),
+                format!("key:{KEY_V}:false"),
+                format!("key:{KEY_LEFTCTRL}:false"),
+            ],
+            "a selection that cannot be read must be left as our text"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_non_text_previous_selection_is_not_cleared() {
+        let (_status, _controller, log, injector) = fake_flow(
+            Err(ClipboardError::no_text(
+                "the clipboard holds no text selection",
+            )),
+            false,
+            false,
+        );
+
+        injector
+            .type_text("hi")
+            .await
+            .expect("the fake flow succeeds");
+
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                "set:hi".to_owned(),
+                format!("key:{KEY_LEFTCTRL}:true"),
+                format!("key:{KEY_V}:true"),
+                format!("key:{KEY_V}:false"),
+                format!("key:{KEY_LEFTCTRL}:false"),
+            ],
+            "an image is not text; never clear a clipboard we did not capture"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_clipboard_set_degrades_to_layout_keycodes() {
+        let (status, controller, log, injector) = fake_flow(Ok(None), true, false);
+
+        let error = injector
+            .type_text("Привет")
+            .await
+            .expect_err("the set fails");
+
+        assert!(error.to_string().contains("clipboard"), "{error}");
+        assert!(!controller.is_full_text());
+        assert!(!status.snapshot().text_full);
+        assert_eq!(status.snapshot().text_state, TextState::Unavailable);
+        let notice = status.snapshot().text_notice.unwrap_or_default();
+        assert!(notice.contains("clipboard"), "{notice}");
+        assert_eq!(*log.lock().unwrap(), vec!["set:failed".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_ctrl_v_releases_the_modifiers_and_restores() {
+        let (status, controller, log, injector) =
+            fake_flow(Ok(Some("previous".to_owned())), false, true);
+
+        let error = injector.type_text("hi").await.expect_err("the key fails");
+
+        assert!(
+            error.to_string().contains("Ctrl+V"),
+            "the failure is reported as a keyboard problem: {error}"
+        );
+        assert!(
+            controller.is_full_text(),
+            "a keyboard failure must not declare the clipboard lost"
+        );
+        assert!(status.snapshot().text_full);
+        assert_eq!(status.snapshot().text_state, TextState::Clipboard);
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec!["set:hi".to_owned(), "set:previous".to_owned()],
+            "the flow must not leave Ctrl or V pressed"
+        );
+    }
+}

@@ -47,6 +47,23 @@ click the button; the system dialog appears only then. The grant is stored and \
 offered for a one-click restore the next time Wandpad starts, so booting the Host \
 never opens a dialog.";
 
+/// Why the wlroots clipboard route cannot type full text right now.
+const CLIPBOARD_EXPLANATION: &str = "This wlroots compositor (Sway, Hyprland, …) types \
+arbitrary Unicode through the clipboard and Ctrl+V; it needs no GNOME/KDE portal grant. \
+The data-control clipboard is unavailable right now, so only layout-mapped keycodes are \
+typed. The Host re-probes data-control in the background and returns to full text when \
+it works again.";
+
+/// Whether full text is limited by the wlroots clipboard rather than a portal
+/// grant.
+///
+/// The policy's clipboard notices name the desktop, so a lost clipboard and a
+/// compositor without data-control both land here instead of pretending the
+/// user could grant portal access.
+fn clipboard_limited(state: TextState, notice: Option<&str>) -> bool {
+    state == TextState::Clipboard || notice.is_some_and(|notice| notice.contains("wlroots"))
+}
+
 /// The pure part of the window: visible vs. quit.
 ///
 /// Closing the window hides it; only Quit asks the process to stop. Keeping
@@ -588,20 +605,38 @@ impl UiShell {
             ui.label("State:");
             ui.strong(text_state.label());
         });
-        if text_state == TextState::Native {
-            ui.label(
-                "This backend types arbitrary Unicode directly; no desktop portal grant is needed.",
-            );
+        if clipboard_limited(text_state, status.text_notice.as_deref()) {
+            if text_state == TextState::Clipboard {
+                ui.label(
+                    "This wlroots compositor types arbitrary Unicode through the clipboard \
+                     and Ctrl+V; no desktop portal grant is needed.",
+                );
+            } else {
+                ui.label(CLIPBOARD_EXPLANATION);
+                if let Some(notice) = &status.text_notice {
+                    ui.label(notice);
+                }
+            }
         } else {
-            ui.label(GRANT_EXPLANATION);
-            if full_text_action(ui, text_state.offers_regrant(), can_restore).clicked() {
-                self.text.request_open();
-            }
-            if text_state == TextState::Granted {
-                ui.label("A grant is active.");
-            } else if let Some(notice) = status.text_notice {
-                ui.label(notice);
-            }
+            match text_state {
+                TextState::Native => {
+                    ui.label(
+                        "This backend types arbitrary Unicode directly; no desktop portal grant \
+                         is needed.",
+                    );
+                }
+                _ => {
+                    ui.label(GRANT_EXPLANATION);
+                    if full_text_action(ui, text_state.offers_regrant(), can_restore).clicked() {
+                        self.text.request_open();
+                    }
+                    if text_state == TextState::Granted {
+                        ui.label("A grant is active.");
+                    } else if let Some(notice) = &status.text_notice {
+                        ui.label(notice);
+                    }
+                }
+            };
         }
 
         if should_persist(self.settings_dirty(), settled) {
@@ -713,6 +748,30 @@ mod tests {
     }
 
     #[test]
+    fn a_wlroots_clipboard_limitation_never_offers_a_portal_grant() {
+        assert!(clipboard_limited(TextState::Clipboard, None));
+        assert!(clipboard_limited(
+            TextState::Unavailable,
+            Some("the wlroots clipboard is no longer usable (the compositor restarted)")
+        ));
+        assert!(clipboard_limited(
+            TextState::Unavailable,
+            Some(
+                "full text is unavailable: the wlroots compositor has no data-control \
+                 protocol; only layout keycodes are available; only layout keycodes can be typed"
+            )
+        ));
+        assert!(!clipboard_limited(
+            TextState::Unavailable,
+            Some("full text is unavailable: the desktop portal is not running")
+        ));
+        assert!(!clipboard_limited(
+            TextState::NeedsGrant,
+            Some("full text needs a one-time grant")
+        ));
+    }
+
+    #[test]
     fn the_state_vocabulary_is_owned_by_the_policy() {
         // The window must not invent its own wording; it shows the policy's
         // label plus the policy's notice.
@@ -721,6 +780,7 @@ mod tests {
         assert_eq!(TextState::RestoreFailed.label(), "restore failed");
         assert_eq!(TextState::Unavailable.label(), "unavailable");
         assert_eq!(TextState::Native.label(), "native");
+        assert_eq!(TextState::Clipboard.label(), "clipboard");
     }
 
     #[test]
