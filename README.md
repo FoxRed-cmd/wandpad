@@ -4,11 +4,15 @@ Turn an Android phone into a wireless touchpad, keyboard and media remote for a 
 
 Host runs on Windows and Linux; Client is a native Android app. Pair once by scanning a QR from the Host window, then reconnect automatically. Control stays on the LAN: no cloud, no account, no telemetry.
 
-**Status:** early v1. The Host has a plaintext WebSocket Session and X11, Windows and Wayland/uinput input backends; the Client has the Pad and foreground-service shell. TLS, Pairing, the full text path and the paired-Client UI arrive in later slices.
+**Status:** early v1. The Host has a TLS 1.3 WebSocket Session with QR Pairing, saved Pairings, tray and autostart, plus X11, Windows and Wayland/uinput input backends; the Client has the Pad, keyboard, media, text and saved Hosts. Remaining v1 polish (full gesture set, RU/EN, release packaging) is landing in later slices.
 
 The full design is in [docs/spec.md](docs/spec.md), vocabulary in [GLOSSARY.md](GLOSSARY.md), decisions in [docs/adr/](docs/adr/). On Linux Wayland, run [`wandpad setup`](docs/wayland.md) once, then log out and back in.
 
 Platform support: Windows 10/11; Linux Wayland (GNOME, KDE, wlroots) and X11; Android 8.0+. Wayland permissions and the manual check matrix are in [docs/wayland.md](docs/wayland.md).
+
+## Windows
+
+Grab `Wandpad-<version>-setup.exe` from a GitHub Release and run it; it installs per-user under `%LOCALAPPDATA%\Programs\Wandpad` with no administrator rights and adds a Start Menu shortcut. Accept the standard Windows firewall prompt on first launch. Builds are unsigned, so SmartScreen needs **More info → Run anyway**, and controlling elevated windows needs the Host started as administrator. Install, uninstall, autostart, firewall and toast details are in [docs/windows.md](docs/windows.md).
 
 ## Repository layout
 

@@ -161,7 +161,7 @@ No auto-update: a version check and a link. No Flatpak/Snap (uinput). Support: W
 host/        Rust crate: src/{net,pairing,proto,input,text,ui,config,cli}
 client/      Android Gradle project
 protocol/    fixtures (JSON) used by both sides' tests
-packaging/   nfpm.yaml, AUR recipes, AppImage builder and removal hooks
+packaging/   NSIS installer; nfpm.yaml, AUR recipes, AppImage builder and removal hooks
 docs/        spec.md, adr/, protocol notes as they grow
 GLOSSARY.md  LICENSE-MIT  README.md
 ```
