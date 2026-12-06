@@ -49,6 +49,10 @@ enum class MediaAction {
 
     @SerialName("mute")
     MUTE,
+    ;
+
+    /** The exact `action` wire value, taken from the single `@SerialName` source. */
+    val wireName: String get() = MediaAction.serializer().descriptor.getElementName(ordinal)
 }
 
 /** One protocol 1 wire message. The JSON discriminator is `t`. */

@@ -214,14 +214,7 @@ fn media_actions_round_trip_the_shared_fixture_and_every_action() {
     };
     assert_eq!(fixture.action, proto::MediaAction::PlayPause);
 
-    for (action, wire) in [
-        (proto::MediaAction::PlayPause, "play_pause"),
-        (proto::MediaAction::Next, "next"),
-        (proto::MediaAction::Prev, "prev"),
-        (proto::MediaAction::VolumeUp, "volume_up"),
-        (proto::MediaAction::VolumeDown, "volume_down"),
-        (proto::MediaAction::Mute, "mute"),
-    ] {
+    for (wire, action) in proto::MediaAction::WIRE {
         let frame = Message::Media(proto::Media { action }).encode();
         assert_eq!(frame, format!(r#"{{"t":"media","action":"{wire}"}}"#));
         let Message::Media(decoded) = proto::decode(&frame).expect("media frame decodes") else {

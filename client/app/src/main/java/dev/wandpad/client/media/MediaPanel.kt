@@ -16,32 +16,45 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.disabled
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.wandpad.client.R
 import dev.wandpad.client.protocol.MediaAction
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
+import dev.wandpad.client.ui.holdRepeat
 
 /**
  * The Media screen: six OS media keys, nothing else.
  *
- * A tap sends exactly one `media` Command. The volume steps send immediately
- * and then repeat while held after [MediaRepeat.INITIAL_DELAY_MS]; transport
- * and mute never repeat. The controls are disabled with an explanation when
- * the Pairing lacks the media Capability, because the Host would reject such a
- * Command and close the Session.
+ * A completed tap sends exactly one `media` Command. The volume steps send
+ * immediately on press and then repeat while held after
+ * [MediaRepeat.INITIAL_DELAY_MS]; transport and mute wait for the release and
+ * never repeat. Only one control can repeat at a time: a second finger replaces
+ * the first, and the replaced control sends nothing more.
+ *
+ * The controls are disabled with an explanation when this Host or Pairing
+ * cannot send media right now. That set comes from `auth_ok`, which is the
+ * stored Pairing intersected with the Host backend, so it covers both a Pairing
+ * without media and a Host whose backend cannot inject media keys. The Host
+ * would reject such a Command and close the Session, so the screen never sends
+ * one.
  */
 @Composable
 fun MediaPanel(
@@ -49,6 +62,7 @@ fun MediaPanel(
     onAction: (MediaAction) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val hold = remember { MediaHoldController() }
     Column(
         modifier = modifier.padding(horizontal = 12.dp, vertical = 16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -64,17 +78,17 @@ fun MediaPanel(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            MediaKey(MediaControl.PREV, state.enabled, onAction, Modifier.weight(1f))
-            MediaKey(MediaControl.PLAY_PAUSE, state.enabled, onAction, Modifier.weight(1f))
-            MediaKey(MediaControl.NEXT, state.enabled, onAction, Modifier.weight(1f))
+            MediaKey(MediaControl.PREV, state.available, hold, onAction, Modifier.weight(1f))
+            MediaKey(MediaControl.PLAY_PAUSE, state.available, hold, onAction, Modifier.weight(1f))
+            MediaKey(MediaControl.NEXT, state.available, hold, onAction, Modifier.weight(1f))
         }
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            MediaKey(MediaControl.VOLUME_DOWN, state.enabled, onAction, Modifier.weight(1f))
-            MediaKey(MediaControl.MUTE, state.enabled, onAction, Modifier.weight(1f))
-            MediaKey(MediaControl.VOLUME_UP, state.enabled, onAction, Modifier.weight(1f))
+            MediaKey(MediaControl.VOLUME_DOWN, state.available, hold, onAction, Modifier.weight(1f))
+            MediaKey(MediaControl.MUTE, state.available, hold, onAction, Modifier.weight(1f))
+            MediaKey(MediaControl.VOLUME_UP, state.available, hold, onAction, Modifier.weight(1f))
         }
         Text(
             text = stringResource(R.string.media_volume_hint),
@@ -89,15 +103,42 @@ fun MediaPanel(
     }
 }
 
+/**
+ * The panel's one hold state, lifted out of the individual buttons.
+ *
+ * Sharing it is what makes a second finger cancel the first control: the
+ * controller only remembers one held control, and the replaced button's ticks
+ * and release are ignored.
+ */
+private class MediaHoldController {
+    var state by mutableStateOf(MediaHoldState())
+        private set
+
+    fun press(control: MediaControl, now: Long): List<MediaAction> = apply(state.press(control, now))
+
+    fun tick(control: MediaControl, now: Long): List<MediaAction> = apply(state.tick(control, now))
+
+    fun release(control: MediaControl, completed: Boolean): List<MediaAction> =
+        apply(state.release(control, completed))
+
+    private fun apply(update: MediaUpdate): List<MediaAction> {
+        state = update.state
+        return update.actions
+    }
+}
+
 @Composable
 private fun MediaKey(
     control: MediaControl,
     enabled: Boolean,
+    hold: MediaHoldController,
     onAction: (MediaAction) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val view = LocalView.current
     val latestAction by rememberUpdatedState(onAction)
+    val label = stringResource(control.labelRes)
+    val symbol = stringResource(control.symbolRes)
     val container = if (enabled) {
         MaterialTheme.colorScheme.surfaceVariant
     } else {
@@ -113,6 +154,18 @@ private fun MediaKey(
             .heightIn(min = 84.dp)
             .clip(RoundedCornerShape(14.dp))
             .background(container)
+            .clearAndSetSemantics {
+                role = Role.Button
+                contentDescription = label
+                if (enabled) {
+                    onClick(label = label) {
+                        latestAction(control.action)
+                        true
+                    }
+                } else {
+                    disabled()
+                }
+            }
             .pointerInput(control, enabled) {
                 if (!enabled) {
                     return@pointerInput
@@ -120,38 +173,26 @@ private fun MediaKey(
                 detectTapGestures(
                     onPress = {
                         view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-                        var hold = MediaHoldState()
-                        fun emit(update: MediaUpdate) {
-                            hold = update.state
-                            for (action in update.actions) {
+                        fun emit(actions: List<MediaAction>) {
+                            for (action in actions) {
                                 latestAction(action)
                             }
                         }
 
-                        emit(hold.press(control, SystemClock.elapsedRealtime()))
-                        if (control.repeats) {
-                            coroutineScope {
-                                val repeating = launch {
-                                    delay(MediaRepeat.INITIAL_DELAY_MS)
-                                    while (isActive) {
-                                        emit(hold.tick(SystemClock.elapsedRealtime()))
-                                        delay(MediaRepeat.INTERVAL_MS)
-                                    }
-                                }
-                                try {
-                                    tryAwaitRelease()
-                                } finally {
-                                    repeating.cancel()
-                                    hold = hold.release().state
-                                }
-                            }
-                        } else {
-                            try {
-                                tryAwaitRelease()
-                            } finally {
-                                hold = hold.release().state
-                            }
-                        }
+                        holdRepeat(
+                            initialDelayMs = MediaRepeat.INITIAL_DELAY_MS,
+                            intervalMs = MediaRepeat.INTERVAL_MS,
+                            repeat = control.repeats,
+                            onPress = {
+                                emit(hold.press(control, SystemClock.elapsedRealtime()))
+                            },
+                            onRepeat = {
+                                emit(hold.tick(control, SystemClock.elapsedRealtime()))
+                            },
+                            onRelease = { completed ->
+                                emit(hold.release(control, completed))
+                            },
+                        )
                     },
                 )
             }
@@ -163,13 +204,13 @@ private fun MediaKey(
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             Text(
-                text = stringResource(control.symbol()),
+                text = symbol,
                 color = content,
                 fontSize = 24.sp,
                 maxLines = 1,
             )
             Text(
-                text = stringResource(control.label()),
+                text = label,
                 color = content,
                 fontWeight = FontWeight.SemiBold,
                 fontSize = 12.sp,
@@ -178,22 +219,4 @@ private fun MediaKey(
             )
         }
     }
-}
-
-private fun MediaControl.symbol(): Int = when (this) {
-    MediaControl.PREV -> R.string.media_symbol_prev
-    MediaControl.PLAY_PAUSE -> R.string.media_symbol_play_pause
-    MediaControl.NEXT -> R.string.media_symbol_next
-    MediaControl.VOLUME_DOWN -> R.string.media_symbol_volume_down
-    MediaControl.MUTE -> R.string.media_symbol_mute
-    MediaControl.VOLUME_UP -> R.string.media_symbol_volume_up
-}
-
-private fun MediaControl.label(): Int = when (this) {
-    MediaControl.PREV -> R.string.media_prev
-    MediaControl.PLAY_PAUSE -> R.string.media_play_pause
-    MediaControl.NEXT -> R.string.media_next
-    MediaControl.VOLUME_DOWN -> R.string.media_volume_down
-    MediaControl.MUTE -> R.string.media_mute
-    MediaControl.VOLUME_UP -> R.string.media_volume_up
 }

@@ -586,25 +586,13 @@ mod tests {
     #[test]
     fn every_media_action_is_queued_once_in_wire_order() {
         let (mut session, now) = started();
-        let cases = [
-            (
-                r#"{"t":"media","action":"play_pause"}"#,
-                MediaAction::PlayPause,
-            ),
-            (r#"{"t":"media","action":"next"}"#, MediaAction::Next),
-            (r#"{"t":"media","action":"prev"}"#, MediaAction::Prev),
-            (
-                r#"{"t":"media","action":"volume_up"}"#,
-                MediaAction::VolumeUp,
-            ),
-            (
-                r#"{"t":"media","action":"volume_down"}"#,
-                MediaAction::VolumeDown,
-            ),
-            (r#"{"t":"media","action":"mute"}"#, MediaAction::Mute),
-        ];
+        let cases = MediaAction::WIRE;
+        let frames: Vec<String> = cases
+            .iter()
+            .map(|(wire, _)| format!(r#"{{"t":"media","action":"{wire}"}}"#))
+            .collect();
 
-        for (frame, _) in cases {
+        for frame in &frames {
             assert_eq!(session.on_text(frame, now), Step::Continue, "{frame}");
         }
 

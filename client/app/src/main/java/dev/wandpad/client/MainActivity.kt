@@ -287,7 +287,7 @@ private fun SessionModeToggle(
             }
             // The Media tab stays visible without the Capability: its screen
             // explains why the controls are disabled.
-            add(SessionMode.MEDIA to R.string.keyboard_tab_media)
+            add(SessionMode.MEDIA to R.string.media_tab)
         }
         for ((value, label) in tabs) {
             TextButton(onClick = { onModeChange(value) }) {
@@ -478,13 +478,19 @@ fun SessionScreen(
                             .fillMaxWidth(),
                     )
 
-                    effectiveMode == SessionMode.MEDIA -> MediaPanel(
-                        state = mediaState,
-                        onAction = { binder?.sendMedia(it) },
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxWidth(),
-                    )
+                    effectiveMode == SessionMode.MEDIA -> {
+                        // A modifier locked on the keyboard stays down, so the
+                        // Media screen must expose the same bar that lets a tap
+                        // lift it; otherwise it is stranded at the Host.
+                        LockedModifierBar(controller = keyboardController)
+                        MediaPanel(
+                            state = mediaState,
+                            onAction = { binder?.sendMedia(it) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth(),
+                        )
+                    }
 
                     else -> {
                         // A modifier locked on the keyboard stays down for
