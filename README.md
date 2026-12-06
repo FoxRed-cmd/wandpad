@@ -38,6 +38,24 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
+## Install on Linux
+
+Release artifacts are a `.deb` (Ubuntu/Debian), `.rpm` (Fedora), AUR package
+(Arch) and an AppImage. Every package installs the Host binary, icons, desktop
+entry and a systemd user unit; then run the one-time permission setup and log
+out and back in:
+
+```sh
+sudo apt install ./wandpad_<version>-1_amd64.deb   # or dnf / AUR / AppImage
+wandpad setup
+```
+
+`wandpad setup` creates the dedicated `uinput` group, installs the udev rule
+for `/dev/uinput` and loads the module through one `pkexec` prompt. Packages do
+not ship the udev rule, so uninstalling cannot leave a stale one. Install
+commands, portal/clipboard notes and uninstall/rollback are in
+[docs/linux.md](docs/linux.md).
+
 ## Build and test the Client
 
 ```sh

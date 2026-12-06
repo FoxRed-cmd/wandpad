@@ -1,0 +1,45 @@
+#!/bin/sh
+
+# The package installs only user-session files. Privileged setup is never
+# run automatically: the user decides when to run `wandpad setup`.
+
+post_install() {
+  cat <<'EOF'
+Wandpad is installed.
+
+Before the first Wayland session, run this once as your normal user:
+
+  wandpad setup
+
+It asks for administrator approval once through pkexec, then loads the uinput
+module, creates the dedicated `uinput` group, installs the udev rule for
+/dev/uinput and adds you to the group. Log out and back in afterwards so the
+new group membership applies.
+
+Then launch "Wandpad" from the application menu, or enable autostart in
+Settings. Packages and the AUR build do not ship the udev rule themselves, so
+removing the package cannot leave a stale rule behind.
+
+Full instructions: /usr/share/doc/wandpad/linux.md
+EOF
+}
+
+post_upgrade() {
+  post_install
+}
+
+post_remove() {
+  cat <<'EOF'
+Wandpad was removed. Group membership and the udev rule created by
+`wandpad setup` are intentionally not tied to this package and remain.
+
+To undo the permission setup completely, run as your normal user:
+
+  sudo rm -f /etc/udev/rules.d/60-wandpad-uinput.rules
+  sudo udevadm control --reload-rules
+  sudo gpasswd -d "$USER" uinput
+  sudo groupdel uinput   # only if nothing else uses the group
+
+Then log out and back in. See docs/wayland.md "Uninstall / rollback".
+EOF
+}

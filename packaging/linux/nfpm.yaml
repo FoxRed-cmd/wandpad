@@ -1,0 +1,119 @@
+# nFPM v2 configuration shared by the .deb and .rpm packages.
+#
+# Build from the repository root, after `cargo build --release --locked`:
+#
+#   ARCH=amd64 VERSION=0.1.0 nfpm package \
+#     --config packaging/linux/nfpm.yaml --packager deb --target dist/
+#   ARCH=amd64 VERSION=0.1.0 nfpm package \
+#     --config packaging/linux/nfpm.yaml --packager rpm --target dist/
+#
+# `ARCH` uses Go names (amd64, arm64). Runtime dependencies are split per
+# package format because Debian, Fedora and Arch name the same libraries
+# differently. `ldd` on the release binary shows only libc, libm and libgcc:
+# winit, glutin and x11-dl load the GUI libraries with dlopen at runtime, so
+# they are invisible to ldd but still required for the Host to start. The list
+# below is taken from the library names embedded in the release binary
+# (libxkbcommon, libwayland-client/egl, libX11/xcb/xcursor/xi/xrender, EGL/GL).
+# GTK, libdbus and fontconfig are not used by this build.
+name: wandpad
+arch: ${ARCH}
+platform: linux
+version: ${VERSION}
+release: "1"
+section: utils
+priority: optional
+maintainer: Kirill Blinov <blinovk955@gmail.com>
+description: |
+  Wireless pad, keyboard and media remote Host.
+
+  Wandpad turns an Android phone into a wireless touchpad, keyboard and media
+  remote for this computer on the local network. The Host runs in the user
+  session and injects input through uinput on Wayland or XTest on X11. Full
+  Unicode text uses the RemoteDesktop portal on GNOME/KDE or the clipboard on
+  wlroots.
+
+  Run `wandpad setup` once after installing, then log out and back in. The
+  command creates the dedicated uinput group, installs the udev rule for
+  /dev/uinput and loads the kernel module. The package itself never modifies
+  udev or group membership, so removing it cannot leave those behind.
+vendor: Wandpad
+homepage: https://github.com/FoxRed-cmd/wandpad
+license: MIT
+
+contents:
+  - src: target/release/wandpad
+    dst: /usr/bin/wandpad
+    file_info:
+      mode: 0755
+  - src: packaging/linux/wandpad.service
+    dst: /usr/lib/systemd/user/wandpad.service
+    file_info:
+      mode: 0644
+  - src: packaging/linux/wandpad.desktop
+    dst: /usr/share/applications/wandpad.desktop
+    file_info:
+      mode: 0644
+  - src: packaging/linux/wandpad.svg
+    dst: /usr/share/icons/hicolor/scalable/apps/wandpad.svg
+    file_info:
+      mode: 0644
+  - src: packaging/linux/wandpad-256.png
+    dst: /usr/share/icons/hicolor/256x256/apps/wandpad.png
+    file_info:
+      mode: 0644
+  - src: README.md
+    dst: /usr/share/doc/wandpad/README.md
+    file_info:
+      mode: 0644
+  - src: docs/linux.md
+    dst: /usr/share/doc/wandpad/linux.md
+    file_info:
+      mode: 0644
+  - src: docs/wayland.md
+    dst: /usr/share/doc/wandpad/wayland.md
+    file_info:
+      mode: 0644
+  - src: LICENSE-MIT
+    dst: /usr/share/doc/wandpad/LICENSE
+    packager: deb
+    file_info:
+      mode: 0644
+  - src: LICENSE-MIT
+    dst: /usr/share/licenses/wandpad/LICENSE
+    packager: rpm
+    file_info:
+      mode: 0644
+
+overrides:
+  deb:
+    depends:
+      - libc6 (>= 2.35)
+      - libgcc-s1
+      - libxkbcommon0
+      - libxkbcommon-x11-0
+      - libwayland-client0
+      - libwayland-egl1
+      - libx11-6
+      - libx11-xcb1
+      - libxcb1
+      - libxcursor1
+      - libxi6
+      - libxrender1
+      - libegl1
+      - libgl1
+  rpm:
+    depends:
+      - glibc >= 2.35
+      - libgcc
+      - libxkbcommon
+      - libxkbcommon-x11
+      - libwayland-client
+      - libwayland-egl
+      - libX11
+      - libX11-xcb
+      - libxcb
+      - libXcursor
+      - libXi
+      - libXrender
+      - libglvnd-egl
+      - libglvnd-glx
