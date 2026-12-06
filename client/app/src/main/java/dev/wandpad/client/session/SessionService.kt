@@ -15,6 +15,8 @@ import android.os.IBinder
 import dev.wandpad.client.MainActivity
 import dev.wandpad.client.R
 import dev.wandpad.client.pad.PadCommand
+import dev.wandpad.client.protocol.Media
+import dev.wandpad.client.protocol.MediaAction
 import dev.wandpad.client.protocol.Text
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -353,6 +355,11 @@ class SessionService : Service() {
         connection?.send(Text(text))
     }
 
+    /** Send one `media` Command: one OS media key per tap or repeat step. */
+    fun sendMedia(action: MediaAction) {
+        connection?.send(Media(action))
+    }
+
     private fun stopSession() {
         if (stopping) {
             return
@@ -623,6 +630,8 @@ class SessionService : Service() {
         fun send(command: PadCommand) = this@SessionService.send(command)
 
         fun sendText(text: String) = this@SessionService.sendText(text)
+
+        fun sendMedia(action: MediaAction) = this@SessionService.sendMedia(action)
 
         fun disconnect() = this@SessionService.disconnect()
 

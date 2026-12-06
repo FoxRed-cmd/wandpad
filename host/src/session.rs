@@ -562,6 +562,48 @@ mod tests {
     }
 
     #[test]
+    fn media_without_the_capability_is_rejected_and_closes() {
+        let now = Instant::now();
+        let mut session = Session::authenticated(
+            config(),
+            now,
+            Capabilities {
+                mouse: true,
+                keyboard: true,
+                media: false,
+            },
+        );
+
+        let Step::Reject(rejection) = session.on_text(r#"{"t":"media","action":"mute"}"#, now)
+        else {
+            panic!("a media Command must be rejected");
+        };
+        assert_eq!(rejection.error.code, "capability_denied");
+        assert!(rejection.error.message.contains("media"));
+        assert!(rejection.error.message.contains("Capability"));
+    }
+
+    #[test]
+    fn every_media_action_is_queued_once_in_wire_order() {
+        let (mut session, now) = started();
+        let cases = MediaAction::WIRE;
+        let frames: Vec<String> = cases
+            .iter()
+            .map(|(wire, _)| format!(r#"{{"t":"media","action":"{wire}"}}"#))
+            .collect();
+
+        for frame in &frames {
+            assert_eq!(session.on_text(frame, now), Step::Continue, "{frame}");
+        }
+
+        let expected: Vec<_> = cases
+            .iter()
+            .map(|(_, action)| Command::Media { action: *action })
+            .collect();
+        assert_eq!(session.take_commands(), expected);
+    }
+
+    #[test]
     fn a_malformed_frame_is_rejected_with_bad_message() {
         let (mut session, now) = started();
 

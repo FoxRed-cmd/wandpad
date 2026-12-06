@@ -120,6 +120,21 @@ pub enum MediaAction {
     Mute,
 }
 
+impl MediaAction {
+    /// Every action with its exact `action` wire value, in protocol order.
+    ///
+    /// The contract tests and the Session parser use this one table so the six
+    /// `(action, wire)` pairs are not repeated in three places.
+    pub const WIRE: [(&'static str, Self); 6] = [
+        ("play_pause", Self::PlayPause),
+        ("next", Self::Next),
+        ("prev", Self::Prev),
+        ("volume_up", Self::VolumeUp),
+        ("volume_down", Self::VolumeDown),
+        ("mute", Self::Mute),
+    ];
+}
+
 /// C→H: the first frame of a Session, carrying the Client's protocol version.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {

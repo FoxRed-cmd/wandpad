@@ -370,6 +370,28 @@ async fn a_scripted_session_records_the_ordered_command_stream() {
 }
 
 #[tokio::test]
+async fn a_session_without_the_media_capability_rejects_a_media_command_and_closes() {
+    let mut host = RunningHost::start_mouse_only("session-harness", config()).await;
+    let (pairing_id, secret) = common::issue_pairing(&host.pairing);
+    host.pairing_id = pairing_id;
+    host.secret = secret;
+    let mut socket = host.connect().await;
+    host.login(&mut socket).await;
+
+    send(&mut socket, r#"{"t":"media","action":"mute"}"#).await;
+    let error = expect_error_then_close(&mut socket).await;
+    assert_eq!(error.code, "capability_denied");
+    assert!(
+        error.message.contains("media") && error.message.contains("Capability"),
+        "error was: {}",
+        error.message
+    );
+
+    drop(socket);
+    host.stop().await;
+}
+
+#[tokio::test]
 async fn ping_is_answered_with_pong() {
     let host = RunningHost::start_paired("session-harness", config()).await;
     let mut socket = host.connect().await;
