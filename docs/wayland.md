@@ -153,7 +153,10 @@ explicit non-goals of v1; it is unsupported.
 On GNOME and KDE Wayland the Host types arbitrary Unicode through the
 RemoteDesktop portal (`ashpd`) and `NotifyKeyboardKeysym`. uinput still owns
 pointer motion, buttons, scroll, plain keys and media; the portal is only a
-text injector (ADR-0001/0002). X11 and Windows do not use the portal at all.
+text injector (ADR-0001/0002). X11 and Windows do not use the portal at all:
+Windows sends UTF-16 code units through `KEYEVENTF_UNICODE`, and X11 remaps a
+spare keycode to the character's keysym for each press, restoring the original
+mapping afterwards (#11). Both report `text_full: true` without a grant.
 
 ### Grant and restore flow
 
@@ -199,6 +202,9 @@ The state shown by the window and `wandpad status` is one of:
 | `restore failed` | a token existed but restore or the live session failed | `false` |
 | `unavailable` | probing, no portal, or the screen is locked | `false` |
 
+This table describes the Wayland portal. The X11 and Windows backends show
+`native` and keep `text_full: true`; they never offer a portal action.
+
 The grant policy is the only place that decides `text_full`; `StatusHandle`
 stores the policy's value and the protocol reads that one live value at send
 time. `hello_ok.text_full` is therefore live for every new Session, and a
@@ -206,8 +212,9 @@ Session that is already open receives `{"t":"text_full","v":bool}` whenever
 the value flips (grant made, denied, lost, locked, unlocked). Until the
 startup probe finishes, the state is `unavailable` (with a "checking" notice),
 not `needs grant`, so the window never offers a Grant that cannot work. The
-Client stores the live value; its text-entry warning lands with the
-keyboard/text screen (#11), which does not exist on this branch yet.
+Client stores the live value; the keyboard's text field warns that only the
+Host layout is available while it is false, and clears the warning when a
+`text_full: true` update arrives (#11).
 
 ### Keysym mapping
 
@@ -252,15 +259,24 @@ device: play/pause, next, previous, volume up/down and mute.
   the session's `Closed` signal.
 - `host/src/text/lock.rs` — logind `LockedHint` polling for the lock-screen
   fallback.
+- `host/src/input/unicode.rs` — the pure Unicode → event plan shared by
+  Windows (UTF-16 units, surrogate pairs) and X11 (keysyms); newlines become
+  Return, tabs Tab and CRLF one Return.
+- `host/src/input/windows.rs` — `KEYEVENTF_UNICODE` typing in bounded input
+  batches.
+- `host/src/input/x11.rs` — temporary remap of a fully unmapped keycode,
+  press/release, restore even on failure; the XWayland probe is an ignored
+  test that also checks the mapping was restored.
 - `host/src/net.rs` — the one ordered injection path. It checks the live
   grant once per `text` Command, awaits portal typing before anything that
   follows, and falls back to layout keycodes on failure. It also pushes
   `text_full` updates to attached Sessions.
 
 Layout-keycode routing lives in `host/src/input/wayland/backend.rs`; the
-portal is chosen by the injection worker, so the backend's `text` is always
-the configured layout (the fallback). The backend selection and `--input`
-behaviour are unchanged.
+portal is chosen by the injection worker, so the backend's `text` there is
+always the configured layout (the fallback). On X11 and Windows there is no
+injector: the same worker hands `text` to the backend, which types Unicode
+directly. The backend selection and `--input` behaviour are unchanged.
 
 ## Manual checks still needed
 

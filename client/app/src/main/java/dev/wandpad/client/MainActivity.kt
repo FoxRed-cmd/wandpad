@@ -64,6 +64,8 @@ import dev.wandpad.client.keyboard.KeyboardLocale
 import dev.wandpad.client.keyboard.KeyboardPanel
 import dev.wandpad.client.keyboard.KeyboardSettings
 import dev.wandpad.client.keyboard.LockedModifierBar
+import dev.wandpad.client.keyboard.TextFieldState
+import dev.wandpad.client.keyboard.TextSend
 import dev.wandpad.client.pad.PadCommand
 import dev.wandpad.client.pad.PadPreferences
 import dev.wandpad.client.pad.PadSettings
@@ -291,6 +293,21 @@ fun SessionScreen(
     var padPreferences by remember { mutableStateOf(padSettings.load()) }
     val keyboardSettings = remember(context) { KeyboardSettings.from(context) }
     var keyboardLocale by remember { mutableStateOf(keyboardSettings.loadLocale()) }
+    // The draft survives Pad/Keyboard switches and live text_full flips. Send
+    // is the only place a `text` Command is produced: one per click.
+    var textField by remember { mutableStateOf(TextFieldState()) }
+    val connected = state as? SessionState.Connected
+    LaunchedEffect(connected?.textFull) {
+        if (connected != null) {
+            textField = textField.capabilityChanged(connected.textFull)
+        }
+    }
+    LaunchedEffect(connected?.notice) {
+        val notice = connected?.notice
+        if (!notice.isNullOrBlank()) {
+            textField = textField.hostFailed(notice)
+        }
+    }
 
     // The callback reads the latest binder so a reconnection does not leave the
     // controller attached to a dead service.
@@ -353,6 +370,15 @@ fun SessionScreen(
                             keyboardSettings.saveLocale(locale)
                         },
                         controller = keyboardController,
+                        textField = textField,
+                        onTextChange = { textField = textField.edit(it) },
+                        onSend = {
+                            val (next, result) = textField.submit()
+                            textField = next
+                            if (result is TextSend.Send) {
+                                binder?.sendText(result.text)
+                            }
+                        },
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxWidth(),

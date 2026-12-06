@@ -136,16 +136,24 @@ fn host(port_override: Option<u16>, input: BackendChoice) -> ExitCode {
         }
     };
 
-    // The portal worker owns the grant and the restore token. Backends
-    // without a portal get a controller that truthfully reports unavailable.
+    // The portal worker owns the grant and the restore token. Windows and X11
+    // type Unicode themselves, so they publish `text_full: true` through a
+    // native controller and no portal injector: their `text` Commands go
+    // straight to the backend on the same ordered path.
     let text = text_controller(&runtime, status.clone(), selection.kind);
+    let text_injector: Option<Arc<dyn crate::input::TextInjector>> = if native_text(selection.kind)
+    {
+        None
+    } else {
+        Some(Arc::new(text.clone()))
+    };
     let backend_capabilities = selection.backend.capabilities();
     let (server, address) = match bind_listener(
         &runtime,
         port,
         &status,
         selection.backend,
-        Some(Arc::new(text.clone())),
+        text_injector,
         identity,
         Arc::clone(&pairing),
     ) {
@@ -201,19 +209,18 @@ fn text_controller(
         BackendKind::Uinput => {
             crate::text::start_wayland(runtime.handle(), status, TokenStore::in_config_dir())
         }
-        BackendKind::X11 => TextController::without_portal(
-            status,
-            "the X11 backend does not provide full text in this build",
-        ),
-        BackendKind::Windows => TextController::without_portal(
-            status,
-            "Unicode text on Windows arrives with the keyboard slice (#10)",
-        ),
+        // Both backends type arbitrary Unicode without a portal grant.
+        BackendKind::X11 | BackendKind::Windows => TextController::native(status),
         BackendKind::Fake => TextController::without_portal(
             status,
             "the fake backend records Commands instead of typing",
         ),
     }
+}
+
+/// Whether `text` Commands reach a backend that types Unicode itself.
+fn native_text(kind: BackendKind) -> bool {
+    matches!(kind, BackendKind::X11 | BackendKind::Windows)
 }
 
 fn describe(kind: BackendKind) -> &'static str {
@@ -376,6 +383,14 @@ mod tests {
             "the saved config keeps its own port"
         );
         assert_eq!(effective_port(&config, None), DEFAULT_PORT);
+    }
+
+    #[test]
+    fn native_text_backends_bypass_the_portal_injector() {
+        assert!(native_text(BackendKind::X11));
+        assert!(native_text(BackendKind::Windows));
+        assert!(!native_text(BackendKind::Uinput));
+        assert!(!native_text(BackendKind::Fake));
     }
 
     #[test]

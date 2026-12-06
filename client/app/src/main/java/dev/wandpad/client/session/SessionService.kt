@@ -15,6 +15,7 @@ import android.os.IBinder
 import dev.wandpad.client.MainActivity
 import dev.wandpad.client.R
 import dev.wandpad.client.pad.PadCommand
+import dev.wandpad.client.protocol.Text
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -185,6 +186,11 @@ class SessionService : Service() {
 
     fun send(command: PadCommand) {
         connection?.send(command)
+    }
+
+    /** Send one whole string as one `text` Command. */
+    fun sendText(text: String) {
+        connection?.send(Text(text))
     }
 
     private fun stopSession() {
@@ -413,6 +419,8 @@ class SessionService : Service() {
         val sessionState: StateFlow<SessionState> get() = state
 
         fun send(command: PadCommand) = this@SessionService.send(command)
+
+        fun sendText(text: String) = this@SessionService.sendText(text)
 
         fun disconnect() = this@SessionService.disconnect()
     }

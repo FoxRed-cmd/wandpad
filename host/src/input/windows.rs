@@ -10,19 +10,18 @@ use std::sync::Mutex;
 
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
-    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_HWHEEL,
-    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
-    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT,
-    SendInput, VIRTUAL_KEY,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE,
+    MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
+    MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+    MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput, VIRTUAL_KEY,
 };
 
 use crate::proto::{MediaAction, MouseButton};
 
 use super::keymap;
+use super::unicode::{self, WindowsTextEvent};
 use super::wheel::windows_scroll;
-use super::{
-    Capabilities, InputBackend, InputError, InputResult, MAX_NOTCHES, take_whole, unsupported,
-};
+use super::{Capabilities, InputBackend, InputError, InputResult, MAX_NOTCHES, take_whole};
 
 /// One keyboard transition's `SendInput` intent.
 ///
@@ -40,6 +39,68 @@ impl KeyStroke {
         match self {
             Self::Scan { extended, .. } | Self::Virtual { extended, .. } => extended,
         }
+    }
+}
+
+/// Unicode typing is flushed in batches of about this many `INPUT` records.
+///
+/// The limit is not a hard OS maximum; it keeps one `text` Command from
+/// building one huge input array (the desktop input queue is also bounded) and
+/// lets a long paste make progress before the next batch. A surrogate pair is
+/// always added whole, so a batch can never split it.
+const TEXT_BATCH_INPUTS: usize = 128;
+
+/// One keyboard transition as a `SendInput` record.
+fn key_input(stroke: KeyStroke, down: bool) -> INPUT {
+    let mut flags = KEYBD_EVENT_FLAGS(0);
+    let (vk, scan) = match stroke {
+        KeyStroke::Scan { scan, .. } => {
+            flags |= KEYEVENTF_SCANCODE;
+            (0, scan)
+        }
+        KeyStroke::Virtual { vk, .. } => (vk, 0),
+    };
+    if stroke.extended() {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    if !down {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(vk),
+                wScan: scan,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+/// One UTF-16 code unit typed through `KEYEVENTF_UNICODE`.
+///
+/// Windows takes the code unit in `wScan` and ignores the layout, which is
+/// what makes mixed RU/EN and emoji possible at all. A character outside the
+/// BMP arrives as its high surrogate followed by its low surrogate.
+fn unicode_input(unit: u16, down: bool) -> INPUT {
+    let mut flags = KEYEVENTF_UNICODE;
+    if !down {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(0),
+                wScan: unit,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
     }
 }
 
@@ -94,33 +155,41 @@ impl WindowsBackend {
     /// active Windows layout translates the physical key; media keys use
     /// their virtual-key code instead.
     fn keyboard(&self, stroke: KeyStroke, down: bool) -> InputResult {
-        let mut flags = KEYBD_EVENT_FLAGS(0);
-        let (vk, scan) = match stroke {
-            KeyStroke::Scan { scan, .. } => {
-                flags |= KEYEVENTF_SCANCODE;
-                (0, scan)
+        self.send(&[key_input(stroke, down)])
+    }
+
+    /// Type one whole string through `KEYEVENTF_UNICODE`.
+    ///
+    /// The text is planned first and then sent in order in bounded batches; a
+    /// `SendInput` that accepts only part of a batch is an error, never a
+    /// silent drop. The error frame reaches the Client through the injection
+    /// worker while the Session stays open.
+    fn type_text(&self, text: &str) -> InputResult {
+        let mut batch: Vec<INPUT> = Vec::with_capacity(TEXT_BATCH_INPUTS);
+        for event in unicode::windows_events(text) {
+            match event {
+                WindowsTextEvent::Unit(unit) => {
+                    batch.push(unicode_input(unit, true));
+                    batch.push(unicode_input(unit, false));
+                }
+                WindowsTextEvent::Control(control) => {
+                    let stroke = KeyStroke::Scan {
+                        scan: control.windows_scan(),
+                        extended: false,
+                    };
+                    batch.push(key_input(stroke, true));
+                    batch.push(key_input(stroke, false));
+                }
             }
-            KeyStroke::Virtual { vk, .. } => (vk, 0),
-        };
-        if stroke.extended() {
-            flags |= KEYEVENTF_EXTENDEDKEY;
+            if batch.len() >= TEXT_BATCH_INPUTS {
+                self.send(&batch)?;
+                batch.clear();
+            }
         }
-        if !down {
-            flags |= KEYEVENTF_KEYUP;
+        if !batch.is_empty() {
+            self.send(&batch)?;
         }
-        let input = INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: VIRTUAL_KEY(vk),
-                    wScan: scan,
-                    dwFlags: flags,
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-            },
-        };
-        self.send(&[input])
+        Ok(())
     }
 }
 
@@ -186,8 +255,8 @@ impl InputBackend for WindowsBackend {
         )
     }
 
-    fn text(&self, _text: &str) -> InputResult {
-        Err(unsupported("Windows", "text"))
+    fn text(&self, text: &str) -> InputResult {
+        self.type_text(text)
     }
 
     fn media(&self, action: MediaAction) -> InputResult {

@@ -262,6 +262,33 @@ pub fn windows_media_key(action: MediaAction) -> WindowsMediaKey {
     WindowsMediaKey { vk, extended }
 }
 
+/// Find a keycode with no keysym at all in any level.
+///
+/// Unicode text on X11 is typed by temporarily remapping such a keycode.
+/// Choosing a fully unmapped keycode is what keeps the backend from clobbering
+/// a key another application can already produce; the highest spare is taken
+/// first, matching what `xdotool` does and leaving the common keys alone.
+/// `None` means the server has no free keycode, which is a clear error rather
+/// than a reason to overwrite one that is in use.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn find_spare_keycode(
+    keysyms: &[u32],
+    per_keycode: u8,
+    first_keycode: u8,
+    max_keycode: u8,
+) -> Option<u8> {
+    let per_keycode = usize::from(per_keycode);
+    if per_keycode == 0 {
+        return None;
+    }
+    (first_keycode..=max_keycode).rev().find(|&keycode| {
+        let start = usize::from(keycode - first_keycode) * per_keycode;
+        keysyms
+            .get(start..start + per_keycode)
+            .is_some_and(|symbols| symbols.iter().all(|&symbol| symbol == 0))
+    })
+}
+
 /// Find the first X keycode carrying `keysym` in a `GetKeyboardMapping` reply.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn find_keysym_keycode(
@@ -521,6 +548,28 @@ mod tests {
         ] {
             assert_eq!(windows_media_key(action).vk, vk.0, "{action:?}");
         }
+    }
+
+    #[test]
+    fn a_spare_keycode_has_no_keysym_in_any_level() {
+        // Two keycodes, two levels each: 10 carries A, 11 is free, 12 is free.
+        assert_eq!(
+            find_spare_keycode(&[0x41, 0, 0, 0, 0, 0], 2, 10, 12),
+            Some(12),
+            "the highest fully unmapped keycode wins"
+        );
+        // A keysym in the second level still means the keycode is in use.
+        assert_eq!(find_spare_keycode(&[0x41, 0x42, 0, 0], 2, 10, 11), Some(11));
+        assert_eq!(
+            find_spare_keycode(&[0x41, 0x42, 0x43, 0x44], 2, 10, 11),
+            None
+        );
+        assert_eq!(
+            find_spare_keycode(&[0x41, 0], 2, 10, 11),
+            None,
+            "a truncated reply cannot prove a keycode is free"
+        );
+        assert_eq!(find_spare_keycode(&[0; 6], 0, 10, 12), None);
     }
 
     #[test]

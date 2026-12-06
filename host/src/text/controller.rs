@@ -213,6 +213,22 @@ impl TextController {
         Self { shared, requests }
     }
 
+    /// A controller for a backend that types arbitrary Unicode itself.
+    ///
+    /// Windows `SendInput` and X11's keysym remap need no desktop portal, so
+    /// `text_full` is true for as long as the backend is alive. The worker
+    /// channel stays closed because there is nothing to grant; Commands reach
+    /// the backend directly instead of a [`TextInjector`].
+    pub fn native(status: StatusHandle) -> Self {
+        let shared = Arc::new(Shared {
+            policy: Mutex::new(GrantPolicy::new()),
+            status,
+        });
+        shared.apply(Event::Native);
+        let (requests, _receiver) = mpsc::unbounded_channel();
+        Self { shared, requests }
+    }
+
     /// Start the worker on `runtime`.
     ///
     /// The worker probes the portal first and publishes a truthful state. A
@@ -690,6 +706,26 @@ mod tests {
             snapshot.state == state
         })
         .await
+    }
+
+    #[test]
+    fn a_native_backend_is_full_text_with_no_portal_or_grant() {
+        let status = StatusHandle::new(17321);
+        let controller = TextController::native(status.clone());
+
+        assert!(controller.is_full_text());
+        assert_eq!(status.snapshot().text_state, TextState::Native);
+        assert_eq!(status.snapshot().text_notice, None);
+        assert!(status.snapshot().text_full);
+        assert!(!controller.snapshot().can_restore);
+
+        controller.request_open();
+        assert_eq!(
+            status.snapshot().text_state,
+            TextState::Native,
+            "there is nothing to grant on a native backend"
+        );
+        assert!(controller.is_full_text());
     }
 
     #[tokio::test]

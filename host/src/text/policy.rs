@@ -22,6 +22,9 @@ pub enum TextState {
     Granted,
     /// A restore token existed but the silent restore failed.
     RestoreFailed,
+    /// The backend types arbitrary Unicode itself (Windows `SendInput`, X11
+    /// keysym remapping), so no desktop portal grant is involved.
+    Native,
 }
 
 impl TextState {
@@ -32,6 +35,7 @@ impl TextState {
             Self::NeedsGrant => "needs grant",
             Self::Granted => "granted",
             Self::RestoreFailed => "restore failed",
+            Self::Native => "native",
         }
     }
 
@@ -78,6 +82,8 @@ pub enum FallbackReason {
 pub enum Event {
     /// No desktop portal is reachable (or this backend never uses one).
     NoPortal(String),
+    /// The backend types arbitrary Unicode without a portal grant.
+    Native,
     /// A one-time grant is needed; no restore token is available.
     NeedsGrant,
     /// A stored token exists; the user can restore it from the window.
@@ -106,6 +112,7 @@ enum Phase {
     RestoreAvailable,
     Restoring,
     Granted,
+    Native,
     Fallback(FallbackReason),
 }
 
@@ -135,6 +142,7 @@ impl GrantPolicy {
     pub fn apply(&mut self, event: Event) {
         match event {
             Event::NoPortal(reason) => self.phase = Phase::NoPortal(reason),
+            Event::Native => self.phase = Phase::Native,
             Event::NeedsGrant => self.phase = Phase::NeedsGrant,
             Event::RestoreAvailable => self.phase = Phase::RestoreAvailable,
             Event::RestoreStarted => self.phase = Phase::Restoring,
@@ -158,9 +166,13 @@ impl GrantPolicy {
         }
     }
 
-    /// Whether the portal can type arbitrary Unicode right now.
+    /// Whether the Host can type arbitrary Unicode right now.
     pub fn text_full(&self) -> bool {
-        matches!(self.phase, Phase::Granted) && !self.locked
+        match self.phase {
+            Phase::Native => true,
+            Phase::Granted => !self.locked,
+            _ => false,
+        }
     }
 
     /// Whether a portal grant exists, even while the lock screen suspends it.
@@ -175,6 +187,7 @@ impl GrantPolicy {
         match &self.phase {
             Phase::Granted if !self.locked => TextState::Granted,
             Phase::Granted => TextState::Unavailable,
+            Phase::Native => TextState::Native,
             // Probing is not a grant and cannot offer one yet.
             Phase::Probing | Phase::NoPortal(_) => TextState::Unavailable,
             Phase::NeedsGrant | Phase::RestoreAvailable | Phase::Restoring => TextState::NeedsGrant,
@@ -195,6 +208,7 @@ impl GrantPolicy {
                 Some("the screen is locked; using layout keycodes until it is unlocked".to_owned())
             }
             Phase::Granted => None,
+            Phase::Native => None,
             Phase::Probing => Some("checking for the desktop portal".to_owned()),
             Phase::NoPortal(reason) => Some(format!(
                 "full text is unavailable: {reason}; only layout keycodes can be typed"
@@ -250,6 +264,21 @@ mod tests {
             policy.apply(event.clone());
         }
         policy
+    }
+
+    #[test]
+    fn a_native_backend_has_full_text_without_a_grant() {
+        let policy = applied(&[Event::Native]);
+
+        assert_eq!(policy.state(), TextState::Native);
+        assert!(policy.text_full());
+        assert_eq!(policy.notice(), None);
+        assert!(!policy.snapshot().can_restore);
+        assert!(
+            !policy.state().offers_regrant(),
+            "a native backend must not offer a portal grant"
+        );
+        assert!(!policy.has_grant());
     }
 
     #[test]

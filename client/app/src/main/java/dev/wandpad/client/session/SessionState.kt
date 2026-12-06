@@ -16,6 +16,12 @@ sealed interface SessionState {
          * `auth_ok` (narrowed from the informational `hello_ok`).
          */
         val capabilities: Set<Capability> = emptySet(),
+        /**
+         * A failure the Host reported without ending the Session, such as a
+         * rejected `text_too_long` or an `injection_failed` Command. The text
+         * field shows it until the user edits the draft.
+         */
+        val notice: String? = null,
     ) : SessionState
 
     data class Disconnected(val message: String) : SessionState

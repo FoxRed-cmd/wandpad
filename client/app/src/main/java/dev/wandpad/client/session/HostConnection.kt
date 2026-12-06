@@ -83,6 +83,10 @@ class HostConnection(
     @Volatile
     private var capabilities: Set<dev.wandpad.client.protocol.Capability> = emptySet()
 
+    /** A per-Command Host failure that did not end the Session. */
+    @Volatile
+    private var notice: String? = null
+
     @Volatile
     private var lastRttMs: Long? = null
 
@@ -167,6 +171,7 @@ class HostConnection(
             textFull = textFull,
             rttMs = rttMs,
             capabilities = capabilities,
+            notice = notice,
         )
 
     /**
@@ -207,6 +212,7 @@ class HostConnection(
         capabilities = ok.capabilities.toSet()
         connected = true
         connecting = false
+        notice = null
         lastPongMs = System.currentTimeMillis()
         onState(connectedState())
         startHeartbeat()
@@ -283,11 +289,14 @@ class HostConnection(
                 is Pong -> onPong(message)
 
                 is ErrorMessage -> {
-                    // A per-Command injection failure is reported for the
-                    // Client's benefit but does not end the Session; the Host
-                    // keeps reading so the next gesture still works.
-                    if (message.code == ERROR_INJECTION_FAILED) {
-                        Log.w("Wandpad", "Host could not inject input: ${message.message}")
+                    // Per-Command failures are reported for the Client's
+                    // benefit and do not end the Session; the Host keeps
+                    // reading so the next gesture still works. The text field
+                    // shows the reason instead of losing it to the log.
+                    if (message.code in RECOVERABLE_ERRORS) {
+                        notice = message.message
+                        onState(connectedState())
+                        Log.w("Wandpad", "Host rejected input: ${message.message}")
                     } else {
                         disconnect(message.message)
                         webSocket.close(CODE_PROTOCOL_ERROR, "host error")
@@ -347,6 +356,8 @@ class HostConnection(
         const val CODE_NORMAL = 1000
         const val CODE_PROTOCOL_ERROR = 1002
         const val ERROR_INJECTION_FAILED = "injection_failed"
+        const val ERROR_TEXT_TOO_LONG = "text_too_long"
+        val RECOVERABLE_ERRORS = setOf(ERROR_INJECTION_FAILED, ERROR_TEXT_TOO_LONG)
         const val REVOKED_MESSAGE = "The Host revoked this Pairing. Pair again to reconnect."
     }
 }
