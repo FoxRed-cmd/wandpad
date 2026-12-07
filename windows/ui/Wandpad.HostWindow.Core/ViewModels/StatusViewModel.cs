@@ -14,6 +14,16 @@ public interface IHostStateSink
 }
 
 /// <summary>
+/// Receives the individual wire messages in addition to the projected state.
+/// Settings need the typed <c>set_ack</c> and error moments; the state alone
+/// cannot say which field the core just confirmed.
+/// </summary>
+public interface IHostMessageSink
+{
+    void ApplyMessage(HostMessage message);
+}
+
+/// <summary>
 /// The Status page's projection of the core's state. It exposes only codes and
 /// data; the view layer turns codes into `.resw` strings, falling back to the
 /// core's English text.
@@ -38,6 +48,7 @@ public sealed class StatusViewModel : INotifyPropertyChanged, IHostStateSink
         nameof(TextFull),
         nameof(TextNotice),
         nameof(CanRestore),
+        nameof(ShowTextAction),
         nameof(ShowFullTextNotice),
         nameof(PairingPending),
         nameof(HasPairingPending),
@@ -51,13 +62,16 @@ public sealed class StatusViewModel : INotifyPropertyChanged, IHostStateSink
         nameof(HasConfigError),
         nameof(Connection),
         nameof(IsConnecting),
+        nameof(IsStartingCore),
         nameof(IsConnected),
         nameof(IsHostStopped),
         nameof(IsConnectionRefused),
+        nameof(IsStartFailed),
         nameof(IsConnectionProblem),
         nameof(OffersClose),
         nameof(ConnectionCode),
         nameof(ConnectionMessage),
+        nameof(CorePath),
     ];
 
     private HostState _state = new();
@@ -101,6 +115,9 @@ public sealed class StatusViewModel : INotifyPropertyChanged, IHostStateSink
 
     public bool CanRestore => _state.Text?.CanRestore ?? false;
 
+    /// <summary>The Restore/Grant action exists only when the core offers it.</summary>
+    public bool ShowTextAction => CanRestore;
+
     /// <summary>The banner appears when full text is not available or is being explained.</summary>
     public bool ShowFullTextNotice =>
         _state.Text is { } text && (!text.TextFull || text.Notice is not null);
@@ -128,19 +145,26 @@ public sealed class StatusViewModel : INotifyPropertyChanged, IHostStateSink
 
     public bool IsConnecting => _connection.State == HostConnectionState.Connecting;
 
+    public bool IsStartingCore => _connection.State == HostConnectionState.StartingCore;
+
     public bool IsConnected => _connection.State == HostConnectionState.Connected;
 
     public bool IsHostStopped => _connection.State == HostConnectionState.Stopped;
 
     public bool IsConnectionRefused => _connection.State == HostConnectionState.Refused;
 
-    public bool IsConnectionProblem => IsHostStopped || IsConnectionRefused;
+    public bool IsStartFailed => _connection.State == HostConnectionState.StartFailed;
+
+    public bool IsConnectionProblem =>
+        IsConnecting || IsStartingCore || IsHostStopped || IsConnectionRefused || IsStartFailed;
 
     public bool OffersClose => _connection.OffersClose;
 
     public string? ConnectionCode => _connection.Code;
 
     public string? ConnectionMessage => _connection.Message;
+
+    public string? CorePath => _connection.CorePath;
 
     public void ApplyState(HostState state)
     {
@@ -156,13 +180,16 @@ public sealed class StatusViewModel : INotifyPropertyChanged, IHostStateSink
         _connection = status;
         Raise(nameof(Connection));
         Raise(nameof(IsConnecting));
+        Raise(nameof(IsStartingCore));
         Raise(nameof(IsConnected));
         Raise(nameof(IsHostStopped));
         Raise(nameof(IsConnectionRefused));
+        Raise(nameof(IsStartFailed));
         Raise(nameof(IsConnectionProblem));
         Raise(nameof(OffersClose));
         Raise(nameof(ConnectionCode));
         Raise(nameof(ConnectionMessage));
+        Raise(nameof(CorePath));
     }
 
     private void Raise([CallerMemberName] string? name = null) =>

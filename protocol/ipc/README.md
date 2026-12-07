@@ -21,6 +21,16 @@ at the root) and it is not an HTTP surface.
   own copy of every delta.
 - `quit` stops the Host core. The window's footer Quit sends it, waits for the
   `reply`, and closes the window; the CLI has no `quit` subcommand.
+- A live window reports its own presence with `window_visible`; the core uses
+  that one value for notifications and for the takeover prompt. A window that
+  closes without reporting is cleared when its connection ends.
+- The core addresses a connected window with `window_show` and
+  `window_navigate`. A window that is not connected is started as a sibling
+  process instead (see Lifecycle below).
+- `text_open` asks the core to restore the stored full-text grant, or to open a
+  new one when no token is stored. The core owns the portal dialog; the window
+  only sends the command when the snapshot says `canRestore`. The reply is
+  `ok`.
 - Field names are `camelCase`. `kind` values and enum names are `snake_case`.
 
 ## Snapshot
@@ -73,6 +83,32 @@ snapshot you applied (a resync can overtake an older delta).
 | `config_warning_changed` | `warning` | startup warning raised or cleared |
 | `set_ack` | `field`, `value`, `config` | this client's `set` was accepted |
 | `config_error` | `field`, `code`, `message` | the debounced config write failed |
+| `window_show` | `focus` | show the window; `false` raises without taking focus |
+| `window_navigate` | `page` (`status`/`pair`/`clients`/`settings`) | bring a page to the front |
+
+`window_show` and `window_navigate` are addressed to a live window, not to a
+one-shot CLI client. They are not revisioned: they carry no state, and a
+lagging window only needs the next one.
+
+## Lifecycle
+
+The core is the entry point (ADR-0006). Tray Open, a second launch of the core
+and `wandpad pair` all go through one window manager:
+
+- a connected window receives `window_show`/`window_navigate`;
+- with no window connected, the core starts `Wandpad.HostWindow.exe` beside
+  itself, with `--page status|pair|clients|settings`;
+- a window that finds no core starts the sibling `wandpad.exe` with
+  `--minimized --from-window` (so a racing second core does not ask for yet
+  another window), then retries this channel with bounded backoff; on failure
+  it names the expected executable path;
+- `--minimized` at login starts the core and the tray only: no window process
+  exists until one is asked for.
+
+Test-only executable overrides: `WANDPAD_WINDOW_EXE` for the core and
+`WANDPAD_CORE_EXE` for the window. The `WANDPAD_INSTANCE_NAME` override is
+inherited by the launched child, so a test core and test window share one
+channel. No secret, token or pairing value is ever passed on a command line.
 
 `add` is not a message: a client sets a field with:
 

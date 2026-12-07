@@ -8,7 +8,10 @@ rights (ADR-0007).
 Ticket #27 made this a real window: it opens on a live Status page fed by the
 Host core over the local channel, and the footer carries Disconnect, About and
 Quit. The window is a projection: it keeps no authoritative state and writes no
-config. Ticket #29 adds the Pair page and the modal Pairing consent dialog.
+config. Ticket #28 made the core the owner of the window's lifetime: the tray,
+a second launch and `wandpad pair` start or focus the window, and a window
+opened on its own starts the core. Ticket #29 adds the Pair page and the modal
+Pairing consent dialog.
 
 ## Layout
 
@@ -66,11 +69,22 @@ The tests cover the bridge and view models, not rendering:
   failure, Session ended - moves the view models;
 - a stale delta is dropped after a snapshot, and a delta before the snapshot is
   ignored (a `config_error` can legally arrive there);
-- an accepted `set_ack` replaces an optimistic settings edit;
-- a closed pipe produces the "Host has stopped" state, and a missing pipe the
-  "Host not running" state;
-- `disconnect` and `quit` are written as protocol lines; Quit waits for the
-  Host's reply and gives up cleanly when there is none;
+- an accepted `set_ack` replaces an optimistic settings edit; `config_error`
+  and `invalid_value` show their reason and a rejected value reverts;
+- autostart applying then failed reverts the switch and keeps the reason;
+- a changed port is restart-required while the live port stays visible, and a
+  `--port` run is marked as not written to config;
+- a slider drag sends one set when it settles, never one per frame;
+- the full-text action exists only when the snapshot says `canRestore`;
+- a closed pipe produces the "Host has stopped" state; a missing pipe makes
+  the startup machine launch the sibling core and retry with bounded backoff;
+- a core that cannot start produces a failure naming the expected executable
+  path, a core that exits during startup produces the same, and cancelling the
+  retry loop leaves the last truthful state;
+- `window_show` and `window_navigate` reach the window command sink without
+  being mistaken for state, and `window_visible` is written as a protocol line;
+- `disconnect`, `set`, `text_open` and `quit` are written as protocol lines;
+  Quit waits for the Host's reply and gives up cleanly when there is none;
 - the Pair projection shows the offer's code, URI and manual address, counts
   down and stops at zero, and clears when the offer disappears;
 - `pairing_start`, `pairing_cancel`, `pairing_approve` (with its id) and
@@ -81,6 +95,9 @@ The tests cover the bridge and view models, not rendering:
 - the QR geometry has a four-module quiet zone and stays inside its bounds;
 - the dialog lane deduplicates, serialises About and Pairing consent, removes a
   request that disappeared, and already carries a Takeover request (#30).
+
+The startup tests use a scripted transport, a fake core launcher and a fake
+clock, so they never wait on a real pipe or a real process.
 
 ## Publish
 
@@ -116,8 +133,12 @@ pwsh -File windows/ui/scripts/run-published.ps1
 ```
 
 Or start `windows/ui/artifacts/publish/win-x64/Wandpad.HostWindow.exe` directly.
-The window connects to the running Host core; start `wandpad.exe` first (or let
-a later ticket start it on demand).
+It connects to the running Host core; when none is running it starts the
+sibling `wandpad.exe` (with `--minimized --from-window`, so the core does not
+also open a window) and retries the channel for up to ten seconds. On failure
+the Status page names the executable path it expected and offers Start Host and
+Close.
+Set `WANDPAD_CORE_EXE` to point a development window at a core elsewhere.
 
 ## The local channel
 
@@ -139,10 +160,15 @@ The bridge mirrors the Rust core's rules exactly:
 - `pairing_start`, `pairing_cancel`, `pairing_approve` and `pairing_deny` are
   commands; their reply is plain text and a refusal is a typed `error` with a
   stable code. An `error` that answers an outstanding command keeps the
-  connection open; an unexpected one still ends it.
-- A missing pipe is the "Host not running" state; a pipe that closes while the
-  window is open is "Host has stopped"; either offers Close and leaves the
-  window process running. Reconnecting and relaunching the core are #28.
+  connection open; an unexpected connection-level one still ends it.
+- A missing pipe is not shown as a dead end: the window starts the core and
+  retries. A pipe that closes while the window is open is "Host has stopped";
+  it offers Start Host and Close and hides every stale value. A core that
+  cannot be started shows "Could not start the Host" with the expected path.
+- Window commands are `window_show` (`focus`) and `window_navigate` (`page`);
+  the window reports `window_visible` so the core's notification and takeover
+  decisions are truthful. `window_show` with `focus: false` is the #30 seam for
+  raising the window without stealing focus.
 
 ## The QR code
 
@@ -260,16 +286,70 @@ isolated real core (`--input fake --port 0`, a temporary `APPDATA` and
 `WANDPAD_INSTANCE_NAME`):
 
 - The Pair page opened from `NavigationView` and showed Create 6-digit code.
-- Create 6-digit code made the core emit an offer; the page showed the 300 px
-  vector QR, the six-digit code and the live countdown, and the manual address
-  matched the core's snapshot.
+- Create 6-digit code made the core emit an offer; the page showed the six-digit
+  code and live countdown (read through UI Automation) and built the vector QR
+  from the core's URI; the manual address and port matched the snapshot,
+  including the real port behind `--port 0`.
 - New code replaced the offer (a different code in a fresh snapshot).
 - Cancel ended the offer in the core; the page returned to the empty state.
-- The QR is drawn from the URI the core sends; no image file is written.
+- No image file is written; the QR is a vector `Path` from the core's URI.
 
 Not verified: scanning the QR with a real phone, the consent dialog end to end
 with a real phone request, and Allow/Deny against a real phone. Those need a
 phone and are on the pending list.
+
+## Settings, autostart and the full-text action (#31)
+
+The Settings page is a projection of the core's config, not a local copy:
+
+- Port, pointer sensitivity, Host layout, autostart and start-minimized are
+  editable. Each edit is one `set` line; the value on screen is the core's
+  `set_ack`/`config_changed` echo. The page writes no file.
+- The port number is committed on focus loss or Enter. The sensitivity slider
+  is drafted on every drag frame and sends exactly one `set` when the pointer,
+  key or focus settles; the core's own 250 ms debounce still owns the file.
+- The live listener port is shown next to the editable saved port. A saved
+  change is labelled as requiring a restart, and a `--port` run is marked as
+  applying to this run only and not written to config.
+- Autostart is disabled while `applying`, shows a progress ring, and is applied
+  by the core in the background. On failure the core reverts the saved value
+  and the switch, and the window shows the core's reason in an `InfoBar`.
+- `config_error`, `invalid_value` and `unknown_field` are surfaced; a config
+  write failure keeps the new value visible because it still applies this run.
+- The Status page's full-text `InfoBar` carries one Restore action. It appears
+  only when the snapshot says `canRestore`; clicking it sends `text_open`, and
+  the core opens the portal dialog. A limitation notice renders its resource
+  by code, substitutes parameters, and falls back to the core's English text.
+
+Verified on this machine against a scripted pipe Host (no real core, so the
+real login entry was never touched): the page showed the saved port 18000,
+live port 17321, restart-required text and the `--port 19000` marker; the
+sensitivity slider showed the core's 1.5, not the XAML minimum; toggling
+autostart showed applying and then reverted with "Could not change autostart:
+access denied"; Status showed the Restore action only with `canRestore` true.
+A unit test pins the slider's one-set-on-settle behaviour and every state
+above; the live window is only the smoke check.
+
+## Lifecycle end-to-end smoke verified for #28
+
+On Windows 11 26100 with the debug core and window, a temporary `APPDATA` and a
+unique `WANDPAD_INSTANCE_NAME`, so no real Host was touched:
+
+- `wandpad --minimized --input fake --port 0` started the core and no window
+  process existed.
+- `wandpad pair` against that core answered `opening the Pair page` and started
+  one window whose command line was exactly
+  `Wandpad.HostWindow.exe --page pair`.
+- A normal second launch of the core started one window and printed
+  `already running; showing the window`; a third launch reused that window
+  instead of starting another.
+- Starting the window alone with `WANDPAD_CORE_EXE` pointing at the sibling
+  core started the core; `wandpad status` then reported it running. The core
+  and window were killed after each check.
+
+The C# startup failure and bounded-retry paths are covered by the automated
+tests rather than a manual screenshot; the window's own visible state continues
+to be checked by `Test-WindowLaunch.ps1`.
 
 ## Still pending a clean-VM / manual check
 
@@ -299,20 +379,17 @@ Get-Content "$env:TEMP\wandpad-probe.json"
 
 ## What later tickets inherit
 
-- **#28** owns starting the core when the window finds none, relaunching it
-  after it stops, and the reconnect/backoff loop. The bridge already reports
-  `host_not_running`, `host_stopped` and a refused handshake as displayable
-  states, and `Quit` already waits briefly for the reply.
-- **#29** added the Pair page and Pairing consent. `PairingViewModel` exposes
-  the offer, code, countdown and decision notices; `DialogCoordinator` maps a
-  `pairingPending` state to one dialog in the shell's queue.
-- **#30** adds Takeover to the same lane. `DialogKind.TakeoverConsent`, the
-  `DialogRequest.Takeover` payload and the queue already exist; add the mapping
-  beside `DialogCoordinator.SyncPairing` and a dialog branch in `MainWindow`.
-  The takeover deadline and consent semantics stay entirely in the core.
-- **#31** adds the Restore/Grant action to the full-text `InfoBar`. The
-  snapshot has `canRestore`, but the contract still has no command, so #27
-  deliberately renders the explanation with no button instead of a dead one.
-- **#31 / #32** add the Settings and Clients pages. `SettingsViewModel` already
-  demonstrates the optimistic edit replaced by the core's `set_ack` echo; the
-  snapshot already carries Pairings and config.
+- **#30** uses `window_show` with `focus: false` for a takeover raise that does
+  not steal focus. The core already accepts the flag and the window already
+  calls `ShowWindow(SW_SHOWNOACTIVATE)` for it. It also adds Takeover to the
+  shell's dialog lane: `DialogKind.TakeoverConsent`, the `DialogRequest.Takeover`
+  payload and the queue already exist; add the mapping beside
+  `DialogCoordinator.SyncPairing` and a dialog branch in `MainWindow`. The
+  takeover deadline and consent semantics stay entirely in the core.
+- **#32** adds the Clients page (list, live connected state, revoke with
+  confirmation, immediate Disconnect). The snapshot already carries
+  `pairings` with `connected`, and the footer Disconnect already works.
+- **#33** adds the Pair page and the consent dialogs. #29 implements them:
+  `PairingViewModel` exposes the offer, code, countdown and decision notices;
+  `DialogCoordinator` maps `pairingPending` to one queued dialog. #33 inherits
+  the same lane for Takeover.

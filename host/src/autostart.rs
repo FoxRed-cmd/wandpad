@@ -332,6 +332,9 @@ pub enum AutostartEvent {
 
 pub type Applier = dyn Fn(bool) -> Result<(), String> + Send + Sync;
 
+/// The previous value and the callback that restores it after a failure.
+type Rollback = (bool, Arc<dyn Fn(bool) + Send + Sync>);
+
 struct AutostartShared {
     state: Mutex<AutostartState>,
     changes: broadcast::Sender<AutostartEvent>,
@@ -394,6 +397,22 @@ impl AutostartHandle {
 
     /// Apply `enabled` in the background and publish every phase change.
     pub fn apply(&self, enabled: bool) {
+        self.apply_inner(enabled, None);
+    }
+
+    /// Apply a window-initiated change. On failure the remembered value reverts
+    /// to `previous` before `rollback` runs, so the switch never shows a login
+    /// entry that could not be written.
+    pub fn apply_with_rollback(
+        &self,
+        enabled: bool,
+        previous: bool,
+        rollback: Arc<dyn Fn(bool) + Send + Sync>,
+    ) {
+        self.apply_inner(enabled, Some((previous, rollback)));
+    }
+
+    fn apply_inner(&self, enabled: bool, rollback: Option<Rollback>) {
         {
             let mut state = self.shared.state.lock().expect("autostart state lock");
             state.enabled = enabled;
@@ -419,11 +438,21 @@ impl AutostartHandle {
                         AutostartEvent::Settled { enabled }
                     }
                     Err(message) => {
-                        let mut state = shared.state.lock().expect("autostart state lock");
-                        state.enabled = enabled;
-                        state.phase = AutostartPhase::Failed;
-                        state.message = Some(message.clone());
-                        AutostartEvent::Failed { enabled, message }
+                        let reverted = rollback.as_ref().map(|(previous, _)| *previous);
+                        let shown = reverted.unwrap_or(enabled);
+                        {
+                            let mut state = shared.state.lock().expect("autostart state lock");
+                            state.enabled = shown;
+                            state.phase = AutostartPhase::Failed;
+                            state.message = Some(message.clone());
+                        }
+                        if let Some((previous, rollback)) = rollback.as_ref() {
+                            rollback(*previous);
+                        }
+                        AutostartEvent::Failed {
+                            enabled: shown,
+                            message,
+                        }
                     }
                 };
                 let _ = shared.changes.send(event);

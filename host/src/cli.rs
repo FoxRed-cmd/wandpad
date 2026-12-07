@@ -23,6 +23,7 @@ use crate::status::StatusHandle;
 use crate::text::{TextController, TokenStore};
 #[cfg(target_os = "linux")]
 use crate::ui;
+use crate::window::{self, ProcessLauncher, WindowManager};
 
 /// Wireless pad, keyboard and media remote for a computer.
 #[derive(Debug, Parser)]
@@ -44,6 +45,11 @@ pub struct Cli {
     /// Input backend: auto picks the platform backend or the fake one.
     #[arg(long, value_enum, default_value_t = BackendChoice::Auto)]
     pub input: BackendChoice,
+
+    /// Internal: this core was started by a Host window that is already
+    /// connecting, so an existing Host must not open another window.
+    #[arg(long, hide = true)]
+    pub from_window: bool,
 
     #[command(subcommand)]
     pub command: Option<Command>,
@@ -83,7 +89,7 @@ pub fn run() -> ExitCode {
         Some(Command::Disconnect) => disconnect(),
         Some(Command::Pair) => pair(),
         Some(Command::Setup { dry_run, remove }) => setup::run(dry_run, remove),
-        None => host(cli.port, cli.input, cli.minimized),
+        None => host(cli.port, cli.input, cli.minimized, cli.from_window),
     }
 }
 
@@ -137,7 +143,12 @@ fn start_hidden(config: &Config, minimized_flag: bool) -> bool {
 }
 
 /// Start the Host, or ask the one that already owns this user's lock to show.
-fn host(port_override: Option<u16>, input: BackendChoice, minimized: bool) -> ExitCode {
+fn host(
+    port_override: Option<u16>,
+    input: BackendChoice,
+    minimized: bool,
+    from_window: bool,
+) -> ExitCode {
     let config_dir = match config::config_dir() {
         Ok(directory) => directory,
         Err(error) => {
@@ -159,11 +170,17 @@ fn host(port_override: Option<u16>, input: BackendChoice, minimized: bool) -> Ex
     println!("wandpad: input backend: {}", describe(selection.kind));
 
     let control = Control::new();
-    let _lock = match claim_instance() {
+    let _lock = match claim_instance(from_window) {
         Ok(Some(lock)) => lock,
         Ok(None) => {
-            // `claim_instance` already sent the show request.
-            println!("wandpad: already running; showing the window");
+            // `claim_instance` already sent the show request unless a window
+            // started this core; in that case the window is already connecting
+            // and another window would be a duplicate.
+            if from_window {
+                println!("wandpad: already running");
+            } else {
+                println!("wandpad: already running; showing the window");
+            }
             return ExitCode::SUCCESS;
         }
         Err(error) => {
@@ -261,6 +278,7 @@ fn host(port_override: Option<u16>, input: BackendChoice, minimized: bool) -> Ex
     }
     let disconnects = server.disconnect_handle();
     let arbiter = server.arbiter();
+    let window = window_manager(status.clone(), Arc::clone(&control));
     let handles = HostHandles::with_core(
         status.clone(),
         Arc::clone(&control),
@@ -271,7 +289,8 @@ fn host(port_override: Option<u16>, input: BackendChoice, minimized: bool) -> Ex
         autostart_handle.clone(),
         Some(text.clone()),
         backend_capabilities,
-    );
+    )
+    .with_window(window.clone());
     let ipc = match start_ipc(&handles) {
         Ok(ipc) => ipc,
         Err(error) => {
@@ -284,7 +303,19 @@ fn host(port_override: Option<u16>, input: BackendChoice, minimized: bool) -> Ex
     crate::notify::spawn(runtime.handle(), &status);
     // The tray degrades to nothing on a desktop without a StatusNotifier host;
     // the window and CLI remain.
-    crate::tray::spawn(Arc::clone(&control), disconnects.clone(), status.clone());
+    crate::tray::spawn(
+        Arc::clone(&control),
+        disconnects.clone(),
+        status.clone(),
+        window.clone(),
+    );
+    // Only a normal user launch shows the window. `--minimized` (the login
+    // autostart) and the start-minimized setting leave the core and tray with
+    // no window process at all.
+    #[cfg(not(target_os = "linux"))]
+    if window::opens_window_on_launch(hidden) {
+        window.request_show(true);
+    }
     let shutdown = serve_listener(&runtime, server);
 
     println!(
@@ -454,14 +485,24 @@ fn describe(kind: BackendKind) -> &'static str {
 }
 
 /// Take the one Host lock for this user, or ask the current owner to show.
-fn claim_instance() -> std::io::Result<Option<InstanceLock>> {
+///
+/// A core started by a window passes `from_window`: the window is already the
+/// one connecting, so the existing Host must not be asked to open another.
+fn claim_instance(from_window: bool) -> std::io::Result<Option<InstanceLock>> {
     let Some(lock) = single_instance::acquire_instance_lock()? else {
         // The channel is best effort: another process may still be starting
         // its IPC server, but the lock already proves it owns the Host role.
-        let _ = single_instance::request(&single_instance::socket_name(), REQUEST_SHOW);
+        if shows_the_running_host(from_window) {
+            let _ = single_instance::request(&single_instance::socket_name(), REQUEST_SHOW);
+        }
         return Ok(None);
     };
     Ok(Some(lock))
+}
+
+/// Whether losing the single-instance race should ask the winner to show.
+fn shows_the_running_host(from_window: bool) -> bool {
+    !from_window
 }
 
 fn load_config(path: &Path) -> (Config, Option<String>) {
@@ -478,6 +519,30 @@ fn effective_port(config: &Config, port_override: Option<u16>) -> u16 {
 
 fn start_ipc(handles: &HostHandles) -> std::io::Result<IpcServer> {
     IpcServer::start(&single_instance::socket_name(), handles.clone())
+}
+
+/// The window manager for this platform.
+///
+/// On Windows the core starts the sibling WinUI executable; Linux keeps its
+/// in-process egui window, woken through [`Control`], so no process is
+/// launched. A missing window executable is a warning, not a core failure: the
+/// tray, the CLI and the phone Session keep working.
+fn window_manager(status: StatusHandle, control: Arc<Control>) -> WindowManager {
+    #[cfg(windows)]
+    {
+        match ProcessLauncher::for_current_core() {
+            Ok(launcher) => WindowManager::new(status, control, Some(Arc::new(launcher))),
+            Err(error) => {
+                eprintln!("wandpad: could not locate the Host window: {error}");
+                WindowManager::headless(status, control)
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = ProcessLauncher::for_current_core;
+        WindowManager::headless(status, control)
+    }
 }
 
 fn build_runtime() -> std::io::Result<tokio::runtime::Runtime> {
@@ -570,6 +635,16 @@ mod tests {
 
         let cli = Cli::try_parse_from(["wandpad", "pair"]).expect("pair parses");
         assert!(matches!(cli.command, Some(Command::Pair)));
+    }
+
+    #[test]
+    fn a_window_started_core_does_not_ask_for_a_second_window() {
+        assert!(shows_the_running_host(false));
+        assert!(!shows_the_running_host(true));
+
+        let cli = Cli::try_parse_from(["wandpad", "--minimized", "--from-window"])
+            .expect("the internal flag parses");
+        assert!(cli.minimized && cli.from_window);
     }
 
     #[test]

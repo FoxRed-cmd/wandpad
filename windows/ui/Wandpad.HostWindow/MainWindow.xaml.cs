@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using Microsoft.UI.Composition.SystemBackdrops;
+using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
@@ -17,13 +18,14 @@ namespace Wandpad.HostWindow;
 /// Settings and a footer of actions. Closing this window exits only this
 /// process; the core, the tray and the Session keep running (ADR-0006).
 /// </summary>
-public sealed partial class MainWindow : Window
+public sealed partial class MainWindow : Window, IWindowCommandSink
 {
     // Logical window size in device-independent pixels. Converted to physical
     // pixels for the window's current monitor so the initial size is the same
     // at 100%, 150% and 200% scaling.
     private const int InitialWidth = 980;
     private const int InitialHeight = 720;
+    private const int SwShowNoActivate = 4;
 
     private readonly PairingViewModel _pairings = ((App)Application.Current).Pairings;
     private readonly DialogCoordinator _dialogs = ((App)Application.Current).Dialogs;
@@ -51,7 +53,100 @@ public sealed partial class MainWindow : Window
         _dialogs.Queue.Changed += OnDialogQueueChanged;
         RootGrid.Loaded += (_, _) => _ = PumpDialogsAsync();
         StartupProbe.WriteIfRequested(this, RootGrid, dpi);
+
+        VisibilityChanged += (_, _) => ReportVisibility();
+        Activated += (_, _) => ReportVisibility();
+        AppWindow.Changed += (_, args) =>
+        {
+            if (args.DidVisibilityChange || args.DidPresenterChange)
+            {
+                ReportVisibility();
+            }
+        };
+        App.Status.PropertyChanged += (_, args) =>
+        {
+            if (args.PropertyName == nameof(StatusViewModel.IsConnectionProblem)
+                && App.Status.IsConnectionProblem)
+            {
+                // A Host that stopped under another page must still say so.
+                NavigateTo(WindowPage.Status);
+            }
+            if (args.PropertyName == nameof(StatusViewModel.IsConnected))
+            {
+                ReportVisibility();
+            }
+        };
+        Closed += (_, _) => _ = App.ReportVisibilityAsync(false);
     }
+
+    private App App => (App)Application.Current;
+
+    /// <summary>
+    /// Whether this window is shown and not minimized. This is exactly the
+    /// value the notifier and the takeover prompt need: a minimized window is
+    /// not somewhere the person will see a request.
+    /// </summary>
+    public bool IsShownOnScreen
+    {
+        get
+        {
+            if (!Visible)
+            {
+                return false;
+            }
+            return AppWindow.Presenter is not OverlappedPresenter
+            {
+                State: OverlappedPresenterState.Minimized,
+            };
+        }
+    }
+
+    /// <summary>Show and focus from the core's typed <c>window_show</c>.</summary>
+    public void Show(bool focus) => DispatcherQueue.TryEnqueue(() =>
+    {
+        if (!Visible)
+        {
+            AppWindow.Show();
+        }
+        if (AppWindow.Presenter is OverlappedPresenter
+            {
+                State: OverlappedPresenterState.Minimized,
+            } presenter)
+        {
+            presenter.Restore();
+        }
+
+        if (focus)
+        {
+            Activate();
+        }
+        else
+        {
+            // #30 asks for a takeover raise that does not steal focus.
+            ShowWithoutActivation();
+        }
+        ReportVisibility();
+    });
+
+    /// <summary>Bring the page named by <c>window_navigate</c> to the front.</summary>
+    public void Navigate(string page) => DispatcherQueue.TryEnqueue(() =>
+        NavigateTo(WindowPageArgument.FromName(page)));
+
+    /// <summary>Select a page, including when a launcher named one at startup.</summary>
+    public void NavigateTo(WindowPage page)
+    {
+        var tag = WindowPageArgument.Tag(page);
+        var item = NavView.MenuItems
+            .OfType<NavigationViewItem>()
+            .FirstOrDefault(entry => (entry.Tag as string) == tag);
+        if (item is not null && !ReferenceEquals(NavView.SelectedItem, item))
+        {
+            NavView.SelectedItem = item;
+        }
+    }
+
+    /// <summary>Tell the core about a visibility change; best effort.</summary>
+    public void ReportVisibility() => _ = App.ReportVisibilityAsync(IsShownOnScreen);
 
     /// <summary>
     /// Mica on Windows 11 22H2+, a solid system-coloured page background
@@ -120,10 +215,7 @@ public sealed partial class MainWindow : Window
         {
             case "disconnect":
                 // The kill switch acts immediately, with no confirmation.
-                if (((App)Application.Current).Bridge is { } bridge)
-                {
-                    await bridge.DisconnectAsync();
-                }
+                await App.Startup!.DisconnectAsync();
                 break;
             case "about":
                 ShowAbout();
@@ -270,7 +362,7 @@ public sealed partial class MainWindow : Window
 
     private ContentDialog CreateAboutDialog()
     {
-        var status = ((App)Application.Current).Status;
+        var status = App.Status;
         var content = new StackPanel { Spacing = 8 };
         content.Children.Add(new TextBlock
         {
@@ -338,11 +430,19 @@ public sealed partial class MainWindow : Window
     /// </summary>
     private async Task QuitAsync()
     {
-        if (((App)Application.Current).Bridge is { } bridge)
+        if (App.Startup is { } startup)
         {
-            await bridge.QuitAsync();
+            await startup.QuitAsync();
         }
         Close();
+    }
+
+    private void ShowWithoutActivation()
+    {
+        var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
+        // A raise without activation is the takeover seam; `Activate` above is
+        // the normal focus path.
+        ShowWindow(hwnd, SwShowNoActivate);
     }
 
     private static Brush SecondaryTextBrush() =>
@@ -359,4 +459,7 @@ public sealed partial class MainWindow : Window
 
     [DllImport("user32.dll")]
     private static extern uint GetDpiForWindow(IntPtr hwnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindow(IntPtr hwnd, int command);
 }

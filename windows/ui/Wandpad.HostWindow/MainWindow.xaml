@@ -34,17 +34,17 @@
                         <SymbolIcon Symbol="Home" />
                     </NavigationViewItem.Icon>
                 </NavigationViewItem>
-                <NavigationViewItem x:Uid="NavPair" Tag="pair">
+                <NavigationViewItem x:Uid="NavPair" x:Name="PairItem" Tag="pair">
                     <NavigationViewItem.Icon>
                         <SymbolIcon Symbol="Add" />
                     </NavigationViewItem.Icon>
                 </NavigationViewItem>
-                <NavigationViewItem x:Uid="NavClients" Tag="clients">
+                <NavigationViewItem x:Uid="NavClients" x:Name="ClientsItem" Tag="clients">
                     <NavigationViewItem.Icon>
                         <SymbolIcon Symbol="Contact" />
                     </NavigationViewItem.Icon>
                 </NavigationViewItem>
-                <NavigationViewItem x:Uid="NavSettings" Tag="settings">
+                <NavigationViewItem x:Uid="NavSettings" x:Name="SettingsItem" Tag="settings">
                     <NavigationViewItem.Icon>
                         <SymbolIcon Symbol="Setting" />
                     </NavigationViewItem.Icon>

@@ -42,6 +42,8 @@ pub enum Command {
     Pair,
     /// End the active Session immediately.
     Disconnect,
+    /// Restore the stored full-text grant, or open a new one.
+    TextOpen,
     /// Stop the Host core (the window's footer Quit).
     Quit,
 }
@@ -54,6 +56,7 @@ impl Command {
             "status" => Some(Self::Status),
             "pair" => Some(Self::Pair),
             "disconnect" => Some(Self::Disconnect),
+            "text_open" => Some(Self::TextOpen),
             "quit" => Some(Self::Quit),
             _ => None,
         }
@@ -66,7 +69,30 @@ impl Command {
             Self::Status => "status",
             Self::Pair => "pair",
             Self::Disconnect => "disconnect",
+            Self::TextOpen => "text_open",
             Self::Quit => "quit",
+        }
+    }
+}
+
+/// The page a window should bring to the front.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowPage {
+    Status,
+    Pair,
+    Clients,
+    Settings,
+}
+
+impl WindowPage {
+    /// The spelling used on the window executable's command line.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Status => "status",
+            Self::Pair => "pair",
+            Self::Clients => "clients",
+            Self::Settings => "settings",
         }
     }
 }
@@ -93,6 +119,10 @@ pub enum ClientMessage {
         proto: u32,
     },
     Disconnect {
+        proto: u32,
+    },
+    /// Restore the stored full-text grant, or open a new one.
+    TextOpen {
         proto: u32,
     },
     /// Stop the Host core.
@@ -126,6 +156,14 @@ pub enum ClientMessage {
         field: String,
         value: Value,
     },
+    /// Report whether the window is shown and not minimized.
+    ///
+    /// The notifier and the takeover prompt need this to know whether a
+    /// notification is the only way to reach the person at the Host.
+    WindowVisible {
+        proto: u32,
+        visible: bool,
+    },
 }
 
 impl ClientMessage {
@@ -156,6 +194,9 @@ impl ClientMessage {
                 proto: PROTO_VERSION,
             },
             Command::Disconnect => Self::Disconnect {
+                proto: PROTO_VERSION,
+            },
+            Command::TextOpen => Self::TextOpen {
                 proto: PROTO_VERSION,
             },
             Command::Quit => Self::Quit {
@@ -213,12 +254,14 @@ impl ClientMessage {
             | Self::Status { proto }
             | Self::Pair { proto }
             | Self::Disconnect { proto }
+            | Self::TextOpen { proto }
             | Self::Quit { proto }
             | Self::PairingStart { proto }
             | Self::PairingCancel { proto }
             | Self::PairingApprove { proto, .. }
             | Self::PairingDeny { proto, .. }
-            | Self::Set { proto, .. } => *proto,
+            | Self::Set { proto, .. }
+            | Self::WindowVisible { proto, .. } => *proto,
         }
     }
 
@@ -231,11 +274,13 @@ impl ClientMessage {
             | Self::PairingStart { .. }
             | Self::PairingCancel { .. }
             | Self::PairingApprove { .. }
-            | Self::PairingDeny { .. } => None,
+            | Self::PairingDeny { .. }
+            | Self::WindowVisible { .. } => None,
             Self::Show { .. } => Some(Command::Show),
             Self::Status { .. } => Some(Command::Status),
             Self::Pair { .. } => Some(Command::Pair),
             Self::Disconnect { .. } => Some(Command::Disconnect),
+            Self::TextOpen { .. } => Some(Command::TextOpen),
             Self::Quit { .. } => Some(Command::Quit),
         }
     }
@@ -269,6 +314,14 @@ impl ClientMessage {
             return None;
         };
         Some(parse_config_field(field, value.clone()))
+    }
+
+    /// The reported window visibility, if this is a `window_visible` message.
+    pub fn window_visible(&self) -> Option<bool> {
+        match self {
+            Self::WindowVisible { visible, .. } => Some(*visible),
+            _ => None,
+        }
     }
 }
 
@@ -365,6 +418,17 @@ pub enum ServerMessage {
         proto: u32,
         code: ErrorCode,
         message: String,
+    },
+    /// Show the window. `focus` is false when a request may raise the window
+    /// without stealing focus (the takeover seam; #30).
+    WindowShow {
+        proto: u32,
+        focus: bool,
+    },
+    /// Bring one page to the front. Sent after `window_show`.
+    WindowNavigate {
+        proto: u32,
+        page: WindowPage,
     },
     /// The complete state after `subscribe`, or a resync after a slow client.
     Snapshot {
@@ -493,6 +557,8 @@ impl ServerMessage {
             Self::HelloOk { .. }
             | Self::Reply { .. }
             | Self::Error { .. }
+            | Self::WindowShow { .. }
+            | Self::WindowNavigate { .. }
             | Self::SetAck { .. }
             | Self::ConfigError { .. } => None,
         }
@@ -599,12 +665,11 @@ pub fn parse_client_message(line: &str) -> Result<ClientMessage, ProtocolError> 
         .to_owned();
 
     match kind.as_str() {
-        "hello" | "subscribe" | "show" | "status" | "pair" | "disconnect" | "quit" | "set"
-        | "pairing_start" | "pairing_cancel" | "pairing_approve" | "pairing_deny" => {
-            serde_json::from_value(value).map_err(|error| {
-                ProtocolError::bad_request(format!("invalid {kind} message: {error}"))
-            })
-        }
+        "hello" | "subscribe" | "show" | "status" | "pair" | "disconnect" | "text_open"
+        | "quit" | "set" | "window_visible" | "pairing_start" | "pairing_cancel"
+        | "pairing_approve" | "pairing_deny" => serde_json::from_value(value).map_err(|error| {
+            ProtocolError::bad_request(format!("invalid {kind} message: {error}"))
+        }),
         _ => Err(ProtocolError::unknown_command(&kind)),
     }
 }
@@ -927,6 +992,14 @@ mod tests {
                 code: ErrorCode::BadRequest,
                 message: "bad".to_owned(),
             },
+            ServerMessage::WindowShow {
+                proto: PROTO_VERSION,
+                focus: true,
+            },
+            ServerMessage::WindowNavigate {
+                proto: PROTO_VERSION,
+                page: WindowPage::Pair,
+            },
             ServerMessage::Snapshot {
                 proto: PROTO_VERSION,
                 revision: 1,
@@ -976,5 +1049,22 @@ mod tests {
         assert_eq!(error.code, ErrorCode::UnknownField);
         let error = parse_config_field("port", serde_json::json!("high")).expect_err("invalid");
         assert_eq!(error.code, ErrorCode::InvalidValue);
+    }
+
+    #[test]
+    fn window_commands_understand_the_page_names() {
+        assert_eq!(
+            serde_json::to_value(WindowPage::Pair).expect("serialise"),
+            serde_json::json!("pair")
+        );
+        let message = parse_client_message(r#"{"proto":1,"kind":"window_visible","visible":true}"#)
+            .expect("window visibility parses");
+        assert_eq!(message.window_visible(), Some(true));
+        assert_eq!(message.as_command(), None);
+        assert_eq!(message.proto(), PROTO_VERSION);
+
+        let hidden = parse_client_message(r#"{"proto":1,"kind":"window_visible","visible":false}"#)
+            .expect("window visibility parses");
+        assert_eq!(hidden.window_visible(), Some(false));
     }
 }

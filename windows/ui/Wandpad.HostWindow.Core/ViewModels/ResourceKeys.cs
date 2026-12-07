@@ -38,24 +38,33 @@ public static class ResourceKeys
         "invalid_value" => "NoticeInvalidValue",
         "bad_request" => "NoticeBadRequest",
         "forbidden" => "NoticeForbidden",
+        "host_connecting" => "ConnectionHostConnectingMessage",
         "host_not_running" => "ConnectionHostNotRunningMessage",
         "host_stopped" => "ConnectionHostStoppedMessage",
+        "host_starting" => "ConnectionHostStartingMessage",
+        "host_start_failed" => "ConnectionStartFailedMessage",
         _ => null,
     };
 
     /// <summary>The header of the connection bar for a connection code.</summary>
     public static string ConnectionTitle(string? code) => code switch
     {
+        "host_connecting" => "ConnectionHostConnectingTitle",
         "host_not_running" => "ConnectionHostNotRunningTitle",
         "host_stopped" => "ConnectionHostStoppedTitle",
+        "host_starting" => "ConnectionHostStartingTitle",
+        "host_start_failed" => "ConnectionStartFailedTitle",
         _ => "ConnectionProtocolTitle",
     };
 
     /// <summary>The body of the connection bar; a refused Host supplies its own.</summary>
     public static string? ConnectionMessage(string? code) => code switch
     {
+        "host_connecting" => "ConnectionHostConnectingMessage",
         "host_not_running" => "ConnectionHostNotRunningMessage",
         "host_stopped" => "ConnectionHostStoppedMessage",
+        "host_starting" => "ConnectionHostStartingMessage",
+        "host_start_failed" => "ConnectionStartFailedMessage",
         _ => null,
     };
 

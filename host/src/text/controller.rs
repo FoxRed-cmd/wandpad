@@ -15,6 +15,8 @@
 //! worker falls back to layout keycodes. Keysyms and typed text are never
 //! logged.
 
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -204,6 +206,10 @@ impl Shared {
 pub struct TextController {
     shared: Arc<Shared>,
     requests: mpsc::UnboundedSender<Request>,
+    /// Counts window-initiated open requests so the IPC layer's wiring can be
+    /// tested without a desktop portal.
+    #[cfg(test)]
+    opened: Arc<AtomicUsize>,
 }
 
 impl TextController {
@@ -216,7 +222,12 @@ impl TextController {
         });
         shared.apply(event);
         let (requests, _receiver) = mpsc::unbounded_channel();
-        Self { shared, requests }
+        Self {
+            shared,
+            requests,
+            #[cfg(test)]
+            opened: Arc::new(AtomicUsize::new(0)),
+        }
     }
 
     /// A controller for a backend that has no portal (X11, Windows, fake).
@@ -298,6 +309,8 @@ impl TextController {
         let controller = Self {
             shared: Arc::clone(&shared),
             requests: requests.clone(),
+            #[cfg(test)]
+            opened: Arc::new(AtomicUsize::new(0)),
         };
         let actor = Actor {
             shared,
@@ -316,7 +329,15 @@ impl TextController {
     /// Ask to restore the stored grant, or to grant one when none is stored.
     /// This is called only by the Host window.
     pub fn request_open(&self) {
+        #[cfg(test)]
+        self.opened.fetch_add(1, Ordering::SeqCst);
         let _ = self.requests.send(Request::Open);
+    }
+
+    /// How many times the window asked to restore or grant full text.
+    #[cfg(test)]
+    pub(crate) fn open_count(&self) -> usize {
+        self.opened.load(Ordering::SeqCst)
     }
 
     /// The current state, for the window.

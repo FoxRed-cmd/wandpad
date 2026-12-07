@@ -154,6 +154,82 @@ public sealed class HostBridgeTests
     }
 
     [Fact]
+    public async Task Window_show_and_navigate_commands_reach_the_window()
+    {
+        await using var harness = BridgeHarness.Start();
+        await harness.ConnectAndSnapshotAsync();
+
+        harness.Transport.Push(Fixtures.Read("window_show.json"));
+        await Wait.UntilAsync(() => harness.Window.Shows.Count == 1);
+        Assert.True(harness.Window.Shows[0]);
+
+        // The takeover seam: raise without stealing focus.
+        harness.Transport.Push("""{"proto":1,"kind":"window_show","focus":false}""");
+        await Wait.UntilAsync(() => harness.Window.Shows.Count == 2);
+        Assert.False(harness.Window.Shows[1]);
+
+        harness.Transport.Push(Fixtures.Read("window_navigate.json"));
+        await Wait.UntilAsync(() => harness.Window.Navigations.Count == 1);
+        Assert.Equal("pair", harness.Window.Navigations[0]);
+    }
+
+    [Fact]
+    public async Task Window_visibility_is_written_as_a_protocol_line()
+    {
+        await using var harness = BridgeHarness.Start();
+        await harness.ConnectAndSnapshotAsync();
+
+        await harness.Bridge.ReportVisibilityAsync(true);
+
+        var line = Assert.Single(
+            harness.Transport.Written,
+            line => KindOf(line) == "window_visible");
+        using var document = System.Text.Json.JsonDocument.Parse(line);
+        Assert.True(document.RootElement.GetProperty("visible").GetBoolean());
+    }
+
+    [Fact]
+    public async Task A_set_is_sent_as_a_field_level_json_line()
+    {
+        await using var harness = BridgeHarness.Start();
+        await harness.ConnectAndSnapshotAsync();
+
+        Assert.True(await harness.Bridge.SetAsync("sensitivity", 1.5));
+
+        var line = harness.Transport.Written.Last(line => KindOf(line) == "set");
+        using var document = System.Text.Json.JsonDocument.Parse(line);
+        Assert.Equal("sensitivity", document.RootElement.GetProperty("field").GetString());
+        Assert.Equal(1.5, document.RootElement.GetProperty("value").GetDouble());
+    }
+
+    [Fact]
+    public async Task Text_open_is_sent_as_a_typed_command()
+    {
+        await using var harness = BridgeHarness.Start();
+        await harness.ConnectAndSnapshotAsync();
+
+        Assert.True(await harness.Bridge.TextOpenAsync());
+
+        Assert.Contains(harness.Transport.Written, line => KindOf(line) == "text_open");
+    }
+
+    [Fact]
+    public async Task A_rejected_set_is_surfaced_without_dropping_the_feed()
+    {
+        await using var harness = BridgeHarness.Start();
+        await harness.ConnectAndSnapshotAsync();
+
+        harness.Transport.Push(
+            """{"proto":1,"kind":"error","code":"invalid_value","message":"the port must be between 1 and 65535"}""");
+        await Wait.UntilAsync(() => harness.Status.State.CommandError?.Code == "invalid_value");
+
+        Assert.True(harness.Status.IsConnected, "a typo must not drop the connection");
+
+        harness.Transport.Push(Fixtures.WithRevision("session_changed.json", 20));
+        await Wait.UntilAsync(() => harness.Status.SessionSummary == "no active Session");
+    }
+
+    [Fact]
     public async Task Disconnect_is_sent_immediately_as_a_protocol_line()
     {
         await using var harness = BridgeHarness.Start();

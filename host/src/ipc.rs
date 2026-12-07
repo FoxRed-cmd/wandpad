@@ -51,6 +51,7 @@ pub use crate::ipc_protocol::*;
 pub use crate::live::HostHandles;
 use crate::live::LiveFeed;
 use crate::settings::ConfigField;
+use crate::window::WindowLease;
 
 /// How long a peer may take to send a line or read a reply.
 const IPC_TIMEOUT: Duration = Duration::from_millis(250);
@@ -83,12 +84,14 @@ fn set_timeouts(stream: &Stream) -> io::Result<()> {
 pub fn dispatch(command: Command, handles: &HostHandles) -> ServerMessage {
     let text = match command {
         Command::Show => {
-            handles.control().request_show();
+            // The manager wakes an in-process window (Linux) and otherwise
+            // focuses a connected window or starts one.
+            handles.window().request_show(true);
             "ok".to_owned()
         }
         Command::Status => handles.status().summary(),
         Command::Pair => {
-            handles.control().request_pair();
+            handles.window().request_page(WindowPage::Pair);
             "opening the Pair page".to_owned()
         }
         Command::Disconnect => {
@@ -99,6 +102,11 @@ pub fn dispatch(command: Command, handles: &HostHandles) -> ServerMessage {
             } else {
                 "no active Session".to_owned()
             }
+        }
+        Command::TextOpen => {
+            // The portal dialog belongs to the core; the window only asks.
+            handles.request_text_open();
+            "ok".to_owned()
         }
         Command::Quit => {
             // The headless core waits on this flag, so the reply is queued
@@ -314,6 +322,7 @@ fn serve_connection(stream: Stream, handles: &HostHandles, feed: &Arc<LiveFeed>)
     let live = Arc::new(AtomicBool::new(false));
     let writer_live = Arc::clone(&live);
     let deltas = feed.subscribe();
+    let window_commands = handles.window().subscribe_commands();
     let writer_feed = Arc::clone(feed);
     let writer = thread::Builder::new()
         .name("wandpad-ipc-writer".to_owned())
@@ -322,6 +331,7 @@ fn serve_connection(stream: Stream, handles: &HostHandles, feed: &Arc<LiveFeed>)
                 writer_stream,
                 reply_rx,
                 deltas,
+                window_commands,
                 writer_feed,
                 writer_live,
                 stop_rx,
@@ -331,6 +341,7 @@ fn serve_connection(stream: Stream, handles: &HostHandles, feed: &Arc<LiveFeed>)
     let mut stream = BufReader::new(stream);
     let mut hello_seen = false;
     let mut subscribed = false;
+    let mut window_lease: Option<WindowLease> = None;
 
     loop {
         let mut line = String::new();
@@ -437,6 +448,21 @@ fn serve_connection(stream: Stream, handles: &HostHandles, feed: &Arc<LiveFeed>)
             }
             live.store(true, Ordering::SeqCst);
             subscribed = true;
+            // From here on this connection counts as a window; the lease
+            // clears the visible flag if the process crashes or closes.
+            if window_lease.is_none() {
+                window_lease = Some(handles.window().connect());
+            }
+            continue;
+        }
+
+        if let Some(visible) = message.window_visible() {
+            // A window may report between `connected` and `subscribe`; track
+            // the connection either way so closing it clears the flag.
+            if window_lease.is_none() {
+                window_lease = Some(handles.window().connect());
+            }
+            handles.window().report_visible(visible);
             continue;
         }
 
@@ -472,6 +498,7 @@ fn serve_connection(stream: Stream, handles: &HostHandles, feed: &Arc<LiveFeed>)
         }
     }
 
+    drop(window_lease);
     let _ = stop_writer.send(true);
     drop(replies);
     if let Ok(writer) = writer {
@@ -483,6 +510,7 @@ fn writer_loop(
     mut stream: Stream,
     mut replies: mpsc::Receiver<ServerMessage>,
     mut deltas: broadcast::Receiver<ServerMessage>,
+    mut window_commands: broadcast::Receiver<ServerMessage>,
     feed: Arc<LiveFeed>,
     live: Arc<AtomicBool>,
     mut stop: watch::Receiver<bool>,
@@ -506,6 +534,24 @@ fn writer_loop(
                     }
                     if write_message(&mut stream, &message).is_err() {
                         break;
+                    }
+                }
+                message = window_commands.recv() => {
+                    // Window commands are addressed to live windows only.
+                    // They wait behind the snapshot like every other message.
+                    if !live.load(Ordering::SeqCst) || floor == u64::MAX {
+                        continue;
+                    }
+                    match message {
+                        Ok(message) => {
+                            if write_message(&mut stream, &message).is_err() {
+                                break;
+                            }
+                        }
+                        // A lagging window does not need a replay of old focus
+                        // requests; the next show command is fresh truth.
+                        Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Closed) => {}
                     }
                 }
                 message = deltas.recv() => {
@@ -680,6 +726,15 @@ impl Client {
                 format!("unexpected command reply: {other:?}"),
             ))),
         }
+    }
+
+    /// Report whether the window is shown and not minimized.
+    pub fn report_visible(&mut self, visible: bool) -> Result<(), ClientError> {
+        self.send(&ClientMessage::WindowVisible {
+            proto: PROTO_VERSION,
+            visible,
+        })?;
+        Ok(())
     }
 
     /// Read the next message; used by one-shot tests and the window bridge.
@@ -950,6 +1005,7 @@ mod tests {
         status: crate::status::StatusHandle,
         control: Arc<crate::single_instance::Control>,
         signals: tokio::sync::broadcast::Receiver<()>,
+        text: crate::text::TextController,
         name: String,
     }
 
@@ -959,9 +1015,26 @@ mod tests {
         status.set_listening(17321);
         let control = crate::single_instance::Control::new();
         let (disconnects, signals) = crate::net::DisconnectHandle::new();
+        let advertisement = crate::pairing::HostAdvertisement {
+            host: "127.0.0.1".to_owned(),
+            port: 17321,
+            fingerprint: String::new(),
+            name: "wandpad".to_owned(),
+        };
+        let text = crate::text::TextController::native(status.clone());
         let server = Server::start(
             &name,
-            HostHandles::new(status.clone(), Arc::clone(&control), disconnects),
+            HostHandles::with_core(
+                status.clone(),
+                Arc::clone(&control),
+                disconnects,
+                Arc::new(crate::pairing::PairingManager::in_memory(advertisement)),
+                Arc::new(crate::arbiter::Arbiter::new()),
+                crate::settings::ConfigHandle::memory(crate::config::Config::default()),
+                crate::autostart::AutostartHandle::noop(),
+                Some(text.clone()),
+                crate::input::Capabilities::ALL,
+            ),
         )
         .expect("start the local channel");
         Started {
@@ -969,6 +1042,7 @@ mod tests {
             status,
             control,
             signals,
+            text,
             name,
         }
     }
@@ -1216,6 +1290,20 @@ mod tests {
             started.control.take_quit_request(),
             "quit stops the headless core"
         );
+        drop(started.server);
+    }
+
+    #[test]
+    fn a_text_open_asks_the_full_text_controller_to_restore() {
+        let started = start();
+        let mut client = Client::connect(&started.name).expect("handshake");
+        assert_eq!(
+            client
+                .command(Command::TextOpen)
+                .expect("ask for full-text access"),
+            "ok"
+        );
+        wait_until(|| started.text.open_count() == 1);
         drop(started.server);
     }
 
