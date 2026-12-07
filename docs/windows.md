@@ -6,12 +6,23 @@ the Host runs in the user's session and listens on the LAN.
 
 ## Verification status
 
-The installer script, the Host build and the artifact upload are checked by CI.
-The manual acceptance criteria are still **pending**: no clean Windows 10/11 VM
-has yet run the installer, accepted the firewall prompt, paired a phone and
-controlled the PC. Treat the install, firewall and first-run steps below as the
-expected behaviour to verify, not as test results. A local `makensis` build on
-Linux is a packaging/toolchain smoke test only; it is not Windows evidence.
+The installer script, the Host build, the self-contained window publish and the
+artifact upload are checked by CI. The manual acceptance criteria on a clean OS
+are still **pending**: no clean Windows 10/11 VM has yet run the installer,
+accepted the firewall prompt, paired a phone and controlled the PC. Treat the
+install, firewall and first-run steps below as the expected behaviour to verify,
+not as test results. A local `makensis` build on Linux is a packaging/toolchain
+smoke test only; it is not Windows evidence.
+
+Locally (Windows 11 26100, .NET SDK 10.0.100, NSIS 3.11), the #32 checks that
+did run are: `makensis` builds the installer with both components, the archive
+contains `wandpad.exe` and `window\Wandpad.HostWindow.exe`, and a silent
+install / upgrade / uninstall into a temporary `/D` directory kept
+`config.toml`, `pairings.toml` and the certificate unchanged, replaced the
+window payload, removed a file from an older release, and failed with exit code
+2 when a binary was locked. A clean Windows 10 VM, a non-administrator account,
+a network-disabled first launch and the first-run antivirus scan remain manual
+checks.
 
 ## Release builds
 
@@ -22,6 +33,13 @@ and its version must equal the `wandpad` workspace version in `Cargo.toml`,
 otherwise CI fails before building. `VIProductVersion` and `VIFileVersion` use
 the numeric `MAJOR.MINOR.PATCH.0`, so prerelease tags still produce a valid
 installer.
+
+A tag build has no manual steps: it builds the Rust core (`cargo build
+--release -p wandpad`), publishes the WinUI window self-contained
+(`windows/ui/scripts/publish.ps1`), installs NSIS, runs `makensis` with
+`/DSRCDIR` and `/DWINDOWDIR`, verifies the artifact
+(`packaging/windows/Test-Packaging.ps1`) and uploads
+`Wandpad-<version>-setup.exe`. CI runs the same jobs on every pull request.
 
 ## Install
 
@@ -36,10 +54,19 @@ The installer is per-user:
 
 | Item | Location |
 | --- | --- |
-| Program | `%LOCALAPPDATA%\Programs\Wandpad\wandpad.exe` |
+| Core (`wandpad.exe`) | `%LOCALAPPDATA%\Programs\Wandpad\wandpad.exe` |
+| Window payload | `%LOCALAPPDATA%\Programs\Wandpad\window\` |
 | Uninstaller | `%LOCALAPPDATA%\Programs\Wandpad\uninstall.exe` |
 | Start Menu shortcut | `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Wandpad\Wandpad.lnk` |
 | Settings, Pairings, certificate | `%APPDATA%\Wandpad\` |
+
+The window is a self-contained WinUI 3 publish: its own `Wandpad.HostWindow.exe`,
+the .NET runtime and the Windows App SDK all live in `window\`, so there is no
+prerequisite and no download at install time. `wandpad.exe` finds it there
+(and still prefers a flat `Wandpad.HostWindow.exe` beside the core, which is
+what a development publish uses); a window started on its own walks up one
+directory to find the core. The two executables are never mixed into the
+install root, so uninstall can remove exactly the payload folder.
 
 `%LOCALAPPDATA%\Programs` is the conventional per-user program directory: it
 keeps executables under the user profile, separate from the configuration in
@@ -59,19 +86,27 @@ Settings checkbox applies the change immediately.
 the installer leaves the user's autostart, start-minimized, port and layout
 choices alone. If that config still has a Run value, the installer rewrites it
 to the new install directory; if autostart is off, the value stays absent. The
-Host reconciles the Run value from the config at the next start.
+Host reconciles the Run value from the config at the next start. An upgrade
+replaces the whole `window\` payload, so no file from the previous release
+survives; the config, saved Pairings and certificate are untouched.
 
 A silent install or upgrade (`setup.exe /S`) has no one to answer the
-running-Host prompt, so it stops `wandpad.exe` with `taskkill` before replacing
-it and exits non-zero if the binary is still locked.
+running-Host prompt, so it stops `wandpad.exe` and `Wandpad.HostWindow.exe` with
+`taskkill` before replacing them and exits with code 2 if either binary is still
+locked. A silent uninstall (`uninstall.exe /S`) does the same for the two
+processes and aborts with exit code 2 if a binary is locked. The quiet
+uninstaller runs from a copy in `%TEMP%` by default, so the launch returns
+before that work finishes; run `uninstall.exe /S _?=<install dir>` to observe
+the uninstaller's own exit code (for example in a script).
 
 ## First run, Pairing and the firewall
 
 A fresh install does not turn on "start minimized", so the first launch
-(including **Start Wandpad now** on the finish page) shows the Host window.
-Click the Wandpad tray icon to hide or show it. A login launch uses
-`--minimized` and therefore starts in the notification area. Starting Wandpad
-again from the Start Menu also asks the running Host to show its window.
+(including **Start Wandpad now** on the finish page) shows the Host window. The
+core starts the window from the installed `window\` payload; no extra step is
+needed. Click the Wandpad tray icon to hide or show the window. A login launch
+uses `--minimized` and therefore starts in the notification area. Starting
+Wandpad again from the Start Menu also asks the running Host to show its window.
 
 Pairing and control on a clean VM are **manual checks, still pending**. The
 expected flow: in the Host window use **Pair** to show the QR and six-digit
@@ -95,8 +130,8 @@ port shown in its window.
 ## Host window (WinUI 3) checks
 
 The native Host window lives in `windows/ui/` and is built separately from the
-Rust core. It is unpackaged and self-contained, so it needs no installer and no
-prerequisites to try:
+Rust core. The installer carries the published folder; for development it can
+also be run without installing anything:
 
 ```powershell
 dotnet build windows/ui/Wandpad.HostWindow/Wandpad.HostWindow.csproj -warnaserror
@@ -107,11 +142,12 @@ pwsh -File windows/ui/scripts/run-published.ps1
 
 The window connects to the running Host core over the per-user local channel.
 Start `wandpad.exe` first; if it is not running, the window says **Host not
-running** and offers to close. The packaging tickets still have to carry and
-launch the window from the installer, so a release install does not start it
-yet.
+running** and offers to close. A release install starts the window from the
+installed payload; `WANDPAD_CORE_EXE` and `WANDPAD_WINDOW_EXE` are test-only
+overrides for pointing the halves at each other during development.
 
-Status page checks on a real desktop (ticket #27):
+Host window checks on a real desktop (tickets #27, #29, #30, #31 and the
+installer ticket #32):
 
 - The listener row shows the port the Host is actually bound to, and says
   **Listening** only while it is.
@@ -130,6 +166,9 @@ Status page checks on a real desktop (ticket #27):
 - **Disconnect** in the footer ends the active Session immediately, with no
   confirmation. **About** opens a dialog. **Quit** stops the Host and closes
   the window.
+- **Revoke** on the Clients page queues its confirmation in the same dialog
+  lane as pairing and takeover consent. A consent arriving while it is open
+  waits behind it instead of stacking a second modal in the same XamlRoot.
 - Closing the window (or killing its process) leaves `wandpad.exe`, the tray
   and the phone Session alive. Reopening reconnects.
 
@@ -206,13 +245,53 @@ The uninstaller removes:
 - the HKCU Run value, the two per-user keys and the AppUserModelID registration,
 - the Start Menu folder and, only when this installer created it, the desktop
   shortcut,
-- `%LOCALAPPDATA%\Programs\Wandpad` and the uninstaller.
+- `window\` (the whole self-contained window payload), `wandpad.exe`,
+  `wandpad.ico`, `set-aumid.ps1` and the uninstaller.
 
 It asks whether to delete `%APPDATA%\Wandpad` as well. The default is **No**:
 settings, saved Pairings and the Host certificate stay for a future reinstall.
 A silent uninstall (`uninstall.exe /S`) also keeps them. Choose **Yes** for a
 complete wipe; the Host then generates a new identity and the phone must pair
 again.
+
+If the Host or its window is running, the uninstaller asks you to quit it;
+silent mode stops both with `taskkill` and aborts with exit code 2 if a binary
+is still locked. The quiet uninstaller copies itself to `%TEMP%` by default, so
+a script that needs the result should call
+`uninstall.exe /S _?=<install dir>` (see above).
+
+## Installer size and packaging checks
+
+Measured on Windows 11 26100, NSIS 3.11, Release publish after #32:
+
+| Component | Size |
+| --- | --- |
+| Window publish (`window\`) | 455 files, **217.0 MB** uncompressed |
+| Installer | **54.3 MB** compressed with solid LZMA |
+
+The installer grows with the Windows App SDK and .NET payload; that is the
+self-contained, unpackaged cost from ADR-0007, not a regression. CI prints the
+payload and installer sizes on every run.
+
+`packaging/windows/Test-Packaging.ps1` is the packaging gate. It checks the NSIS
+script and `set-aumid.ps1` (per-user install, both executables and the window
+payload, the core as shortcut target and AUMID owner, the exact Run value, both
+processes stopped on install and uninstall, the locked-binary abort, uninstall
+coverage and the Pairings question), checks that the publish folder is
+self-contained, and, given `-InstallerPath`, lists the built installer with
+7-Zip to prove both executables and `coreclr.dll` are inside:
+
+```powershell
+cargo build --release -p wandpad
+pwsh -File windows/ui/scripts/publish.ps1
+cd packaging/windows
+makensis /DVERSION=0.1.0 /DVI_VERSION=0.1.0.0 wandpad.nsi
+pwsh -File Test-Packaging.ps1 -InstallerPath .\Wandpad-0.1.0-setup.exe
+```
+
+CI (`ci.yml`, job `Windows installer`) and the tag workflow
+(`release-windows.yml`) run the same sequence, so a packaging break fails a pull
+request instead of a release.
 
 ## Known Windows limitations
 

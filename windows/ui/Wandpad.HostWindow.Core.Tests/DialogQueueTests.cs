@@ -229,6 +229,63 @@ public sealed class DialogQueueTests
         Assert.Null(coordinator.Queue.Current);
     }
 
+    private static PairingView SavedPairing(string id = "pair-1", string name = "Phone A") =>
+        new(id, name, ["mouse", "keyboard"], Connected: true);
+
+    [Fact]
+    public void A_consent_arriving_while_a_revoke_is_queued_waits_and_is_not_lost()
+    {
+        var coordinator = new DialogCoordinator();
+        Assert.True(coordinator.RequestRevoke(SavedPairing()));
+
+        // A pairing request arrives while the revoke confirmation is open. It
+        // must enter the same lane behind it, not stack a second ContentDialog
+        // in the same XamlRoot and not be dropped.
+        coordinator.ApplyState(StateWithPending("request-1"));
+
+        Assert.Equal(DialogKind.RevokeConfirm, coordinator.Queue.Dequeue()!.Kind);
+        Assert.Equal("revoke:pair-1", coordinator.Queue.Current!.Key);
+        Assert.Single(coordinator.Queue.Pending);
+        Assert.Equal("pairing:request-1", coordinator.Queue.Pending[0].Key);
+
+        Assert.True(coordinator.Queue.Complete("revoke:pair-1"));
+        var consent = coordinator.Queue.Dequeue();
+        Assert.NotNull(consent);
+        Assert.Equal(DialogKind.PairingConsent, consent!.Kind);
+        Assert.Equal("request-1", consent.Pairing!.Id);
+    }
+
+    [Fact]
+    public void A_revoke_cannot_stack_on_itself()
+    {
+        var coordinator = new DialogCoordinator();
+
+        Assert.True(coordinator.RequestRevoke(SavedPairing()));
+        Assert.False(coordinator.RequestRevoke(SavedPairing()));
+        Assert.Single(coordinator.Queue.Pending);
+    }
+
+    [Fact]
+    public void A_revoke_for_a_pairing_that_is_gone_is_removed_from_the_lane()
+    {
+        var coordinator = new DialogCoordinator();
+        coordinator.ApplyState(SnapshotState());
+        coordinator.Queue.Dequeue();
+        coordinator.Queue.Complete("pairing:request-1");
+        coordinator.Queue.Dequeue();
+        coordinator.Queue.Complete("takeover:takeover-1");
+        Assert.True(coordinator.RequestRevoke(SavedPairing()));
+        coordinator.Queue.Dequeue();
+
+        var cleared = SnapshotState();
+        Assert.True(cleared.Apply(HostMessageParser.Parse(
+            """{"proto":1,"kind":"pairings_changed","revision":23,"pairings":[]}""")));
+        coordinator.ApplyState(cleared);
+
+        Assert.Null(coordinator.Queue.Current);
+        Assert.DoesNotContain(coordinator.Queue.Pending, request => request.Kind == DialogKind.RevokeConfirm);
+    }
+
     private static HostState SnapshotState()
     {
         var state = new HostState();

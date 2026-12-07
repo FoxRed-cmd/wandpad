@@ -4,7 +4,8 @@
 //! `wandpad pair` all ask this module for the window. When a live window is
 //! connected it gets a typed `window_show` (and possibly `window_navigate`)
 //! message over the local channel. When no window is connected the module
-//! starts the sibling `Wandpad.HostWindow.exe` with `--page <page>`.
+//! starts the sibling `Wandpad.HostWindow.exe` (or the installer's
+//! `window\Wandpad.HostWindow.exe` payload) with `--page <page>`.
 //!
 //! Nothing here starts a window at core startup by itself; [`crate::cli`]
 //! decides that a normal (not `--minimized`) launch should show one. A window
@@ -37,6 +38,13 @@ use crate::status::StatusHandle;
 
 /// The window executable shipped beside the core.
 pub const WINDOW_EXE_NAME: &str = "Wandpad.HostWindow.exe";
+
+/// The subdirectory of the install directory that carries the window payload.
+///
+/// The installer keeps the several hundred self-contained .NET and Windows App
+/// SDK files in their own folder so an uninstall can delete exactly what it
+/// owns. A development or flat layout beside the core is still found first.
+pub const WINDOW_SUBDIR: &str = "window";
 
 /// Test-only override of the window executable path.
 pub const TEST_WINDOW_EXE_ENV: &str = "WANDPAD_WINDOW_EXE";
@@ -251,7 +259,8 @@ pub struct ProcessLauncher {
 }
 
 impl ProcessLauncher {
-    /// Resolve the window beside this process's own executable.
+    /// Resolve the window beside this process's own executable, or in the
+    /// installer's payload folder.
     pub fn for_current_core() -> io::Result<Self> {
         let core = std::env::current_exe()?;
         let window_exe =
@@ -297,7 +306,12 @@ impl WindowLauncher for ProcessLauncher {
 }
 
 /// Resolve the window executable: the test override, otherwise a sibling of
-/// the core executable named [`WINDOW_EXE_NAME`].
+/// the core executable named [`WINDOW_EXE_NAME`], otherwise the same name in
+/// the installer's [`WINDOW_SUBDIR`] payload folder.
+///
+/// A flat layout is preferred so a developer's publish folder beside the core
+/// keeps working; the packaged layout is the installer's. When neither exists
+/// the sibling path is returned, so a failure message names the usual place.
 pub fn resolve_window_executable(
     override_path: Option<OsString>,
     core_exe: &Path,
@@ -311,7 +325,15 @@ pub fn resolve_window_executable(
             "the Host executable has no parent directory",
         )
     })?;
-    Ok(directory.join(WINDOW_EXE_NAME))
+    let sibling = directory.join(WINDOW_EXE_NAME);
+    if sibling.is_file() {
+        return Ok(sibling);
+    }
+    let packaged = directory.join(WINDOW_SUBDIR).join(WINDOW_EXE_NAME);
+    if packaged.is_file() {
+        return Ok(packaged);
+    }
+    Ok(sibling)
 }
 
 struct ProcessWindow {
@@ -606,6 +628,63 @@ mod tests {
         assert_eq!(
             resolve_window_executable(Some(OsString::new()), core).expect("empty override"),
             PathBuf::from(r"C:\Program Files\Wandpad\Wandpad.HostWindow.exe")
+        );
+    }
+
+    /// A throwaway directory holding either the flat or the packaged layout.
+    struct InstallDir(PathBuf);
+
+    impl InstallDir {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "wandpad-window-resolve-{}-{name}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create the temporary install directory");
+            Self(path)
+        }
+
+        fn core(&self) -> PathBuf {
+            let exe = self.0.join("wandpad.exe");
+            std::fs::write(&exe, b"core").expect("write the core stub");
+            exe
+        }
+
+        fn window(&self, directory: &Path) -> PathBuf {
+            std::fs::create_dir_all(directory).expect("create the window directory");
+            let exe = directory.join(WINDOW_EXE_NAME);
+            std::fs::write(&exe, b"window").expect("write the window stub");
+            exe
+        }
+    }
+
+    impl Drop for InstallDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn the_installer_payload_is_found_in_its_subdirectory() {
+        let install = InstallDir::new("packaged");
+        let window = install.window(&install.0.join(WINDOW_SUBDIR));
+
+        assert_eq!(
+            resolve_window_executable(None, &install.core()).expect("resolve the payload"),
+            window
+        );
+    }
+
+    #[test]
+    fn a_flat_window_beside_the_core_wins_over_the_payload_subdirectory() {
+        let install = InstallDir::new("flat");
+        let sibling = install.window(&install.0);
+        install.window(&install.0.join(WINDOW_SUBDIR));
+
+        assert_eq!(
+            resolve_window_executable(None, &install.core()).expect("resolve the sibling"),
+            sibling
         );
     }
 

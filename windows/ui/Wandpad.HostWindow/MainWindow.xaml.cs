@@ -319,6 +319,7 @@ public sealed partial class MainWindow : Window, IWindowCommandSink
     {
         DialogKind.PairingConsent => CreatePairingDialog(request.Pairing!),
         DialogKind.TakeoverConsent => CreateTakeoverDialog(request.Takeover!),
+        DialogKind.RevokeConfirm => CreateRevokeDialog(request.Revoke!),
         DialogKind.About => CreateAboutDialog(),
         _ => null,
     };
@@ -419,7 +420,58 @@ public sealed partial class MainWindow : Window, IWindowCommandSink
                     await _takeovers.DenyAsync(takeover.Id);
                 }
                 break;
+
+            case DialogKind.RevokeConfirm when request.Revoke is { } pairing:
+                if (result == ContentDialogResult.Primary)
+                {
+                    // The view model keeps the two-step command; the lane only
+                    // owns the confirmation. If the Pairing is already gone, no
+                    // command is sent.
+                    if (App.Clients.RequestRevoke(pairing.Id))
+                    {
+                        await App.Clients.ConfirmRevokeAsync();
+                    }
+                }
+                else
+                {
+                    App.Clients.CancelRevoke();
+                }
+                break;
         }
+    }
+
+    /// <summary>
+    /// Revoke's confirmation shares the shell's one dialog lane with pairing
+    /// and takeover consent, so a consent arriving while it is open waits
+    /// instead of opening a second ContentDialog in the same XamlRoot.
+    /// </summary>
+    private ContentDialog CreateRevokeDialog(PairingView pairing)
+    {
+        var content = new StackPanel { Spacing = 8 };
+        content.Children.Add(new TextBlock
+        {
+            Text = ResourceText.Format("ClientsRevokeBody", pairing.Name),
+            TextWrapping = TextWrapping.Wrap,
+        });
+        if (pairing.Connected)
+        {
+            content.Children.Add(new TextBlock
+            {
+                Text = ResourceText.Get("ClientsRevokeConnected"),
+                TextWrapping = TextWrapping.Wrap,
+                Foreground = SecondaryTextBrush(),
+            });
+        }
+
+        return new ContentDialog
+        {
+            XamlRoot = RootGrid.XamlRoot,
+            Title = ResourceText.Format("ClientsRevokeTitle", pairing.Name),
+            Content = content,
+            PrimaryButtonText = ResourceText.Get("ClientsRevokeConfirm"),
+            CloseButtonText = ResourceText.Get("ClientsRevokeCancel"),
+            DefaultButton = ContentDialogButton.Close,
+        };
     }
 
     private ContentDialog CreateAboutDialog()

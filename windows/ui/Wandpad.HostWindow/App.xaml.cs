@@ -39,7 +39,7 @@ public partial class App : Application
     /// <summary>The Clients page projection: saved Pairings and revoke confirmation.</summary>
     public ClientsViewModel Clients { get; } = new();
 
-    /// <summary>The shell's one dialog lane, shared by pairing, takeover and About.</summary>
+    /// <summary>The shell's one dialog lane, shared by pairing, takeover, revoke and About.</summary>
     public DialogCoordinator Dialogs { get; } = new();
 
     /// <summary>The startup state machine that connects or starts the core.</summary>

@@ -1,9 +1,10 @@
 ; Wandpad per-user installer for Windows 10/11.
 ;
-; Build after `cargo build --release`. Run makensis from this directory (or
-; pass this script by absolute path: NSIS resolves relative file references
-; against the script's directory, not the caller's):
+; Build after `cargo build --release` and window publish. Run makensis from this
+; directory (or pass this script by absolute path: NSIS resolves relative file
+; references against the script's directory, not the caller's):
 ;
+;   pwsh -File windows/ui/scripts/publish.ps1
 ;   cd packaging/windows
 ;   makensis /DVERSION=0.1.0 /DVI_VERSION=0.1.0.0 wandpad.nsi
 ;
@@ -12,23 +13,28 @@
 ; VIFileVersion require; it defaults to "${VERSION}.0", so a prerelease local
 ; build must pass it explicitly. CI derives it from the workspace version.
 ;
-; CI passes /DSRCDIR (an absolute path to the release directory), because its
-; target directory is not the repository's default. See docs/windows.md for
-; the behaviour this script implements.
+; CI passes /DSRCDIR (an absolute path to the release directory) and
+; /DWINDOWDIR (an absolute path to the self-contained window publish folder),
+; because its target directory is not the repository's default. See
+; docs/windows.md for the behaviour this script implements.
 ;
 ; Design rules that the Host depends on:
 ;   * RequestExecutionLevel user: the installer must work without admin.
 ;   * Install under %LOCALAPPDATA%\Programs\Wandpad.
 ;   * The HKCU Run value must be exactly `"<exe>" --minimized`, the format
 ;     host/src/autostart.rs::windows_run_value writes.
-;   * The Start Menu shortcut must carry AppUserModelID dev.wandpad.Host,
-;     because host/src/notify.rs uses that id for toasts.
+;   * The Start Menu shortcut must carry AppUserModelID dev.wandpad.Host and
+;     point at the core, because host/src/notify.rs uses that id for toasts.
+;   * The window payload lives in $INSTDIR\window. host/src/window.rs looks
+;     beside the core first and then in that folder, and the window's
+;     CoreExecutable walks up one directory to find wandpad.exe.
 ;   * A fresh install seeds config.toml with autostart = true only; serde
 ;     fills every other field from Config::default(). The Run value still
 ;     passes --minimized, so login autostart is hidden even though the saved
 ;     start_minimized default is false. An existing config is never
 ;     overwritten, so a user's choices survive upgrades.
-;   * Silent install and uninstall stop a running Host instead of prompting.
+;   * Silent install and uninstall stop a running core and window instead of
+;     prompting, and abort with a non-zero exit code if either stays locked.
 
 Unicode true
 SetCompressor /SOLID lzma
@@ -58,8 +64,21 @@ RequestExecutionLevel user
   !define SRCDIR "${PACKAGING}../../target/release"
 !endif
 
+; The self-contained window publish folder. Default matches a local
+; `windows/ui/scripts/publish.ps1` run; CI passes an absolute /DWINDOWDIR.
+!ifndef WINDOWDIR
+  !define WINDOWDIR "${PACKAGING}../../windows/ui/artifacts/publish/win-x64"
+!endif
+
+!if /FileExists "${WINDOWDIR}\Wandpad.HostWindow.exe"
+!else
+  !error "No Host window payload at ${WINDOWDIR}. Run windows/ui/scripts/publish.ps1 or pass /DWINDOWDIR=<publish dir>."
+!endif
+
 !define APP_NAME "Wandpad"
 !define APP_EXE "wandpad.exe"
+!define WINDOW_EXE "Wandpad.HostWindow.exe"
+!define WINDOW_SUBDIR "window"
 !define APP_ID "dev.wandpad.Host"
 !define RUN_KEY "Software\Microsoft\Windows\CurrentVersion\Run"
 !define RUN_VALUE "Wandpad"
@@ -113,26 +132,28 @@ VIAddVersionKey "LegalCopyright" "MIT licensed"
   ${EndIf}
 !macroend
 
-; Set $0 to "running" when the Host holds its executable open. Interactive
+; Set $0 to "running" when the process holds its executable open. Interactive
 ; mode asks the user to quit it; silent mode stops it with taskkill because
 ; nobody can answer a prompt, and aborts with a non-zero exit code if it
-; still cannot replace the binary. The uninstaller needs its own copy of the
-; function, hence the prefix.
-!macro DefineCheckHostRunning prefix
-Function ${prefix}CheckHostRunning
+; still cannot replace the binary. The core and the window each get a
+; function, and the uninstaller needs its own copies, hence the prefix.
+;
+; `relativePath` is inside $INSTDIR and `imageName` is what taskkill /IM takes.
+!macro DefineCheckRunning functionName relativePath imageName
+Function ${functionName}
   StrCpy $0 ""
-  IfFileExists "$INSTDIR\${APP_EXE}" 0 done
+  IfFileExists "$INSTDIR\${relativePath}" 0 done
   ClearErrors
-  FileOpen $1 "$INSTDIR\${APP_EXE}" a
+  FileOpen $1 "$INSTDIR\${relativePath}" a
   IfErrors 0 writable
   ${If} ${Silent}
-    DetailPrint "Stopping the running Wandpad Host"
-    nsExec::ExecToStack '"$SYSDIR\taskkill.exe" /F /IM "${APP_EXE}"'
+    DetailPrint "Stopping the running ${imageName}"
+    nsExec::ExecToStack '"$SYSDIR\taskkill.exe" /F /IM "${imageName}"'
     Pop $2
     Pop $3
     Sleep 750
     ClearErrors
-    FileOpen $1 "$INSTDIR\${APP_EXE}" a
+    FileOpen $1 "$INSTDIR\${relativePath}" a
     IfErrors 0 writable
     SetErrorLevel 2
     Abort
@@ -145,15 +166,22 @@ done:
 FunctionEnd
 !macroend
 
-!insertmacro DefineCheckHostRunning ""
-!insertmacro DefineCheckHostRunning "un."
+!insertmacro DefineCheckRunning CheckHostRunning "${APP_EXE}" "${APP_EXE}"
+!insertmacro DefineCheckRunning CheckWindowRunning "${WINDOW_SUBDIR}\${WINDOW_EXE}" "${WINDOW_EXE}"
+!insertmacro DefineCheckRunning un.CheckHostRunning "${APP_EXE}" "${APP_EXE}"
+!insertmacro DefineCheckRunning un.CheckWindowRunning "${WINDOW_SUBDIR}\${WINDOW_EXE}" "${WINDOW_EXE}"
 
-; Both initialisers share this guard; only the message and the function prefix
-; differ. Silent mode returns here with nothing to prompt about because
-; CheckHostRunning either stopped the Host or aborted.
-!macro HostRunningGuard checkFunction message
+; The install and uninstall initialisers share this guard. Inside the installer
+; it ends the script; the uninstaller keeps the app installed. Silent mode
+; returns here with nothing to prompt about because a check either stopped its
+; process or aborted.
+!macro HostRunningGuard hostFunction windowFunction message
   SetShellVarContext current
-  Call ${checkFunction}
+  StrCpy $0 ""
+  Call ${hostFunction}
+  ${If} $0 != "running"
+    Call ${windowFunction}
+  ${EndIf}
   ${If} $0 == "running"
     MessageBox MB_OKCANCEL|MB_ICONEXCLAMATION "${message}" /SD IDOK IDOK +2
     Abort
@@ -161,16 +189,26 @@ FunctionEnd
 !macroend
 
 Function .onInit
-  !insertmacro HostRunningGuard CheckHostRunning "Wandpad is running. Quit it from the tray, then click OK to continue, or Cancel to abort the installation."
+  !insertmacro HostRunningGuard CheckHostRunning CheckWindowRunning "Wandpad or its window is running. Quit it from the tray, then click OK to continue, or Cancel to abort the installation."
 FunctionEnd
 
-Section "Wandpad Host" SEC_APP
+Section "Wandpad Host and window" SEC_APP
   SectionIn RO
 
   SetOutPath "$INSTDIR"
   File "${SRCDIR}\${APP_EXE}"
   File "${PACKAGING}wandpad.ico"
   File "${PACKAGING}set-aumid.ps1"
+
+  ; Replace the window payload on every install and upgrade. A plain File /r
+  ; copy would leave files an older release no longer ships, and the window
+  ; would run against a mixed payload. host/src/window.rs looks beside the
+  ; core first and then in this folder; the window's CoreExecutable walks up
+  ; one directory to find wandpad.exe.
+  RMDir /r "$INSTDIR\${WINDOW_SUBDIR}"
+  SetOutPath "$INSTDIR\${WINDOW_SUBDIR}"
+  File /r "${WINDOWDIR}\*.*"
+  SetOutPath "$INSTDIR"
 
   ; First install only: seed autostart and nothing else. serde's defaults fill
   ; port, sensitivity, host_layout and start_minimized, so these values stay
@@ -226,7 +264,7 @@ Section "Desktop shortcut" SEC_DESKTOP
   WriteRegStr HKCU "${APP_KEY}" "DesktopShortcut" "1"
 SectionEnd
 
-LangString DESC_SEC_APP ${LANG_ENGLISH} "The Wandpad Host, Start Menu shortcut and login autostart. Required."
+LangString DESC_SEC_APP ${LANG_ENGLISH} "The Wandpad Host and its window, Start Menu shortcut and login autostart. Required."
 LangString DESC_SEC_DESKTOP ${LANG_ENGLISH} "Add a Wandpad shortcut to the desktop."
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
@@ -235,7 +273,7 @@ LangString DESC_SEC_DESKTOP ${LANG_ENGLISH} "Add a Wandpad shortcut to the deskt
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
 
 Function un.onInit
-  !insertmacro HostRunningGuard un.CheckHostRunning "Wandpad is running. Quit it from the tray, then click OK to continue, or Cancel to keep it installed."
+  !insertmacro HostRunningGuard un.CheckHostRunning un.CheckWindowRunning "Wandpad or its window is running. Quit it from the tray, then click OK to continue, or Cancel to keep it installed."
 FunctionEnd
 
 Section "Uninstall"
@@ -258,6 +296,10 @@ Section "Uninstall"
   Delete "$INSTDIR\wandpad.ico"
   Delete "$INSTDIR\set-aumid.ps1"
   Delete "$INSTDIR\uninstall.exe"
+  ; The window payload is installer-owned as a whole; remove the folder that
+  ; holds the self-contained .NET and Windows App SDK files, never the whole
+  ; install directory, so a customised InstallDir keeps unrelated files.
+  RMDir /r "$INSTDIR\${WINDOW_SUBDIR}"
   RMDir "$INSTDIR"
 
   ; User data is settings, saved Pairings and the Host certificate. Keep it

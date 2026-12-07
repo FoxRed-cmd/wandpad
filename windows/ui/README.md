@@ -13,7 +13,8 @@ a second launch and `wandpad pair` start or focus the window, and a window
 opened on its own starts the core. Ticket #29 adds the Pair page and the modal
 Pairing consent dialog. Ticket #30 adds takeover consent - raised without
 stealing focus when the window is closed - and the Clients page with confirmed
-revoke.
+revoke. Ticket #32 makes the per-user NSIS installer carry this publish and
+makes the release workflow produce it from a tag.
 
 ## Layout
 
@@ -95,9 +96,12 @@ The tests cover the bridge and view models, not rendering:
 - a denial keeps its stable reason code plus the sentence the phone received,
   and an unknown code falls back to the core's text;
 - the QR geometry has a four-module quiet zone and stays inside its bounds;
-- the dialog lane deduplicates, serialises About, Pairing consent and Takeover
-  consent, removes a request that disappeared, and never stacks a takeover
-  behind another dialog;
+- the dialog lane deduplicates, serialises About, Pairing consent, Takeover
+  consent and the Clients Revoke confirmation, removes a request that
+  disappeared, and never stacks a takeover behind another dialog;
+- a revoke confirmation already queued keeps a pairing consent that arrives
+  behind it waiting in the same lane, neither lost nor stacked, and a revoke
+  for a Pairing that vanished from core state is dropped;
 - a pending takeover is queued from core state regardless of the page, and its
   Allow/Deny commands carry the request id;
 - the Clients projection follows `pairings` from the snapshot and
@@ -153,6 +157,68 @@ also open a window) and retries the channel for up to ten seconds. On failure
 the Status page names the executable path it expected and offers Start Host and
 Close.
 Set `WANDPAD_CORE_EXE` to point a development window at a core elsewhere.
+
+## Installer and release (#32)
+
+The per-user NSIS installer carries both halves. It installs:
+
+```
+%LOCALAPPDATA%\Programs\Wandpad\
+  wandpad.exe
+  wandpad.ico
+  set-aumid.ps1
+  uninstall.exe
+  window\                     <- this publish folder, self-contained
+    Wandpad.HostWindow.exe
+    ...
+```
+
+The window lives in `window\` so the installer owns exactly one folder it can
+replace on upgrade and remove on uninstall. `host/src/window.rs` prefers a flat
+`Wandpad.HostWindow.exe` beside the core (a development publish) and otherwise
+uses `window\Wandpad.HostWindow.exe`; `CoreExecutable.Resolve` in this library
+checks its own directory and then the parent install directory for
+`wandpad.exe`. Both layouts work; only the installed one uses the subfolder.
+
+Everything that gives Wandpad its identity stays on the core:
+
+- the Start Menu shortcut points at `wandpad.exe` and carries
+  `System.AppUserModel.ID = dev.wandpad.Host`;
+- `HKCU\...\Run\Wandpad` is exactly `"<install dir>\wandpad.exe" --minimized`,
+  so login starts the core and tray with no window process;
+- toasts and the tray keep working while the window is closed or crashed.
+
+An upgrade removes the old `window\` folder before copying the new publish, so
+no stale DLL survives; `config.toml`, `pairings.toml` and the certificate are
+never touched. Silent install and upgrade stop both processes with `taskkill`
+and exit 2 if a binary stays locked.
+
+Build the installer locally (NSIS 3.11; the publish above must exist):
+
+```powershell
+cargo build --release -p wandpad
+pwsh -File windows/ui/scripts/publish.ps1
+cd packaging/windows
+makensis /DVERSION=0.1.0 /DVI_VERSION=0.1.0.0 wandpad.nsi
+pwsh -File Test-Packaging.ps1 -InstallerPath .\Wandpad-0.1.0-setup.exe
+```
+
+`Test-Packaging.ps1` checks the script, the payload and the built archive
+(both executables, `coreclr.dll`, the AUMID helper, the window subfolder) and
+prints both sizes. CI runs it in a dedicated `Windows installer` job; the tag
+workflow publishes the window, builds the installer, verifies it and uploads
+`Wandpad-<version>-setup.exe` with no manual step. Rust CI still has no UI
+toolkit.
+
+Verified locally on Windows 11 26100: makensis builds the installer (54.3 MB
+from a 217.0 MB payload), the archive contains both executables and the .NET
+runtime, and an isolated silent install / upgrade / uninstall kept config,
+Pairings and certificate, replaced the payload, removed an older file and
+failed with exit 2 on a locked binary. Still pending a clean-VM / offline check:
+Windows 10 22H2, a non-administrator account, network disabled for the first
+launch, and the first-run antivirus scan. Uninstalling a locked binary: the
+quiet `uninstall.exe /S` launcher returns before the copied uninstaller runs,
+so use `uninstall.exe /S _?=<install dir>` to observe its exit code.
 
 ## The local channel
 
@@ -228,14 +294,17 @@ mixed-scaling monitors), Windows 10 compatibility ID, and
 ## Measured payload
 
 - Windows 11 Enterprise LTSC 24H2, build 26100, x64.
-- Release publish with the settings above, after #27.
-- **454 files, 216.4 MB** (the core DLL and the app PRI add about 2.5 MB of
+- Release publish with the settings above, after #32.
+- **455 files, 217.0 MB** (the core DLL and the app PRI add about 2.5 MB of
   resources; the size moves slightly with the Windows App SDK payload).
-- The NSIS installer compresses this payload; measure the compressed installer
-  when packaging lands.
+- The per-user NSIS installer compresses this payload to **54.3 MB**
+  (`Wandpad-0.1.0-setup.exe`, NSIS 3.11, `SetCompressor /SOLID lzma`).
+- Diagnostic `.pdb` files are part of the publish and therefore of the
+  installer; they cost a few MB compressed and make a crash report usable.
 
 The original #24 measurement was 452 files and 216 MiB; the difference is the
-core assembly and the compiled string table, not a new runtime.
+core assembly and the compiled string table, not a new runtime. The installer
+size is recorded per release by `Test-Packaging.ps1` in CI.
 
 ## Automated checks on this machine
 
@@ -427,7 +496,9 @@ ticket when someone runs them:
   not on Windows 10 itself).
 - 150% and 200% display scaling, and dragging between two monitors with
   different scaling. Only 100% on one monitor was observable here.
-- Installer integration (per-user NSIS payload, first-run antivirus scan).
+- Installer integration on a clean VM (per-user NSIS payload, silent upgrade,
+  first-run antivirus scan). The layout, silent paths and artifact are checked
+  locally and in CI; the clean-OS run is pending.
 - Narrator reading the Status page, and a keyboard-only pass with Tab/Enter.
 - A real second phone performing a takeover over TLS; the scripted-pipe and
   no-focus UI paths are covered above.
@@ -447,6 +518,10 @@ Get-Content "$env:TEMP\wandpad-probe.json"
   `DialogKind.TakeoverConsent`; the Clients page lists Pairings and revokes
   through a confirmation. The core keeps the 30-second deadline, the
   one-request rule and the rate limit.
-- **#32** inherits the Clients page and its `pairing_revoke` command; anything
-  it adds stays a projection of the same snapshot and deltas.
-- **#33** inherits the one dialog lane used by pairing, takeover and About.
+- **#32** is done: the per-user NSIS installer carries the self-contained
+  window in `window\`, the release workflow publishes it from a tag, CI
+  verifies the packaged artifact, and Revoke shares the dialog lane. Later
+  packaging work inherits `packaging/windows/Test-Packaging.ps1` as the gate.
+- **#33** inherits the one dialog lane used by pairing, takeover, revoke and
+  About, and the installed layout (`window\` beside the core) to document in
+  the spec and the manual checklist.

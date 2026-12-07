@@ -10,8 +10,9 @@ namespace Wandpad.HostWindow.Views;
 /// <summary>
 /// The Clients page lists every saved Pairing from the core's snapshot and
 /// deltas: name, capabilities and live connected state. Revoke never acts on a
-/// stray click; it asks for confirmation that the phone must pair again, then
-/// sends the typed command and lets the next delta update the list.
+/// stray click; it queues a confirmation in the shell's one dialog lane (so a
+/// pairing or takeover consent cannot stack on it), and only an accepted
+/// confirmation sends the typed command.
 /// </summary>
 public sealed partial class ClientsPage : Page
 {
@@ -141,49 +142,22 @@ public sealed partial class ClientsPage : Page
             : string.Join(ResourceText.Get("ClientsCapabilitySeparator"), labels);
     }
 
-    private async void Revoke_Click(object sender, RoutedEventArgs e)
+    private void Revoke_Click(object sender, RoutedEventArgs e)
     {
-        if (sender is not Button { Tag: string id } || !_clients.RequestRevoke(id))
+        if (sender is not Button { Tag: string id })
         {
             return;
         }
 
-        var pending = _clients.PendingRevoke!;
-        var content = new StackPanel { Spacing = 8 };
-        content.Children.Add(new TextBlock
+        var pairing = _clients.Pairings.FirstOrDefault(entry => entry.Id == id);
+        if (pairing is null)
         {
-            Text = ResourceText.Format("ClientsRevokeBody", pending.Name),
-            TextWrapping = TextWrapping.Wrap,
-        });
-        if (pending.Connected)
-        {
-            content.Children.Add(new TextBlock
-            {
-                Text = ResourceText.Get("ClientsRevokeConnected"),
-                TextWrapping = TextWrapping.Wrap,
-                Foreground = SecondaryTextBrush(),
-            });
+            return;
         }
 
-        var dialog = new ContentDialog
-        {
-            XamlRoot = XamlRoot,
-            Title = ResourceText.Format("ClientsRevokeTitle", pending.Name),
-            Content = content,
-            PrimaryButtonText = ResourceText.Get("ClientsRevokeConfirm"),
-            CloseButtonText = ResourceText.Get("ClientsRevokeCancel"),
-            DefaultButton = ContentDialogButton.Close,
-        };
-
-        var result = await dialog.ShowAsync();
-        if (result == ContentDialogResult.Primary)
-        {
-            await _clients.ConfirmRevokeAsync();
-        }
-        else
-        {
-            _clients.CancelRevoke();
-        }
+        // MainWindow owns the one dialog lane; opening the ContentDialog here
+        // would let a consent stack on it in the same XamlRoot.
+        ((App)Application.Current).Dialogs.RequestRevoke(pairing);
     }
 
     private static Brush SecondaryTextBrush() =>
