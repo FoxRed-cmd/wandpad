@@ -293,10 +293,14 @@ isolated real core (`--input fake --port 0`, a temporary `APPDATA` and
 - New code replaced the offer (a different code in a fresh snapshot).
 - Cancel ended the offer in the core; the page returned to the empty state.
 - No image file is written; the QR is a vector `Path` from the core's URI.
+- With a scripted pipe Host, a `pairing_pending_changed` delta raised one modal
+  `ContentDialog` while the Settings page was open. It named "Phone B" and its
+  address; Allow wrote `{"kind":"pairing_approve","id":"request-1"}`. A second
+  pending request (Phone C) raised a second dialog only after the first closed;
+  Deny wrote `{"kind":"pairing_deny","id":"request-2","reason":"denied_by_user"}`.
 
-Not verified: scanning the QR with a real phone, the consent dialog end to end
-with a real phone request, and Allow/Deny against a real phone. Those need a
-phone and are on the pending list.
+Not verified: scanning the QR with a real phone, and Allow/Deny against a real
+phone request over TLS. Those need a phone and are on the pending list.
 
 ## Settings, autostart and the full-text action (#31)
 
