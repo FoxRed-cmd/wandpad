@@ -66,11 +66,18 @@ The tests cover the bridge and view models, not rendering:
   failure, Session ended - moves the view models;
 - a stale delta is dropped after a snapshot, and a delta before the snapshot is
   ignored (a `config_error` can legally arrive there);
-- an accepted `set_ack` replaces an optimistic settings edit;
+- a snapshot populates every Settings field and the live port;
+- an accepted `set_ack` replaces an optimistic settings edit; `config_error`
+  and `invalid_value` show their reason and a rejected value reverts;
+- autostart applying then failed reverts the switch and keeps the reason;
+- a changed port is restart-required while the live port stays visible, and a
+  `--port` run is marked as not written to config;
+- a slider drag sends one set when it settles, never one per frame;
+- the full-text action exists only when the snapshot says `canRestore`;
 - a closed pipe produces the "Host has stopped" state, and a missing pipe the
   "Host not running" state;
-- `disconnect` and `quit` are written as protocol lines; Quit waits for the
-  Host's reply and gives up cleanly when there is none.
+- `disconnect`, `set`, `text_open` and `quit` are written as protocol lines;
+  Quit waits for the Host's reply and gives up cleanly when there is none.
 
 ## Publish
 
@@ -225,6 +232,38 @@ Not verified here: a clean Windows 10 VM, offline/non-administrator install,
 150%/200% scaling, two monitors, Narrator, and a phone Session driven from a
 real Client. See the pending list below.
 
+## Settings, autostart and the full-text action (#31)
+
+The Settings page is a projection of the core's config, not a local copy:
+
+- Port, pointer sensitivity, Host layout, autostart and start-minimized are
+  editable. Each edit is one `set` line; the value on screen is the core's
+  `set_ack`/`config_changed` echo. The page writes no file.
+- The port number is committed on focus loss or Enter. The sensitivity slider
+  is drafted on every drag frame and sends exactly one `set` when the pointer,
+  key or focus settles; the core's own 250 ms debounce still owns the file.
+- The live listener port is shown next to the editable saved port. A saved
+  change is labelled as requiring a restart, and a `--port` run is marked as
+  applying to this run only and not written to config.
+- Autostart is disabled while `applying`, shows a progress ring, and is applied
+  by the core in the background. On failure the core reverts the saved value
+  and the switch, and the window shows the core's reason in an `InfoBar`.
+- `config_error`, `invalid_value` and `unknown_field` are surfaced; a config
+  write failure keeps the new value visible because it still applies this run.
+- The Status page's full-text `InfoBar` carries one Restore action. It appears
+  only when the snapshot says `canRestore`; clicking it sends `text_open`, and
+  the core opens the portal dialog. A limitation notice renders its resource
+  by code, substitutes parameters, and falls back to the core's English text.
+
+Verified on this machine against a scripted pipe Host (no real core, so the
+real login entry was never touched): the page showed the saved port 18000,
+live port 17321, restart-required text and the `--port 19000` marker; the
+sensitivity slider showed the core's 1.5, not the XAML minimum; toggling
+autostart showed applying and then reverted with "Could not change autostart:
+access denied"; Status showed the Restore action only with `canRestore` true.
+A unit test pins the slider's one-set-on-settle behaviour and every state
+above; the live window is only the smoke check.
+
 ## Still pending a clean-VM / manual check
 
 No Windows 10 or clean Windows 11 VM is available in this environment. These
@@ -260,9 +299,10 @@ Get-Content "$env:TEMP\wandpad-probe.json"
 - **#29 / #30** add the Pairing and Takeover consent dialogs. The snapshot
   already carries `pairingPending` and `takeoverPending`, and the view models
   expose them, so the dialogs bind to data rather than polling.
-- **#31** adds the Restore/Grant action to the full-text `InfoBar`. The
-  snapshot has `canRestore`, but the contract still has no command, so #27
-  deliberately renders the explanation with no button instead of a dead one.
-- **#31 / #32** add the Settings and Clients pages. `SettingsViewModel` already
-  demonstrates the optimistic edit replaced by the core's `set_ack` echo; the
-  snapshot already carries Pairings and config.
+- **#32** adds the Clients page (list, live connected state, revoke with
+  confirmation, immediate Disconnect). The snapshot already carries
+  `pairings` with `connected`, and the footer Disconnect already works.
+- **#33** adds the Pair page and the consent dialogs. `pairingPending`,
+  `takeoverPending`, `pairingOffer` and the typed decisions are already in the
+  contract and the view models; #31 leaves the full-text `InfoBar` on Status
+  and does not duplicate it on the placeholder pages.

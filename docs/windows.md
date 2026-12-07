@@ -119,9 +119,14 @@ Status page checks on a real desktop (ticket #27):
   **Copy fingerprint** puts it on the clipboard.
 - The current Session row follows the live Session: starting, reconnecting,
   taking over and ending update without any click.
-- Full text shows its state; when it is limited, an information bar explains
-  why and carries **no** Restore/Grant button until the contract has that
-  command (#31).
+- Full text shows its state; when the core offers a stored restore, the
+  information bar carries one **Restore full text** action, which asks the core
+  to reopen the portal grant. Without `canRestore` there is no button.
+- Settings edits port, pointer sensitivity, Host layout, autostart and
+  start-minimized. Each edit is a field-level set and the value shown is the
+  core's echo. A saved port change is labelled restart-required while the live
+  port stays visible, a `--port` run is marked as not written to config, and a
+  failed autostart change or config write is shown in an information bar.
 - **Disconnect** in the footer ends the active Session immediately, with no
   confirmation. **About** opens a dialog. **Quit** stops the Host and closes
   the window.

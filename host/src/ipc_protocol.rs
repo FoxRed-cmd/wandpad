@@ -42,6 +42,8 @@ pub enum Command {
     Pair,
     /// End the active Session immediately.
     Disconnect,
+    /// Restore the stored full-text grant, or open a new one.
+    TextOpen,
     /// Stop the Host core (the window's footer Quit).
     Quit,
 }
@@ -54,6 +56,7 @@ impl Command {
             "status" => Some(Self::Status),
             "pair" => Some(Self::Pair),
             "disconnect" => Some(Self::Disconnect),
+            "text_open" => Some(Self::TextOpen),
             "quit" => Some(Self::Quit),
             _ => None,
         }
@@ -66,6 +69,7 @@ impl Command {
             Self::Status => "status",
             Self::Pair => "pair",
             Self::Disconnect => "disconnect",
+            Self::TextOpen => "text_open",
             Self::Quit => "quit",
         }
     }
@@ -93,6 +97,10 @@ pub enum ClientMessage {
         proto: u32,
     },
     Disconnect {
+        proto: u32,
+    },
+    /// Restore the stored full-text grant, or open a new one.
+    TextOpen {
         proto: u32,
     },
     /// Stop the Host core.
@@ -137,6 +145,9 @@ impl ClientMessage {
             Command::Disconnect => Self::Disconnect {
                 proto: PROTO_VERSION,
             },
+            Command::TextOpen => Self::TextOpen {
+                proto: PROTO_VERSION,
+            },
             Command::Quit => Self::Quit {
                 proto: PROTO_VERSION,
             },
@@ -161,6 +172,7 @@ impl ClientMessage {
             | Self::Status { proto }
             | Self::Pair { proto }
             | Self::Disconnect { proto }
+            | Self::TextOpen { proto }
             | Self::Quit { proto }
             | Self::Set { proto, .. } => *proto,
         }
@@ -174,6 +186,7 @@ impl ClientMessage {
             Self::Status { .. } => Some(Command::Status),
             Self::Pair { .. } => Some(Command::Pair),
             Self::Disconnect { .. } => Some(Command::Disconnect),
+            Self::TextOpen { .. } => Some(Command::TextOpen),
             Self::Quit { .. } => Some(Command::Quit),
         }
     }
@@ -501,11 +514,10 @@ pub fn parse_client_message(line: &str) -> Result<ClientMessage, ProtocolError> 
         .to_owned();
 
     match kind.as_str() {
-        "hello" | "subscribe" | "show" | "status" | "pair" | "disconnect" | "quit" | "set" => {
-            serde_json::from_value(value).map_err(|error| {
-                ProtocolError::bad_request(format!("invalid {kind} message: {error}"))
-            })
-        }
+        "hello" | "subscribe" | "show" | "status" | "pair" | "disconnect" | "text_open"
+        | "quit" | "set" => serde_json::from_value(value).map_err(|error| {
+            ProtocolError::bad_request(format!("invalid {kind} message: {error}"))
+        }),
         _ => Err(ProtocolError::unknown_command(&kind)),
     }
 }

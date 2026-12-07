@@ -38,9 +38,11 @@ public partial class App : Application
         var window = new MainWindow();
         MainWindow = window;
 
+        var sink = new DispatcherSink(Status, Settings, window.DispatcherQueue);
         Bridge = new HostBridge(
             new NamedPipeTransport(HostPipeName.ForCurrentUser()),
-            new DispatcherSink(Status, window.DispatcherQueue));
+            sink,
+            sink);
 
         _lifetime = new CancellationTokenSource();
         _ = RunBridgeAsync(Bridge, _lifetime.Token);

@@ -239,8 +239,83 @@
   <data name="SettingsTitle.Text" xml:space="preserve">
     <value>Settings</value>
   </data>
-  <data name="SettingsBody.Text" xml:space="preserve">
-    <value>Settings are not editable in this window yet. The Host keeps its own settings; this page will send changes and show the Host's accepted values in a later update.</value>
+  <data name="SettingsSubtitle.Text" xml:space="preserve">
+    <value>The Host applies every change and shows the value it accepted. Changes are saved automatically.</value>
+  </data>
+  <data name="SettingsPortLabel.Text" xml:space="preserve">
+    <value>Listener port</value>
+  </data>
+  <data name="SettingsPortLive" xml:space="preserve">
+    <value>Live listener: port {0}</value>
+  </data>
+  <data name="SettingsPortRestartRequired.Text" xml:space="preserve">
+    <value>A changed port takes effect after you restart the Host.</value>
+  </data>
+  <data name="SettingsPortOverride.Text" xml:space="preserve">
+    <value>This Host was started with --port, so the saved port applies to future starts only and is not written to the config.</value>
+  </data>
+  <data name="SettingsPortOverrideValue" xml:space="preserve">
+    <value>This run uses --port {0}; the saved port applies to future starts only and is not written to the config.</value>
+  </data>
+  <data name="SettingsSensitivityLabel.Text" xml:space="preserve">
+    <value>Pointer sensitivity</value>
+  </data>
+  <data name="SettingsSensitivityValue" xml:space="preserve">
+    <value>Sensitivity: {0:0.00}</value>
+  </data>
+  <data name="SettingsLayoutLabel.Text" xml:space="preserve">
+    <value>Host keyboard layout</value>
+  </data>
+  <data name="SettingsAutostartLabel.Text" xml:space="preserve">
+    <value>Start with the login session</value>
+  </data>
+  <data name="SettingsAutostartSwitch.Header" xml:space="preserve">
+    <value>Start Wandpad at login</value>
+  </data>
+  <data name="SettingsAutostartSwitch.OnContent" xml:space="preserve">
+    <value>On</value>
+  </data>
+  <data name="SettingsAutostartSwitch.OffContent" xml:space="preserve">
+    <value>Off</value>
+  </data>
+  <data name="SettingsAutostartHint" xml:space="preserve">
+    <value>Starts minimized at login; takes effect on the next login.</value>
+  </data>
+  <data name="SettingsAutostartApplying" xml:space="preserve">
+    <value>Applying the login entry…</value>
+  </data>
+  <data name="SettingsAutostartBar.Title" xml:space="preserve">
+    <value>Autostart was not changed</value>
+  </data>
+  <data name="SettingsAutostartFailed" xml:space="preserve">
+    <value>Could not change autostart: {0}</value>
+  </data>
+  <data name="SettingsErrorBar.Title" xml:space="preserve">
+    <value>Setting not saved</value>
+  </data>
+  <data name="SettingsStartMinimizedLabel.Text" xml:space="preserve">
+    <value>Window at login</value>
+  </data>
+  <data name="SettingsStartMinimizedSwitch.Header" xml:space="preserve">
+    <value>Start minimized</value>
+  </data>
+  <data name="SettingsStartMinimizedSwitch.OnContent" xml:space="preserve">
+    <value>On</value>
+  </data>
+  <data name="SettingsStartMinimizedSwitch.OffContent" xml:space="preserve">
+    <value>Off</value>
+  </data>
+  <data name="SettingsStartMinimizedHint.Text" xml:space="preserve">
+    <value>Start-minimized takes effect on the next launch.</value>
+  </data>
+  <data name="SettingsFooter.Text" xml:space="preserve">
+    <value>The Host owns config.toml. This window only sends field-level changes.</value>
+  </data>
+  <data name="StatusListenerRestartRequired.Text" xml:space="preserve">
+    <value>The saved port is different; restart the Host to use it.</value>
+  </data>
+  <data name="FullTextActionRestore" xml:space="preserve">
+    <value>Restore full text</value>
   </data>
 
   <data name="AboutTitle" xml:space="preserve">

@@ -721,10 +721,17 @@ fn autostart_applies_in_the_background_and_reports_failure() {
     let ServerMessage::AutostartChanged { autostart, .. } = message else {
         unreachable!()
     };
-    assert!(autostart.enabled);
+    assert!(
+        !autostart.enabled,
+        "the switch reverts to the value the system kept"
+    );
     assert_eq!(
         autostart.message.as_deref(),
         Some("the HKCU Run key is read-only")
+    );
+    assert!(
+        !core.config.config().autostart,
+        "the remembered value reverts with the switch"
     );
 }
 

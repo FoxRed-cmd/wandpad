@@ -13,11 +13,15 @@ internal static class Fixtures
     public static string Read(string name) => File.ReadAllText(Path.Combine(Directory, name));
 
     /// <summary>The fixture with its <c>revision</c> replaced, for ordering tests.</summary>
-    public static string WithRevision(string name, long revision)
+    public static string WithRevision(string name, long revision) =>
+        Edit(name, node => node["revision"] = revision);
+
+    /// <summary>Mutate a copy of a fixture without editing the shared file.</summary>
+    public static string Edit(string name, Action<JsonNode> edit)
     {
-        var node = JsonNode.Parse(Read(name))?.AsObject()
-            ?? throw new InvalidOperationException($"{name} is not a JSON object");
-        node["revision"] = revision;
+        var node = JsonNode.Parse(Read(name))
+            ?? throw new InvalidOperationException($"{name} is null");
+        edit(node);
         return node.ToJsonString();
     }
 

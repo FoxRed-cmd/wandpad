@@ -100,6 +100,11 @@ pub fn dispatch(command: Command, handles: &HostHandles) -> ServerMessage {
                 "no active Session".to_owned()
             }
         }
+        Command::TextOpen => {
+            // The portal dialog belongs to the core; the window only asks.
+            handles.request_text_open();
+            "ok".to_owned()
+        }
         Command::Quit => {
             // The headless core waits on this flag, so the reply is queued
             // before the core begins shutting the listener down.
@@ -838,6 +843,7 @@ mod tests {
         status: crate::status::StatusHandle,
         control: Arc<crate::single_instance::Control>,
         signals: tokio::sync::broadcast::Receiver<()>,
+        text: crate::text::TextController,
         name: String,
     }
 
@@ -847,9 +853,25 @@ mod tests {
         status.set_listening(17321);
         let control = crate::single_instance::Control::new();
         let (disconnects, signals) = crate::net::DisconnectHandle::new();
+        let advertisement = crate::pairing::HostAdvertisement {
+            host: "127.0.0.1".to_owned(),
+            port: 17321,
+            fingerprint: String::new(),
+            name: "wandpad".to_owned(),
+        };
+        let text = crate::text::TextController::native(status.clone());
         let server = Server::start(
             &name,
-            HostHandles::new(status.clone(), Arc::clone(&control), disconnects),
+            HostHandles::with_core(
+                status.clone(),
+                Arc::clone(&control),
+                disconnects,
+                Arc::new(crate::pairing::PairingManager::in_memory(advertisement)),
+                Arc::new(crate::arbiter::Arbiter::new()),
+                crate::settings::ConfigHandle::memory(crate::config::Config::default()),
+                crate::autostart::AutostartHandle::noop(),
+                Some(text.clone()),
+            ),
         )
         .expect("start the local channel");
         Started {
@@ -857,6 +879,7 @@ mod tests {
             status,
             control,
             signals,
+            text,
             name,
         }
     }
@@ -1104,6 +1127,20 @@ mod tests {
             started.control.take_quit_request(),
             "quit stops the headless core"
         );
+        drop(started.server);
+    }
+
+    #[test]
+    fn a_text_open_asks_the_full_text_controller_to_restore() {
+        let started = start();
+        let mut client = Client::connect(&started.name).expect("handshake");
+        assert_eq!(
+            client
+                .command(Command::TextOpen)
+                .expect("ask for full-text access"),
+            "ok"
+        );
+        wait_until(|| started.text.open_count() == 1);
         drop(started.server);
     }
 

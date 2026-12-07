@@ -6,22 +6,166 @@
 
     <ScrollViewer HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
         <StackPanel MaxWidth="880" Padding="32,24,32,32" Spacing="20">
+
             <StackPanel Spacing="6">
                 <Border Width="44" Height="4" CornerRadius="2"
                         HorizontalAlignment="Left"
                         Background="{ThemeResource AccentFillColorDefaultBrush}" />
                 <TextBlock x:Uid="SettingsTitle" Style="{StaticResource TitleTextBlockStyle}" />
-            </StackPanel>
-
-            <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
-                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
-                    BorderThickness="1" CornerRadius="8"
-                    Padding="20">
-                <TextBlock x:Uid="SettingsBody"
+                <TextBlock x:Uid="SettingsSubtitle"
                            Style="{StaticResource BodyTextBlockStyle}"
                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                            TextWrapping="Wrap" />
+            </StackPanel>
+
+            <InfoBar x:Uid="SettingsAutostartBar" x:Name="AutostartBar"
+                     IsOpen="False" IsClosable="False" Severity="Warning" />
+
+            <InfoBar x:Uid="SettingsErrorBar" x:Name="ConfigErrorBar"
+                     IsOpen="False" IsClosable="False" Severity="Error" />
+
+            <InfoBar x:Uid="ConfigWarningBar" x:Name="ConfigWarningBar"
+                     IsOpen="False" IsClosable="False" Severity="Warning" />
+
+            <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                    BorderThickness="1" CornerRadius="8">
+                <StackPanel>
+
+                    <Grid Padding="20,16" ColumnSpacing="24">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="200" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock x:Uid="SettingsPortLabel"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                   VerticalAlignment="Center" />
+                        <StackPanel Grid.Column="1" Spacing="6">
+                            <NumberBox x:Name="PortBox"
+                                       MinWidth="180"
+                                       Minimum="1"
+                                       Maximum="65535"
+                                       SmallChange="1"
+                                       SpinButtonPlacementMode="Compact"
+                                       HorizontalAlignment="Left"
+                                       ValueChanged="PortBox_ValueChanged"
+                                       LostFocus="PortBox_LostFocus"
+                                       KeyDown="PortBox_KeyDown" />
+                            <TextBlock x:Name="LivePortText"
+                                       Style="{StaticResource CaptionTextBlockStyle}"
+                                       Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            <TextBlock x:Uid="SettingsPortRestartRequired"
+                                       x:Name="RestartRequiredText"
+                                       Style="{StaticResource CaptionTextBlockStyle}"
+                                       Foreground="{ThemeResource SystemFillColorCautionBrush}"
+                                       TextWrapping="Wrap"
+                                       Visibility="Collapsed" />
+                            <TextBlock x:Uid="SettingsPortOverride"
+                                       x:Name="OverridePortText"
+                                       Style="{StaticResource CaptionTextBlockStyle}"
+                                       Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                       TextWrapping="Wrap"
+                                       Visibility="Collapsed" />
+                        </StackPanel>
+                    </Grid>
+
+                    <Rectangle Height="1" Fill="{ThemeResource DividerStrokeColorDefaultBrush}" />
+
+                    <Grid Padding="20,16" ColumnSpacing="24">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="200" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock x:Uid="SettingsSensitivityLabel"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                   VerticalAlignment="Center" />
+                        <StackPanel Grid.Column="1" Spacing="6">
+                            <Slider x:Name="SensitivitySlider"
+                                    Minimum="0.1"
+                                    Maximum="3.0"
+                                    StepFrequency="0.05"
+                                    ValueChanged="SensitivitySlider_ValueChanged"
+                                    PointerPressed="SensitivitySlider_PointerPressed"
+                                    PointerReleased="SensitivitySlider_PointerReleased"
+                                    PointerCaptureLost="SensitivitySlider_PointerCaptureLost"
+                                    LostFocus="SensitivitySlider_LostFocus"
+                                    KeyDown="SensitivitySlider_KeyDown"
+                                    KeyUp="SensitivitySlider_KeyUp" />
+                            <TextBlock x:Name="SensitivityValueText"
+                                       Style="{StaticResource CaptionTextBlockStyle}"
+                                       Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        </StackPanel>
+                    </Grid>
+
+                    <Rectangle Height="1" Fill="{ThemeResource DividerStrokeColorDefaultBrush}" />
+
+                    <Grid Padding="20,16" ColumnSpacing="24">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="200" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock x:Uid="SettingsLayoutLabel"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                   VerticalAlignment="Center" />
+                        <ComboBox x:Name="LayoutBox"
+                                  MinWidth="180"
+                                  HorizontalAlignment="Left"
+                                  SelectionChanged="LayoutBox_SelectionChanged" />
+                    </Grid>
+
+                    <Rectangle Height="1" Fill="{ThemeResource DividerStrokeColorDefaultBrush}" />
+
+                    <Grid Padding="20,16" ColumnSpacing="24">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="200" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock x:Uid="SettingsAutostartLabel"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                   VerticalAlignment="Center" />
+                        <StackPanel Grid.Column="1" Spacing="6">
+                            <StackPanel Orientation="Horizontal" Spacing="12">
+                                <ToggleSwitch x:Uid="SettingsAutostartSwitch"
+                                              x:Name="AutostartSwitch"
+                                              Toggled="AutostartSwitch_Toggled" />
+                                <ProgressRing x:Name="AutostartProgress"
+                                              Width="20" Height="20"
+                                              IsActive="False"
+                                              VerticalAlignment="Center" />
+                            </StackPanel>
+                            <TextBlock x:Name="AutostartStatusText"
+                                       Style="{StaticResource CaptionTextBlockStyle}"
+                                       Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                       TextWrapping="Wrap" />
+                        </StackPanel>
+                    </Grid>
+
+                    <Rectangle Height="1" Fill="{ThemeResource DividerStrokeColorDefaultBrush}" />
+
+                    <Grid Padding="20,16" ColumnSpacing="24">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="200" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock x:Uid="SettingsStartMinimizedLabel"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                   VerticalAlignment="Center" />
+                        <StackPanel Grid.Column="1" Spacing="6">
+                            <ToggleSwitch x:Uid="SettingsStartMinimizedSwitch"
+                                          x:Name="StartMinimizedSwitch"
+                                          Toggled="StartMinimizedSwitch_Toggled" />
+                            <TextBlock x:Uid="SettingsStartMinimizedHint"
+                                       Style="{StaticResource CaptionTextBlockStyle}"
+                                       Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        </StackPanel>
+                    </Grid>
+
+                </StackPanel>
             </Border>
+
+            <TextBlock x:Uid="SettingsFooter"
+                       Style="{StaticResource CaptionTextBlockStyle}"
+                       Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
         </StackPanel>
     </ScrollViewer>
 </Page>
