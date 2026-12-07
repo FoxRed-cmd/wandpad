@@ -198,6 +198,8 @@ try {
         $WorkingDirectory
     )
 } catch {
-    Write-Error "Could not set the AppUserModelID on $ShortcutPath: $_"
+    # `${ShortcutPath}` braces are required: `$ShortcutPath:` parses as a
+    # drive-qualified variable and fails before the message is built.
+    Write-Error "Could not set the AppUserModelID on ${ShortcutPath}: $_"
     exit 1
 }

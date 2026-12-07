@@ -12,6 +12,10 @@ _Avoid_: Server, device, desktop
 The Android app used to control a **Host**.
 _Avoid_: Remote, phone, device
 
+**Host window**:
+The optional window where the person at the **Host** sees its state and answers the two consent questions: allowing a **Pairing** and allowing a **Takeover**. It is not the **Host**: closing it never stops the Host, which keeps listening and keeps the live **Session**.
+_Avoid_: Host, GUI, control panel, tray, frontend
+
 **Pairing**:
 The persisted trust relationship between one **Client** and one **Host**: the identities both sides remember, the granted **Capabilities**, and a display name. Created once and reused by every **Session**.
 _Avoid_: Connection, bond, pairing code

@@ -47,7 +47,12 @@ RequestExecutionLevel user
 
 ; `${__FILEDIR__}` has a trailing separator only when the script path has a
 ; directory part, so append one unconditionally to keep both forms valid.
-!define PACKAGING "${__FILEDIR__}/"
+;
+; The separator must be a backslash: `File` splits the path at the last
+; backslash to find the file name, so a trailing forward slash makes it report
+; "no files found" even though the file exists. A doubled backslash is
+; harmless when `${__FILEDIR__}` already ends with one.
+!define PACKAGING "${__FILEDIR__}\"
 
 !ifndef SRCDIR
   !define SRCDIR "${PACKAGING}../../target/release"
@@ -163,7 +168,7 @@ Section "Wandpad Host" SEC_APP
   SectionIn RO
 
   SetOutPath "$INSTDIR"
-  File "${SRCDIR}/${APP_EXE}"
+  File "${SRCDIR}\${APP_EXE}"
   File "${PACKAGING}wandpad.ico"
   File "${PACKAGING}set-aumid.ps1"
 
