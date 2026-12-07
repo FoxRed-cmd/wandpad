@@ -36,14 +36,17 @@ import dev.wandpad.client.ui.holdRepeat
  * arrow behaves exactly like holding the same key on the Keyboard screen.
  * [contentDescription] is set for controls outside the Keyboard, where a bare
  * arrow glyph is not a useful TalkBack label. [icon] replaces the text label
- * for controls that should use a Material icon instead.
+ * for controls that should use a Material icon instead. [fillHeight] makes the
+ * cap take the height its row grants it instead of [height], which is how the
+ * Keyboard's weighted rows fit without scrolling.
  */
 @Composable
 fun KeyCap(
     key: KeyboardKey,
     controller: KeyboardController,
     modifier: Modifier = Modifier,
-    height: Dp? = 42.dp,
+    height: Dp = 42.dp,
+    fillHeight: Boolean = false,
     corner: Dp = 7.dp,
     fontSize: TextUnit = 12.sp,
     contentDescription: String? = null,
@@ -64,7 +67,7 @@ fun KeyCap(
     }
     Box(
         modifier = modifier
-            .then(if (height != null) Modifier.height(height) else Modifier.fillMaxHeight())
+            .then(if (fillHeight) Modifier.fillMaxHeight() else Modifier.height(height))
             .clip(RoundedCornerShape(corner))
             .background(MaterialTheme.colorScheme.surfaceVariant)
             .then(semantics)

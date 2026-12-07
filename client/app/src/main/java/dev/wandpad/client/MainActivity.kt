@@ -565,9 +565,8 @@ fun SessionScreen(
     }
 
     val configuration = LocalConfiguration.current
-    val landscapeOrientation =
-        configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
-    val landscape = landscapeOrientation && configuration.screenWidthDp >= 600
+    val landscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+    val wideLandscape = landscape && configuration.screenWidthDp >= 600
     val sessionActive = state is SessionState.Connected && !showHosts
     val keyboardAvailable = connected?.let { Capability.KEYBOARD in it.capabilities } == true
     val effectiveMode = if (mode == SessionMode.KEYBOARD && !keyboardAvailable) {
@@ -584,7 +583,7 @@ fun SessionScreen(
         mode = next
     }
 
-    val landscapePadStatus = sessionActive && landscape && effectiveMode == SessionMode.PAD
+    val landscapePadStatus = sessionActive && wideLandscape && effectiveMode == SessionMode.PAD
 
     Column(
         modifier = modifier
@@ -614,7 +613,7 @@ fun SessionScreen(
                     null
                 },
                 onThemeChange = onThemeChange,
-                compact = landscapeOrientation,
+                compact = landscape,
             )
         }
         updateNotice?.let { notice ->
@@ -678,7 +677,7 @@ fun SessionScreen(
                                 }
                             },
                             modifier = Modifier.fillMaxSize(),
-                            landscape = landscapeOrientation,
+                            landscape = landscape,
                         )
                     } else {
                         PadScreen(
@@ -694,7 +693,7 @@ fun SessionScreen(
                             onMedia = { binder?.sendMedia(it) },
                             onCommand = { binder?.send(it) },
                             controller = keyboardController,
-                            landscape = landscape,
+                            landscape = wideLandscape,
                             onThemeChange = onThemeChange,
                             modifier = Modifier.fillMaxSize(),
                         )
@@ -798,7 +797,7 @@ fun SessionScreen(
                 mode = effectiveMode,
                 keyboardAvailable = keyboardAvailable,
                 onModeChange = changeMode,
-                compact = landscapeOrientation,
+                compact = landscape,
             )
         }
     }

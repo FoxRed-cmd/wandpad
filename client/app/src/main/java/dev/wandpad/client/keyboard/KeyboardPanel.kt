@@ -6,6 +6,7 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -68,7 +69,7 @@ fun KeyboardPanel(
 }
 
 /** Space is wider than the editing keys but still fits one portrait row. */
-private val EDITING_ROW_WEIGHTS = listOf(1f, 1f, 1f, 2f, 1f, 1f)
+private const val WIDE_SPACE_WEIGHT = 1.5f
 
 @Composable
 private fun PortraitKeyboard(
@@ -96,15 +97,7 @@ private fun PortraitKeyboard(
                 .fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            for (row in KeyboardLayouts.rows(locale)) {
-                KeyRow(row, controller, Modifier.weight(1f))
-            }
-            KeyRow(
-                keys = KeyboardLayouts.editingRowWithSpace(locale),
-                controller = controller,
-                modifier = Modifier.weight(1f),
-                weights = EDITING_ROW_WEIGHTS,
-            )
+            LetterRows(locale, controller)
             KeyRow(KeyboardLayouts.navigationRow(), controller, Modifier.weight(1f))
             KeyRow(KeyboardLayouts.arrowRow(), controller, Modifier.weight(1f))
             for (row in KeyboardLayouts.functionRows()) {
@@ -137,21 +130,16 @@ private fun LandscapeKeyboard(
             TextComposer(textField, onTextChange, onSend, compact = true)
             LocaleRow(locale, onLocaleChange, showHint = false)
             ModifierRow(controller, height = 32.dp)
-            // Secondary keys live on the left so the letter block keeps the
-            // wide right column and the tallest caps the screen allows.
+            // Function keys stay on the left as asked; navigation and arrow
+            // keys are secondary and the Pad already carries the arrows, so
+            // landscape drops them rather than shrinking every row into an
+            // untappable strip.
             Column(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(3.dp),
             ) {
-                KeyRow(
-                    KeyboardLayouts.navigationRow(),
-                    controller,
-                    Modifier.weight(1f),
-                    fontSize = 10.sp,
-                )
-                KeyRow(KeyboardLayouts.arrowRow(), controller, Modifier.weight(1f))
                 for (row in KeyboardLayouts.functionRows()) {
                     KeyRow(row, controller, Modifier.weight(1f), fontSize = 10.sp)
                 }
@@ -163,15 +151,7 @@ private fun LandscapeKeyboard(
                 .fillMaxHeight(),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            for (row in KeyboardLayouts.rows(locale)) {
-                KeyRow(row, controller, Modifier.weight(1f))
-            }
-            KeyRow(
-                keys = KeyboardLayouts.editingRowWithSpace(locale),
-                controller = controller,
-                modifier = Modifier.weight(1f),
-                weights = EDITING_ROW_WEIGHTS,
-            )
+            LetterRows(locale, controller)
         }
     }
 }
@@ -219,13 +199,13 @@ private fun TextComposer(
             modifier = Modifier.weight(1f),
             label = { Text(stringResource(R.string.keyboard_text_label)) },
             minLines = 1,
-            maxLines = if (compact) 1 else 3,
+            maxLines = if (compact) 1 else 2,
             isError = error != null,
             supportingText = support?.let { message ->
                 {
                     Text(
                         text = message,
-                        maxLines = if (compact) 1 else 2,
+                        maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
@@ -379,16 +359,40 @@ private fun LocaleChip(
 }
 
 /**
+ * The letter block and the editing row with Space.
+ *
+ * It is a [ColumnScope] extension so each row can take an equal share of the
+ * surrounding column: portrait adds the secondary rows below it, landscape
+ * keeps only this block in the right column.
+ */
+@Composable
+private fun ColumnScope.LetterRows(
+    locale: KeyboardLocale,
+    controller: KeyboardController,
+) {
+    for (row in KeyboardLayouts.rows(locale)) {
+        KeyRow(row, controller, Modifier.weight(1f))
+    }
+    KeyRow(
+        keys = KeyboardLayouts.editingRowWithSpace(locale),
+        controller = controller,
+        modifier = Modifier.weight(1f),
+        wideKeyIndex = KeyboardLayouts.SPACE_INDEX_IN_EDITING_ROW,
+    )
+}
+
+/**
  * One row of caps that fills whatever height its weight grants it.
  *
- * [weights] lets Space be wider than its neighbours without a second row.
+ * [wideKeyIndex] gives that one key a wider cap without a separate row; the
+ * editing row uses it for Space.
  */
 @Composable
 private fun KeyRow(
     keys: List<KeyboardKey>,
     controller: KeyboardController,
     modifier: Modifier = Modifier,
-    weights: List<Float>? = null,
+    wideKeyIndex: Int? = null,
     fontSize: TextUnit = 12.sp,
 ) {
     Row(
@@ -399,8 +403,10 @@ private fun KeyRow(
             KeyCap(
                 key = key,
                 controller = controller,
-                modifier = Modifier.weight(weights?.getOrNull(index) ?: 1f),
-                height = null,
+                modifier = Modifier.weight(
+                    if (index == wideKeyIndex) WIDE_SPACE_WEIGHT else 1f,
+                ),
+                fillHeight = true,
                 fontSize = fontSize,
             )
         }
