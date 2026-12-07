@@ -37,7 +37,7 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use interprocess::TryClone;
 use interprocess::local_socket::{
@@ -145,6 +145,82 @@ pub fn dispatch_set(field: &str, value: &Value, handles: &HostHandles) -> Server
             code: ErrorCode::InvalidValue,
             message: error.message,
         },
+    }
+}
+
+/// Run one pairing command against the core.
+///
+/// The core decides every pairing outcome. Approval uses exactly the
+/// capabilities the chosen Input backend grants, so a mouse-only Host can
+/// never hand a phone the keyboard. The returned [`crate::proto::PairResult`]
+/// carries the one-time secret to the waiting network connection; the local
+/// channel only ever sees the plain reply, never the secret.
+pub fn dispatch_pairing(command: PairingCommand<'_>, handles: &HostHandles) -> ServerMessage {
+    match command {
+        PairingCommand::Start => {
+            handles.pairing().start_pairing(Instant::now());
+            reply("pairing offer created")
+        }
+        PairingCommand::Cancel => {
+            handles.pairing().cancel_pairing();
+            reply("pairing offer cancelled")
+        }
+        PairingCommand::Approve(id) => {
+            let capabilities = crate::pairing::from_input_capabilities(handles.capabilities());
+            match handles.pairing().approve(id, capabilities, Instant::now()) {
+                Ok(_stored) => reply("pairing approved"),
+                Err(error) => pairing_error(error),
+            }
+        }
+        PairingCommand::Deny(id, reason) => {
+            let (reason_code, sentence) = deny_reason(reason);
+            if handles.pairing().deny_coded(id, reason_code, &sentence) {
+                reply("pairing denied")
+            } else {
+                ServerMessage::Error {
+                    proto: PROTO_VERSION,
+                    code: ErrorCode::PairingNotWaiting,
+                    message: "the pairing request is no longer waiting".to_owned(),
+                }
+            }
+        }
+    }
+}
+
+fn reply(text: &str) -> ServerMessage {
+    ServerMessage::Reply {
+        proto: PROTO_VERSION,
+        text: text.to_owned(),
+    }
+}
+
+fn pairing_error(error: crate::pairing::PairingError) -> ServerMessage {
+    use crate::pairing::PairingErrorCode;
+    let code = match error.code() {
+        PairingErrorCode::OfferExpired => ErrorCode::PairingOfferExpired,
+        PairingErrorCode::NotWaiting => ErrorCode::PairingNotWaiting,
+        PairingErrorCode::StoreFailed => ErrorCode::PairingStoreFailed,
+        PairingErrorCode::Other => ErrorCode::PairingFailed,
+    };
+    ServerMessage::Error {
+        proto: PROTO_VERSION,
+        code,
+        message: error.message().to_owned(),
+    }
+}
+
+/// Interpret the window's deny reason: a known code becomes its sentence, any
+/// other text is sent to the phone verbatim.
+fn deny_reason(reason: Option<&str>) -> (&'static str, String) {
+    let Some(reason) = reason.map(str::trim).filter(|text| !text.is_empty()) else {
+        return (
+            crate::pairing::reason::DENIED_BY_USER,
+            "the Host denied the pairing request".to_owned(),
+        );
+    };
+    match crate::pairing::known_reason(reason) {
+        Some((code, sentence)) => (code, sentence.to_owned()),
+        None => (crate::pairing::reason::DENIED, reason.to_owned()),
     }
 }
 
@@ -405,6 +481,14 @@ fn serve_connection(stream: Stream, handles: &HostHandles, feed: &Arc<LiveFeed>)
             continue;
         }
 
+        if let Some(pairing) = message.as_pairing() {
+            let response = dispatch_pairing(pairing, handles);
+            if replies.blocking_send(response).is_err() {
+                break;
+            }
+            continue;
+        }
+
         let Some(command) = message.as_command() else {
             continue;
         };
@@ -604,6 +688,34 @@ impl Client {
     /// Send one command and return the Host's plain-text reply.
     pub fn command(&mut self, command: Command) -> Result<String, ClientError> {
         self.send(&ClientMessage::command(command))?;
+        self.reply()
+    }
+
+    /// Create a pairing offer and return its plain reply.
+    pub fn pairing_start(&mut self) -> Result<String, ClientError> {
+        self.send(&ClientMessage::pairing_start())?;
+        self.reply()
+    }
+
+    /// Cancel the live pairing offer and return its plain reply.
+    pub fn pairing_cancel(&mut self) -> Result<String, ClientError> {
+        self.send(&ClientMessage::pairing_cancel())?;
+        self.reply()
+    }
+
+    /// Approve one pending pairing request.
+    pub fn pairing_approve(&mut self, id: &str) -> Result<String, ClientError> {
+        self.send(&ClientMessage::pairing_approve(id))?;
+        self.reply()
+    }
+
+    /// Deny one pending pairing request with a stable reason code.
+    pub fn pairing_deny(&mut self, id: &str, reason: Option<&str>) -> Result<String, ClientError> {
+        self.send(&ClientMessage::pairing_deny(id, reason.map(str::to_owned)))?;
+        self.reply()
+    }
+
+    fn reply(&mut self) -> Result<String, ClientError> {
         match self.read()? {
             ServerMessage::Reply { text, .. } => Ok(text),
             ServerMessage::Error { code, message, .. } => {
@@ -921,6 +1033,7 @@ mod tests {
                 crate::settings::ConfigHandle::memory(crate::config::Config::default()),
                 crate::autostart::AutostartHandle::noop(),
                 Some(text.clone()),
+                crate::input::Capabilities::ALL,
             ),
         )
         .expect("start the local channel");

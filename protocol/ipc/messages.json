@@ -10,7 +10,11 @@
     "disconnect",
     "text_open",
     "quit",
-    "window_visible"
+    "window_visible",
+    "pairing_start",
+    "pairing_cancel",
+    "pairing_approve",
+    "pairing_deny"
   ],
   "serverMessages": [
     "hello_ok",

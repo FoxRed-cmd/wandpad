@@ -19,10 +19,11 @@ use tokio::sync::{broadcast, watch};
 use crate::arbiter::{Arbiter, TakeoverEvent};
 use crate::autostart::{AutostartEvent, AutostartHandle, AutostartPhase};
 use crate::config::Config;
+use crate::input::Capabilities;
 use crate::ipc_protocol::{
-    self, AutostartStateName, AutostartView, ConfigView, HostSnapshot, ListenerState, Notice,
-    PairingOfferView, PairingView, PendingPairingView, PortSource, ServerMessage, SessionEventKind,
-    SessionState, TakeoverPendingView, TextStateView,
+    self, AdvertisementView, AutostartStateName, AutostartView, ConfigView, HostSnapshot,
+    ListenerState, Notice, PairingOfferView, PairingView, PendingPairingView, PortSource,
+    ServerMessage, SessionEventKind, SessionState, TakeoverPendingView, TextStateView,
 };
 use crate::net::DisconnectHandle;
 use crate::pairing::{PairingEvent, PairingManager, PendingPairing};
@@ -49,6 +50,7 @@ pub struct HostHandles {
     pub(crate) config: ConfigHandle,
     pub(crate) autostart: AutostartHandle,
     pub(crate) text: Option<TextController>,
+    pub(crate) capabilities: Capabilities,
     pub(crate) window: WindowManager,
 }
 
@@ -72,6 +74,7 @@ impl HostHandles {
             ConfigHandle::memory(Config::default()),
             AutostartHandle::noop(),
             None,
+            Capabilities::NONE,
         )
     }
 
@@ -86,6 +89,7 @@ impl HostHandles {
         config: ConfigHandle,
         autostart: AutostartHandle,
         text: Option<TextController>,
+        capabilities: Capabilities,
     ) -> Self {
         let window = WindowManager::headless(status.clone(), Arc::clone(&control));
         Self {
@@ -97,6 +101,7 @@ impl HostHandles {
             config,
             autostart,
             text,
+            capabilities,
             window,
         }
     }
@@ -138,6 +143,12 @@ impl HostHandles {
 
     pub fn autostart(&self) -> &AutostartHandle {
         &self.autostart
+    }
+
+    /// What the chosen Input backend can actually inject; approval never
+    /// grants more than this.
+    pub fn capabilities(&self) -> Capabilities {
+        self.capabilities
     }
 
     /// Ask the full-text controller to restore a stored grant or open a new
@@ -212,6 +223,7 @@ fn build(handles: &HostHandles, now: Instant) -> BuiltSnapshot {
 
     let offer = handles.pairing.current_pairing(now);
     let pending = handles.pairing.pending();
+    let advertisement = handles.pairing.advertisement();
     let takeover = handles.arbiter.pending_deadline();
     let autostart = handles.autostart.state();
     let can_restore = handles
@@ -270,6 +282,10 @@ fn build(handles: &HostHandles, now: Instant) -> BuiltSnapshot {
             .identity_fingerprint
             .as_ref()
             .map(|fingerprint| fingerprint.to_string()),
+        advertisement: AdvertisementView {
+            host: advertisement.host,
+            port: advertisement.port,
+        },
         session: SessionState {
             count: status.active_sessions as u32,
             summary: crate::status::session_summary(status.active_sessions),
@@ -404,6 +420,7 @@ enum Moment {
         id: String,
         client_name: String,
         approved: bool,
+        reason_code: String,
         reason: Option<String>,
     },
     TakeoverDecided {
@@ -478,11 +495,13 @@ async fn run_feed(
                         id,
                         client_name,
                         approved,
+                        reason_code,
                         reason,
                     }) => Moment::PairingDecided {
                         id,
                         client_name,
                         approved,
+                        reason_code,
                         reason,
                     },
                     Ok(_) => Moment::None,
@@ -593,6 +612,7 @@ fn refresh(
             id,
             client_name,
             approved,
+            reason_code,
             reason,
         } => {
             let _ = tx.send(ServerMessage::PairingDecided {
@@ -601,6 +621,7 @@ fn refresh(
                 id,
                 client_name,
                 approved,
+                reason_code,
                 reason,
             });
         }
@@ -635,7 +656,10 @@ fn diff(previous: &HostSnapshot, next: &HostSnapshot, revision: u64) -> Vec<Serv
     let proto = ipc_protocol::PROTO_VERSION;
     let mut messages = Vec::new();
 
-    if previous.listener != next.listener || previous.fingerprint != next.fingerprint {
+    if previous.listener != next.listener
+        || previous.fingerprint != next.fingerprint
+        || previous.advertisement != next.advertisement
+    {
         messages.push(ServerMessage::ListenerChanged {
             proto,
             revision,
@@ -736,6 +760,7 @@ mod tests {
             config,
             autostart,
             None,
+            Capabilities::ALL,
         )
     }
 

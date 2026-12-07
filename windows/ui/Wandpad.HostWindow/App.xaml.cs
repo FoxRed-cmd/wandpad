@@ -1,5 +1,6 @@
 using Microsoft.UI.Xaml;
 using Wandpad.HostWindow.Core.Bridge;
+using Wandpad.HostWindow.Core.Consent;
 using Wandpad.HostWindow.Core.Ipc;
 using Wandpad.HostWindow.Core.Lifecycle;
 using Wandpad.HostWindow.Core.ViewModels;
@@ -29,6 +30,12 @@ public partial class App : Application
     /// <summary>The settings projection, ready for the Settings page's next step.</summary>
     public SettingsViewModel Settings { get; } = new();
 
+    /// <summary>The Pair page projection: offer, countdown, pending request and decisions.</summary>
+    public PairingViewModel Pairings { get; } = new();
+
+    /// <summary>The shell's one dialog lane, shared with Takeover in the next ticket.</summary>
+    public DialogCoordinator Dialogs { get; } = new();
+
     /// <summary>The startup state machine that connects or starts the core.</summary>
     public HostStartup? Startup { get; private set; }
 
@@ -46,14 +53,26 @@ public partial class App : Application
         // `wandpad pair`, `--page status` from the tray or a normal launch.
         window.NavigateTo(WindowPageArgument.Parse(Environment.GetCommandLineArgs()));
 
-        var sink = new DispatcherSink(Status, Settings, window.DispatcherQueue);
+        var sink = new DispatcherSink(
+            Status,
+            Settings,
+            Pairings,
+            Dialogs,
+            window.DispatcherQueue);
         Startup = new HostStartup(
             sink,
-            stateSink => new HostBridge(
-                new NamedPipeTransport(HostPipeName.ForCurrentUser()),
-                stateSink,
-                window,
-                sink),
+            stateSink =>
+            {
+                var bridge = new HostBridge(
+                    new NamedPipeTransport(HostPipeName.ForCurrentUser()),
+                    stateSink,
+                    window,
+                    sink);
+                // Every reconnect gets a fresh bridge; pairing commands must
+                // follow it rather than keep a dead one.
+                Pairings.Commands = bridge;
+                return bridge;
+            },
             CoreLauncher.ForWindow(),
             new SystemStartupClock());
 

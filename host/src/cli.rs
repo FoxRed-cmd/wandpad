@@ -203,7 +203,8 @@ fn host(
         fingerprint: identity.fingerprint().colon_hex(),
         name: "wandpad".to_owned(),
     };
-    let pairing = match PairingManager::load(config_dir.join(PAIRINGS_FILE), advertisement) {
+    let pairing = match PairingManager::load(config_dir.join(PAIRINGS_FILE), advertisement.clone())
+    {
         Ok(pairing) => Arc::new(pairing),
         Err(error) => {
             eprintln!("wandpad: {error}");
@@ -267,6 +268,14 @@ fn host(
         }
     };
     let server = server.with_control(Arc::clone(&control));
+    // `--port 0` only learns its real port at bind; the QR and the manual path
+    // must advertise the port a phone can actually reach, never 0.
+    if address.port() != advertisement.port {
+        pairing.configure(pairing::HostAdvertisement {
+            port: address.port(),
+            ..advertisement
+        });
+    }
     let disconnects = server.disconnect_handle();
     let arbiter = server.arbiter();
     let window = window_manager(status.clone(), Arc::clone(&control));
@@ -279,6 +288,7 @@ fn host(
         config_handle.clone(),
         autostart_handle.clone(),
         Some(text.clone()),
+        backend_capabilities,
     )
     .with_window(window.clone());
     let ipc = match start_ipc(&handles) {

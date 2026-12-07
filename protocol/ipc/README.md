@@ -42,6 +42,7 @@ at the root) and it is not an HTTP surface.
 | `version` | core package version |
 | `listener` | `port`, `listening`, `configuredPort`, `portSource` (`config`/`override`), `restartRequired`, `overridePort` |
 | `fingerprint` | colon-separated Host identity, or `null` |
+| `advertisement` | `host`, `port` the manual pairing path advertises |
 | `session` | `count`, `summary`, `activeClient`, `activePairingId` |
 | `text` | `state`, `label`, `notice` (`code`/`message`/`params`), `textFull`, `canRestore` |
 | `pairings` | `id`, `name`, `capabilities`, `connected` |
@@ -74,7 +75,7 @@ snapshot you applied (a resync can overtake an older delta).
 | `pairings_changed` | `pairings` | saved Pairings or connected flags changed |
 | `pairing_offer_changed` | `offer` | offer created, replaced, expired or consumed |
 | `pairing_pending_changed` | `pending` | request appeared or cleared |
-| `pairing_decided` | `id`, `clientName`, `approved`, `reason` | request approved/denied/expired |
+| `pairing_decided` | `id`, `clientName`, `approved`, `reasonCode`, `reason` | request approved/denied/expired |
 | `takeover_pending_changed` | `pending` | request appeared or cleared |
 | `takeover_decided` | `id`, `clientName`, `allowed`, `reason` | request allowed/denied/expired |
 | `autostart_changed` | `autostart` | applying/settled/failed |
@@ -120,6 +121,46 @@ Fields: `port`, `sensitivity`, `host_layout`, `autostart`,
 value in `set_ack` (and `config_changed` to other subscribers), and writes the
 file after the value has settled. An unknown field gets
 `unknown_field`; an invalid value gets `invalid_value`.
+
+## Pairing commands
+
+The window owns no pairing state; it asks the core and then displays the
+resulting deltas.
+
+| `kind` | Carries | Meaning |
+| --- | --- | --- |
+| `pairing_start` | — | create or replace the 120-second offer |
+| `pairing_cancel` | — | end the offer and deny a waiting request |
+| `pairing_approve` | `id` | approve the pending request |
+| `pairing_deny` | `id`, optional `reason` | deny the pending request |
+
+The reply is a plain `reply` on success (`pairing offer created`,
+`pairing offer cancelled`, `pairing approved`, `pairing denied`). A refusal is
+an `error` with a stable `code` and the core's English sentence:
+
+| `code` | Meaning |
+| --- | --- |
+| `pairing_offer_expired` | the 120-second offer had already expired |
+| `pairing_not_waiting` | the request is stale, decided or withdrawn |
+| `pairing_store_failed` | the pairing store could not be written |
+| `pairing_failed` | any other pairing failure; show `message` |
+
+Approval grants exactly the capabilities the Host's Input backend advertises;
+it never grants more, and it can never be granted by the window alone. The
+one-time secret goes only to the waiting Client connection, never across this
+channel. The core still enforces the HMAC proof, the one-time token, the five
+wrong attempts and the 120-second offer expiry.
+
+`pairing_deny.reason` is a stable code such as `denied_by_user` when the person
+at the Host pressed Deny; the core turns `denied_by_user`, `cancelled`,
+`expired`, `superseded`, `store_failed` and `client_left` into the existing
+English sentences the phone shows. Any other non-empty string is sent verbatim.
+Omitting it is the same as `denied_by_user`.
+
+`pairing_decided.reasonCode` always names why a request ended:
+`approved`, `denied_by_user`, `cancelled`, `expired`, `superseded`,
+`store_failed`, `client_left` or `denied` for free-form text. `reason` carries
+the sentence the phone received, or `null` on approval.
 
 ## Fixtures
 

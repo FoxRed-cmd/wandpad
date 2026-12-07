@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using Microsoft.UI.Composition.SystemBackdrops;
@@ -5,6 +6,7 @@ using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
+using Wandpad.HostWindow.Core.Consent;
 using Wandpad.HostWindow.Core.Ipc;
 using Wandpad.HostWindow.Core.ViewModels;
 using Windows.Graphics;
@@ -25,6 +27,12 @@ public sealed partial class MainWindow : Window, IWindowCommandSink
     private const int InitialHeight = 720;
     private const int SwShowNoActivate = 4;
 
+    private readonly PairingViewModel _pairings = ((App)Application.Current).Pairings;
+    private readonly DialogCoordinator _dialogs = ((App)Application.Current).Dialogs;
+    private bool _dialogPumpRunning;
+    private ContentDialog? _openDialog;
+    private DialogRequest? _openRequest;
+
     public MainWindow()
     {
         InitializeComponent();
@@ -40,6 +48,10 @@ public sealed partial class MainWindow : Window, IWindowCommandSink
 
         NavView.SelectedItem = StatusItem;
         ContentFrame.Navigate(typeof(Views.StatusPage));
+
+        _pairings.PropertyChanged += OnPairingsChanged;
+        _dialogs.Queue.Changed += OnDialogQueueChanged;
+        RootGrid.Loaded += (_, _) => _ = PumpDialogsAsync();
         StartupProbe.WriteIfRequested(this, RootGrid, dpi);
 
         VisibilityChanged += (_, _) => ReportVisibility();
@@ -206,7 +218,7 @@ public sealed partial class MainWindow : Window, IWindowCommandSink
                 await App.Startup!.DisconnectAsync();
                 break;
             case "about":
-                await ShowAboutAsync();
+                ShowAbout();
                 break;
             case "quit":
                 await QuitAsync();
@@ -214,8 +226,141 @@ public sealed partial class MainWindow : Window, IWindowCommandSink
         }
     }
 
-    /// <summary>About is a dialog so it does not add a taskbar window.</summary>
-    private async Task ShowAboutAsync()
+    /// <summary>
+    /// About shares the shell's one dialog lane, so it waits for an open
+    /// consent dialog instead of stacking on top of it.
+    /// </summary>
+    private void ShowAbout() => _dialogs.RequestAbout();
+
+    private void OnDialogQueueChanged(object? sender, EventArgs e)
+    {
+        // A request that vanished while its dialog was open (the phone gave up
+        // or the offer expired) must close rather than linger as stale state.
+        if (_openDialog is { } dialog
+            && _openRequest is { } request
+            && !_dialogs.Queue.Contains(request.Key)
+            && _dialogs.Queue.Current is null)
+        {
+            dialog.Hide();
+        }
+        _ = PumpDialogsAsync();
+    }
+
+    /// <summary>
+    /// The only place a dialog is shown. It drains the queue one dialog at a
+    /// time, so a pairing request raised from any page cannot stack.
+    /// </summary>
+    private async Task PumpDialogsAsync()
+    {
+        if (_dialogPumpRunning || RootGrid.XamlRoot is null)
+        {
+            return;
+        }
+
+        _dialogPumpRunning = true;
+        try
+        {
+            while (true)
+            {
+                var request = _dialogs.Queue.Dequeue();
+                if (request is null)
+                {
+                    break;
+                }
+
+                var dialog = CreateDialog(request);
+                if (dialog is null)
+                {
+                    _dialogs.Queue.Complete(request.Key);
+                    continue;
+                }
+
+                _openRequest = request;
+                _openDialog = dialog;
+                ContentDialogResult result;
+                try
+                {
+                    result = await dialog.ShowAsync();
+                }
+                finally
+                {
+                    _openDialog = null;
+                }
+
+                // A removed request was answered by the core already; a Deny
+                // must not be sent for a request that no longer exists.
+                var stillCurrent = ReferenceEquals(_dialogs.Queue.Current, request);
+                _dialogs.Queue.Complete(request.Key);
+                _openRequest = null;
+                if (stillCurrent)
+                {
+                    await HandleDialogResultAsync(request, result);
+                }
+            }
+        }
+        finally
+        {
+            _dialogPumpRunning = false;
+        }
+    }
+
+    private ContentDialog? CreateDialog(DialogRequest request) => request.Kind switch
+    {
+        DialogKind.PairingConsent => CreatePairingDialog(request.Pairing!),
+        DialogKind.About => CreateAboutDialog(),
+        // The takeover ticket adds its dialog here; the queue already carries it.
+        _ => null,
+    };
+
+    private ContentDialog CreatePairingDialog(PendingPairingView pending)
+    {
+        var content = new StackPanel { Spacing = 8 };
+        content.Children.Add(new TextBlock
+        {
+            Text = ResourceText.Format("PairingConsentBody", pending.ClientName),
+            TextWrapping = TextWrapping.Wrap,
+        });
+        content.Children.Add(new TextBlock
+        {
+            Text = ResourceText.Format("PairingConsentRemote", pending.Remote),
+            Foreground = SecondaryTextBrush(),
+        });
+        content.Children.Add(new TextBlock
+        {
+            Text = ResourceText.Get("PairingConsentHint"),
+            TextWrapping = TextWrapping.Wrap,
+            Foreground = SecondaryTextBrush(),
+        });
+
+        return new ContentDialog
+        {
+            XamlRoot = RootGrid.XamlRoot,
+            Title = ResourceText.Get("PairingConsentTitle"),
+            Content = content,
+            PrimaryButtonText = ResourceText.Get("PairingAllow"),
+            CloseButtonText = ResourceText.Get("PairingDeny"),
+            DefaultButton = ContentDialogButton.Primary,
+        };
+    }
+
+    private async Task HandleDialogResultAsync(DialogRequest request, ContentDialogResult result)
+    {
+        if (request.Kind != DialogKind.PairingConsent)
+        {
+            return;
+        }
+        if (result == ContentDialogResult.Primary)
+        {
+            await _pairings.AllowAsync();
+        }
+        else
+        {
+            // Deny tells the phone why in wording the core owns.
+            await _pairings.DenyAsync();
+        }
+    }
+
+    private ContentDialog CreateAboutDialog()
     {
         var status = App.Status;
         var content = new StackPanel { Spacing = 8 };
@@ -237,7 +382,7 @@ public sealed partial class MainWindow : Window, IWindowCommandSink
             Foreground = SecondaryTextBrush(),
         });
 
-        var dialog = new ContentDialog
+        return new ContentDialog
         {
             XamlRoot = RootGrid.XamlRoot,
             Title = ResourceText.Get("AboutTitle"),
@@ -245,7 +390,38 @@ public sealed partial class MainWindow : Window, IWindowCommandSink
             CloseButtonText = ResourceText.Get("AboutClose"),
             DefaultButton = ContentDialogButton.Close,
         };
-        await dialog.ShowAsync();
+    }
+
+    /// <summary>
+    /// A pairing command refused by the core is shown from every page: the
+    /// Allow that failed may have been clicked while the Pair page was not
+    /// open. Known codes become resources; unknown ones keep the core's text.
+    /// </summary>
+    private void OnPairingsChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (!DispatcherQueue.HasThreadAccess)
+        {
+            DispatcherQueue.TryEnqueue(() => OnPairingsChanged(sender, e));
+            return;
+        }
+
+        if (e.PropertyName is not (nameof(PairingViewModel.Failure)
+            or nameof(PairingViewModel.HasFailure)))
+        {
+            return;
+        }
+
+        if (_pairings.Failure is not { } failure)
+        {
+            ShellNoticeBar.IsOpen = false;
+            return;
+        }
+
+        ShellNoticeBar.Title = ResourceText.Get("PairingProblemTitle");
+        ShellNoticeBar.Message = ResourceText.Notice(
+            failure,
+            ResourceKeys.PairingError(failure.Code));
+        ShellNoticeBar.IsOpen = true;
     }
 
     /// <summary>

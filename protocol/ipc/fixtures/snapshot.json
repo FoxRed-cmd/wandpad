@@ -13,6 +13,10 @@
       "overridePort": null
     },
     "fingerprint": "AA:BB:CC",
+    "advertisement": {
+      "host": "192.168.1.10",
+      "port": 17321
+    },
     "session": {
       "count": 1,
       "summary": "1 active Session",

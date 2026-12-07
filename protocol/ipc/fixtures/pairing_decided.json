@@ -5,5 +5,6 @@
   "id": "request-1",
   "clientName": "Phone B",
   "approved": true,
+  "reasonCode": "approved",
   "reason": null
 }

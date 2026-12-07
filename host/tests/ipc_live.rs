@@ -20,13 +20,13 @@ use common::{
 use wandpad::arbiter::Arbiter;
 use wandpad::autostart::{Applier, AutostartHandle, AutostartPhase};
 use wandpad::config::Config;
-use wandpad::ipc::{self, Client};
+use wandpad::ipc::{self, Client, ClientError};
 use wandpad::ipc_protocol::{
     AutostartStateName, ConfigView, ErrorCode, HostSnapshot, ServerMessage, SessionEventKind,
 };
 use wandpad::live::HostHandles;
 use wandpad::net::{DisconnectHandle, Server};
-use wandpad::pairing::{PairSubmission, PairingManager, PairingOffer};
+use wandpad::pairing::{PairDecision, PairSubmission, PairingManager, PairingOffer};
 use wandpad::proto::Capability;
 use wandpad::session::SessionConfig;
 use wandpad::settings::{ConfigField, ConfigHandle};
@@ -63,6 +63,14 @@ struct Core {
 
 impl Core {
     fn start(label: &str, autostart: Option<Arc<Applier>>) -> Self {
+        Self::start_with(label, autostart, wandpad::input::Capabilities::ALL)
+    }
+
+    fn start_with(
+        label: &str,
+        autostart: Option<Arc<Applier>>,
+        capabilities: wandpad::input::Capabilities,
+    ) -> Self {
         let dir = TempDir::new(label);
         let identity = generate_identity(dir.path());
         let certificate = identity.certificate().clone();
@@ -78,7 +86,7 @@ impl Core {
         let server = runtime
             .block_on(Server::bind_with_status(
                 ("127.0.0.1", 0),
-                Arc::new(wandpad::input::FakeBackend::new()),
+                Arc::new(wandpad::input::FakeBackend::with_capabilities(capabilities)),
                 None,
                 SessionConfig::default(),
                 status.clone(),
@@ -87,6 +95,7 @@ impl Core {
             ))
             .expect("bind the test listener");
         let address = server.local_addr().expect("read the listener address");
+        pairing.configure(advertisement(address.port()));
         let arbiter = server.arbiter();
         let disconnects = server.disconnect_handle();
         let (shutdown, stopped) = tokio::sync::oneshot::channel();
@@ -116,6 +125,7 @@ impl Core {
             config.clone(),
             autostart.clone(),
             None,
+            capabilities,
         );
         let name = channel_name();
         let ipc = ipc::Server::start(&name, handles).expect("start the local channel");
@@ -844,4 +854,332 @@ fn the_documented_config_view_matches_the_typed_core_config() {
     let (_client, snapshot) = core.subscribe();
     let expected = ConfigView::from(core.config.config());
     assert_eq!(snapshot.config, expected);
+}
+
+#[test]
+fn pairing_start_creates_an_offer_and_cancel_ends_it_over_the_channel() {
+    let core = Core::start("ipc-pairing-start", None);
+    let (mut subscriber, snapshot) = core.subscribe();
+    assert!(snapshot.pairing_offer.is_none());
+    assert_eq!(
+        snapshot.advertisement.port,
+        core.address.port(),
+        "the manual path advertises the live listener"
+    );
+
+    let mut client = Client::connect(&core.name).expect("connect the window");
+    assert_eq!(
+        client.pairing_start().expect("start a pairing offer"),
+        "pairing offer created"
+    );
+
+    let message = wait_for(&mut subscriber, |message| {
+        matches!(
+            message,
+            ServerMessage::PairingOfferChanged { offer: Some(_), .. }
+        )
+    });
+    let ServerMessage::PairingOfferChanged {
+        offer: Some(offer), ..
+    } = message
+    else {
+        unreachable!()
+    };
+    assert_eq!(offer.code.len(), 6);
+    assert_eq!(offer.code_display.len(), 7);
+    assert!(offer.uri.starts_with("wandpad://pair?"));
+    assert!(offer.uri.contains("token="));
+    assert_eq!(offer.host, snapshot.advertisement.host);
+    assert_eq!(offer.port, core.address.port());
+    assert!(offer.expires_in_secs <= 120 && offer.expires_in_secs > 0);
+
+    assert_eq!(
+        client.pairing_cancel().expect("cancel the offer"),
+        "pairing offer cancelled"
+    );
+    wait_for(&mut subscriber, |message| {
+        matches!(
+            message,
+            ServerMessage::PairingOfferChanged { offer: None, .. }
+        )
+    });
+    assert!(core.pairing.current_pairing(Instant::now()).is_none());
+}
+
+#[test]
+fn approving_over_the_channel_grants_only_the_backend_capabilities_and_never_sends_the_secret() {
+    let core = Core::start_with(
+        "ipc-pairing-approve",
+        None,
+        wandpad::input::Capabilities::MOUSE_ONLY,
+    );
+    let (mut subscriber, _) = core.subscribe();
+
+    let offer = core.start_offer();
+    wait_for(&mut subscriber, |message| {
+        matches!(
+            message,
+            ServerMessage::PairingOfferChanged { offer: Some(_), .. }
+        )
+    });
+    let id = core.submit(&offer, "Phone C");
+    wait_for(&mut subscriber, |message| {
+        matches!(
+            message,
+            ServerMessage::PairingPendingChanged {
+                pending: Some(_),
+                ..
+            }
+        )
+    });
+
+    let mut client = Client::connect(&core.name).expect("connect the window");
+    assert_eq!(
+        client.pairing_approve(&id).expect("approve the request"),
+        "pairing approved"
+    );
+
+    let mut received = Vec::new();
+    let message = wait_for(&mut subscriber, |message| {
+        matches!(message, ServerMessage::PairingDecided { .. })
+    });
+    let ServerMessage::PairingDecided {
+        approved,
+        reason_code,
+        reason,
+        ..
+    } = message.clone()
+    else {
+        unreachable!()
+    };
+    assert!(approved);
+    assert_eq!(reason_code, "approved");
+    assert!(reason.is_none());
+    received.push(message);
+
+    let message = wait_for(&mut subscriber, |message| {
+        matches!(
+            message,
+            ServerMessage::PairingsChanged { pairings, .. } if pairings.len() == 1
+        )
+    });
+    let ServerMessage::PairingsChanged { pairings, .. } = &message else {
+        unreachable!()
+    };
+    assert_eq!(pairings[0].name, "Phone C");
+    assert_eq!(
+        pairings[0].capabilities,
+        vec![Capability::Mouse],
+        "a mouse-only Host never grants the keyboard"
+    );
+    received.push(message);
+
+    // The secret is persisted for the phone and appears in no local-channel
+    // message: the window only ever needs to know that the pairing exists.
+    let stored = std::fs::read_to_string(core.dir.path().join("pairings.toml"))
+        .expect("the pairing store is written");
+    let secret = stored
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("secret = \""))
+        .and_then(|rest| rest.strip_suffix('"'))
+        .expect("the store has a secret");
+    assert_eq!(secret.len(), 64);
+    for message in &received {
+        let text = serde_json::to_string(message).expect("serialise the message");
+        assert!(
+            !text.contains(secret),
+            "the pairing secret must never cross the local channel"
+        );
+    }
+}
+
+#[test]
+fn denying_over_the_channel_tells_the_phone_why() {
+    let core = Core::start("ipc-pairing-deny-command", None);
+    let (mut subscriber, _) = core.subscribe();
+    let offer = core.start_offer();
+    wait_for(&mut subscriber, |message| {
+        matches!(
+            message,
+            ServerMessage::PairingOfferChanged { offer: Some(_), .. }
+        )
+    });
+    let id = core.submit(&offer, "Phone C");
+    wait_for(&mut subscriber, |message| {
+        matches!(
+            message,
+            ServerMessage::PairingPendingChanged {
+                pending: Some(_),
+                ..
+            }
+        )
+    });
+
+    let mut client = Client::connect(&core.name).expect("connect the window");
+    assert_eq!(
+        client
+            .pairing_deny(&id, Some("denied_by_user"))
+            .expect("deny the request"),
+        "pairing denied"
+    );
+
+    let message = wait_for(&mut subscriber, |message| {
+        matches!(message, ServerMessage::PairingDecided { .. })
+    });
+    let ServerMessage::PairingDecided {
+        approved,
+        reason_code,
+        reason,
+        ..
+    } = message
+    else {
+        unreachable!()
+    };
+    assert!(!approved);
+    assert_eq!(reason_code, "denied_by_user");
+    assert_eq!(
+        reason.as_deref(),
+        Some("the Host denied the pairing request")
+    );
+
+    // The waiting phone observes the same sentence the window shows.
+    let decision = core.runtime().block_on(core.pairing.wait_for_decision(&id));
+    assert_eq!(
+        decision,
+        PairDecision::Denied("the Host denied the pairing request".to_owned())
+    );
+    assert!(core.pairing.pairings().is_empty());
+    assert!(core.pairing.current_pairing(Instant::now()).is_none());
+
+    // A second decision on the same id is a typed refusal, not a lie.
+    match client
+        .pairing_deny(&id, Some("denied_by_user"))
+        .expect_err("the request is gone")
+    {
+        ClientError::Refused { code, .. } => assert_eq!(code, ErrorCode::PairingNotWaiting),
+        other => panic!("expected a typed refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_stale_id_is_refused_for_approve_and_deny() {
+    let core = Core::start("ipc-pairing-stale", None);
+    let mut client = Client::connect(&core.name).expect("connect the window");
+
+    for error in [
+        client.pairing_approve("gone").expect_err("no such request"),
+        client
+            .pairing_deny("gone", None)
+            .expect_err("no such request"),
+    ] {
+        match error {
+            ClientError::Refused { code, message } => {
+                assert_eq!(code, ErrorCode::PairingNotWaiting);
+                assert!(message.contains("no longer waiting"), "{message}");
+            }
+            other => panic!("expected a typed refusal, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn the_core_refuses_an_approval_after_the_offer_expired() {
+    let core = Core::start("ipc-pairing-expiry", None);
+    let (mut subscriber, _) = core.subscribe();
+    let offer = core.start_offer();
+    wait_for(&mut subscriber, |message| {
+        matches!(
+            message,
+            ServerMessage::PairingOfferChanged { offer: Some(_), .. }
+        )
+    });
+    let id = core.submit(&offer, "Phone C");
+    wait_for(&mut subscriber, |message| {
+        matches!(
+            message,
+            ServerMessage::PairingPendingChanged {
+                pending: Some(_),
+                ..
+            }
+        )
+    });
+
+    core.pairing
+        .expire_due(Instant::now() + Duration::from_secs(121));
+
+    // The window is told why the request ended, not just that it vanished.
+    let message = wait_for(&mut subscriber, |message| {
+        matches!(message, ServerMessage::PairingDecided { .. })
+    });
+    let ServerMessage::PairingDecided {
+        approved,
+        reason_code,
+        reason,
+        ..
+    } = message
+    else {
+        unreachable!()
+    };
+    assert!(!approved);
+    assert_eq!(reason_code, "expired");
+    assert_eq!(reason.as_deref(), Some("the pairing offer expired"));
+    wait_for(&mut subscriber, |message| {
+        matches!(
+            message,
+            ServerMessage::PairingOfferChanged { offer: None, .. }
+        )
+    });
+
+    // An approval cannot resurrect an expired offer, even with the right id.
+    let mut client = Client::connect(&core.name).expect("connect the window");
+    match client.pairing_approve(&id).expect_err("the offer expired") {
+        ClientError::Refused { code, message } => {
+            assert_eq!(code, ErrorCode::PairingNotWaiting);
+            assert!(message.contains("no longer waiting"), "{message}");
+        }
+        other => panic!("expected a typed refusal, got {other:?}"),
+    }
+    assert!(
+        core.pairing.pairings().is_empty(),
+        "an expired offer stores nothing"
+    );
+}
+
+#[test]
+fn five_wrong_codes_still_expire_the_offer_and_the_channel_shows_it() {
+    let core = Core::start("ipc-pairing-attempts", None);
+    let (mut subscriber, _) = core.subscribe();
+    let offer = core.start_offer();
+    wait_for(&mut subscriber, |message| {
+        matches!(
+            message,
+            ServerMessage::PairingOfferChanged { offer: Some(_), .. }
+        )
+    });
+    let wrong = if offer.code == "000000" {
+        "111111"
+    } else {
+        "000000"
+    };
+    let remote = "127.0.0.1".parse().expect("an IP address");
+    let now = Instant::now();
+    for _ in 0..4 {
+        assert!(matches!(
+            core.pairing.submit_pair(wrong, "Phone X", remote, now),
+            PairSubmission::Rejected(_)
+        ));
+        assert!(core.pairing.current_pairing(now).is_some());
+    }
+    assert!(matches!(
+        core.pairing.submit_pair(wrong, "Phone X", remote, now),
+        PairSubmission::Rejected(_)
+    ));
+
+    wait_for(&mut subscriber, |message| {
+        matches!(
+            message,
+            ServerMessage::PairingOfferChanged { offer: None, .. }
+        )
+    });
+    assert!(core.pairing.current_pairing(now).is_none());
 }

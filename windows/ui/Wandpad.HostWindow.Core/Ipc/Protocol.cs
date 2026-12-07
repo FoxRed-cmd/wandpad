@@ -31,6 +31,9 @@ public sealed record ListenerState(
     bool RestartRequired,
     int? OverridePort);
 
+/// <summary>The address the manual pairing path advertises.</summary>
+public sealed record AdvertisementView(string Host, int Port);
+
 /// <summary>The active Session as the Host window shows it.</summary>
 public sealed record SessionState(
     int Count,
@@ -91,6 +94,7 @@ public sealed record HostSnapshot(
     string Version,
     ListenerState Listener,
     string? Fingerprint,
+    AdvertisementView Advertisement,
     SessionState Session,
     TextStateView Text,
     List<PairingView> Pairings,
@@ -102,7 +106,12 @@ public sealed record HostSnapshot(
     Notice? ConfigWarning);
 
 /// <summary>A decision the core already made, kept for the next page that needs it.</summary>
-public sealed record PairingDecision(string Id, string ClientName, bool Approved, string? Reason);
+public sealed record PairingDecision(
+    string Id,
+    string ClientName,
+    bool Approved,
+    string ReasonCode,
+    string? Reason);
 
 /// <summary>A takeover decision the core already made.</summary>
 public sealed record TakeoverDecision(string Id, string ClientName, bool Allowed, string? Reason);
@@ -157,6 +166,7 @@ public sealed record PairingDecidedMessage(
     string Id,
     string ClientName,
     bool Approved,
+    string ReasonCode,
     string? Reason) : RevisionedMessage(Revision);
 
 public sealed record TakeoverPendingChangedMessage(long Revision, TakeoverPendingView? Pending)
@@ -187,7 +197,13 @@ public sealed record ConfigErrorMessage(int Proto, string? Field, string Code, s
     : HostMessage;
 
 /// <summary>One message from a client, used by the fixture tests.</summary>
-public sealed record ClientMessage(string Kind, int Proto, string? Field, JsonElement? Value);
+public sealed record ClientMessage(
+    string Kind,
+    int Proto,
+    string? Field,
+    JsonElement? Value,
+    string? Id = null,
+    string? Reason = null);
 
 /// <summary>Parses the Host's newline-delimited JSON messages.</summary>
 public static class HostMessageParser
@@ -247,6 +263,7 @@ public static class HostMessageParser
                 RequiredString(root, "id"),
                 RequiredString(root, "clientName"),
                 RequiredBool(root, "approved"),
+                RequiredString(root, "reasonCode"),
                 OptionalString(root, "reason")),
             "takeover_pending_changed" => new TakeoverPendingChangedMessage(
                 RequiredLong(root, "revision"),
@@ -334,6 +351,10 @@ public static class ClientMessageParser
         "text_open",
         "quit",
         "window_visible",
+        "pairing_start",
+        "pairing_cancel",
+        "pairing_approve",
+        "pairing_deny",
     ];
 
     /// <summary>Parse one client line, refusing an unknown kind.</summary>
@@ -350,15 +371,23 @@ public static class ClientMessageParser
         JsonElement? value = root.TryGetProperty("value", out var element)
             ? element.Clone()
             : null;
+        var id = HostMessageParser.OptionalString(root, "id");
+        var reason = HostMessageParser.OptionalString(root, "reason");
         if (kind == "set" && (field is null || value is null))
         {
             throw new FormatException("a set needs a field and a value");
+        }
+        if ((kind is "pairing_approve" or "pairing_deny") && id is null)
+        {
+            throw new FormatException($"{kind} needs an id");
         }
         return new ClientMessage(
             kind,
             HostMessageParser.RequiredInt(root, "proto"),
             field,
-            value);
+            value,
+            id,
+            reason);
     }
 }
 
@@ -375,6 +404,24 @@ public static class ClientMessages
     public static string Set(string field, object? value) =>
         JsonSerializer.Serialize(new SetLine(ProtocolVersion.Current, "set", field, value), Options);
 
+    /// <summary>Create (or replace) the one-time pairing offer.</summary>
+    public static string PairingStart() => Command("pairing_start");
+
+    /// <summary>Cancel the live pairing offer.</summary>
+    public static string PairingCancel() => Command("pairing_cancel");
+
+    /// <summary>Approve one pending pairing request.</summary>
+    public static string PairingApprove(string id) =>
+        JsonSerializer.Serialize(
+            new IdLine(ProtocolVersion.Current, "pairing_approve", id),
+            Options);
+
+    /// <summary>Deny one pending pairing request with a stable reason code.</summary>
+    public static string PairingDeny(string id, string? reason) =>
+        JsonSerializer.Serialize(
+            new DenyLine(ProtocolVersion.Current, "pairing_deny", id, reason),
+            Options);
+
     /// <summary>Report whether the window is shown and not minimized.</summary>
     public static string WindowVisible(bool visible) =>
         JsonSerializer.Serialize(
@@ -384,6 +431,10 @@ public static class ClientMessages
     private sealed record CommandLine(int Proto, string Kind);
 
     private sealed record SetLine(int Proto, string Kind, string Field, object? Value);
+
+    private sealed record IdLine(int Proto, string Kind, string Id);
+
+    private sealed record DenyLine(int Proto, string Kind, string Id, string? Reason);
 
     private sealed record WindowVisibleLine(int Proto, string Kind, bool Visible);
 }

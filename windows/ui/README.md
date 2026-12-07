@@ -10,7 +10,8 @@ Host core over the local channel, and the footer carries Disconnect, About and
 Quit. The window is a projection: it keeps no authoritative state and writes no
 config. Ticket #28 made the core the owner of the window's lifetime: the tray,
 a second launch and `wandpad pair` start or focus the window, and a window
-opened on its own starts the core.
+opened on its own starts the core. Ticket #29 adds the Pair page and the modal
+Pairing consent dialog.
 
 ## Layout
 
@@ -68,7 +69,6 @@ The tests cover the bridge and view models, not rendering:
   failure, Session ended - moves the view models;
 - a stale delta is dropped after a snapshot, and a delta before the snapshot is
   ignored (a `config_error` can legally arrive there);
-- a snapshot populates every Settings field and the live port;
 - an accepted `set_ack` replaces an optimistic settings edit; `config_error`
   and `invalid_value` show their reason and a rejected value reverts;
 - autostart applying then failed reverts the switch and keeps the reason;
@@ -84,7 +84,17 @@ The tests cover the bridge and view models, not rendering:
 - `window_show` and `window_navigate` reach the window command sink without
   being mistaken for state, and `window_visible` is written as a protocol line;
 - `disconnect`, `set`, `text_open` and `quit` are written as protocol lines;
-  Quit waits for the Host's reply and gives up cleanly when there is none.
+  Quit waits for the Host's reply and gives up cleanly when there is none;
+- the Pair projection shows the offer's code, URI and manual address, counts
+  down and stops at zero, and clears when the offer disappears;
+- `pairing_start`, `pairing_cancel`, `pairing_approve` (with its id) and
+  `pairing_deny` (with its reason) are written as protocol lines; a typed
+  refusal is a result and does not end the connection;
+- a denial keeps its stable reason code plus the sentence the phone received,
+  and an unknown code falls back to the core's text;
+- the QR geometry has a four-module quiet zone and stays inside its bounds;
+- the dialog lane deduplicates, serialises About and Pairing consent, removes a
+  request that disappeared, and already carries a Takeover request (#30).
 
 The startup tests use a scripted transport, a fake core launcher and a fake
 clock, so they never wait on a real pipe or a real process.
@@ -147,6 +157,10 @@ The bridge mirrors the Rust core's rules exactly:
 - `disconnect` is sent immediately and has no confirmation. `quit` is sent,
   waited on for up to two seconds, then the window closes whether or not the
   reply arrived.
+- `pairing_start`, `pairing_cancel`, `pairing_approve` and `pairing_deny` are
+  commands; their reply is plain text and a refusal is a typed `error` with a
+  stable code. An `error` that answers an outstanding command keeps the
+  connection open; an unexpected connection-level one still ends it.
 - A missing pipe is not shown as a dead end: the window starts the core and
   retries. A pipe that closes while the window is open is "Host has stopped";
   it offers Start Host and Close and hides every stale value. A core that
@@ -156,13 +170,27 @@ The bridge mirrors the Rust core's rules exactly:
   decisions are truthful. `window_show` with `focus: false` is the #30 seam for
   raising the window without stealing focus.
 
+## The QR code
+
+The Pair page draws the `wandpad://pair?...` URI as one WinUI `Path` of closed
+polygon outlines, inside a `Viewbox`. That is vector geometry at every scale:
+there is no bitmap, no image file and no web view, so the code stays crisp when
+the window is resized or the monitor scaling changes. The path comes from
+`Net.Codecrete.QrCodeGenerator` (MIT, zero dependency, .NET Standard 2.0): the
+core library exposes `QrCodeDrawing.Build`, which returns polygons in module
+units with the standard four-module quiet zone, and only the view turns that
+into a `PathGeometry`.
+
 ## Strings
 
 Every user-visible string is in `Strings/en-US/Resources.resw` and is applied
-with `x:Uid`. The core exposes stable codes (`text_restore_failed`,
-`config_write_failed`, `host_stopped`, ...); the view layer maps a code to a
-resource key (`ResourceKeys` in the core library) and falls back to the core's
-English `message` for an unknown code. Only English ships in this cycle
+with `x:Uid` in XAML or `ResourceText` in code; neither view code nor the core
+library carries a visible sentence. The core exposes stable codes
+(`text_restore_failed`, `pairing_not_waiting`, `pairing_offer_expired`,
+`host_stopped`, ...); the view layer maps a code to a resource key
+(`ResourceKeys` in the core library) and falls back to the core's English
+`message` for an unknown code. A `Notice` may carry parameters; the view
+formats the resource with them in order. Only English ships in this cycle
 (ADR-0007), but the plumbing is data, not code.
 
 ## Publish settings that mattered
@@ -251,6 +279,29 @@ Not verified here: a clean Windows 10 VM, offline/non-administrator install,
 150%/200% scaling, two monitors, Narrator, and a phone Session driven from a
 real Client. See the pending list below.
 
+## End-to-end smoke verified for #29
+
+On the same Windows 11 26100 machine, with the published window against an
+isolated real core (`--input fake --port 0`, a temporary `APPDATA` and
+`WANDPAD_INSTANCE_NAME`):
+
+- The Pair page opened from `NavigationView` and showed Create 6-digit code.
+- Create 6-digit code made the core emit an offer; the page showed the six-digit
+  code and live countdown (read through UI Automation) and built the vector QR
+  from the core's URI; the manual address and port matched the snapshot,
+  including the real port behind `--port 0`.
+- New code replaced the offer (a different code in a fresh snapshot).
+- Cancel ended the offer in the core; the page returned to the empty state.
+- No image file is written; the QR is a vector `Path` from the core's URI.
+- With a scripted pipe Host, a `pairing_pending_changed` delta raised one modal
+  `ContentDialog` while the Settings page was open. It named "Phone B" and its
+  address; Allow wrote `{"kind":"pairing_approve","id":"request-1"}`. A second
+  pending request (Phone C) raised a second dialog only after the first closed;
+  Deny wrote `{"kind":"pairing_deny","id":"request-2","reason":"denied_by_user"}`.
+
+Not verified: scanning the QR with a real phone, and Allow/Deny against a real
+phone request over TLS. Those need a phone and are on the pending list.
+
 ## Settings, autostart and the full-text action (#31)
 
 The Settings page is a projection of the core's config, not a local copy:
@@ -334,15 +385,15 @@ Get-Content "$env:TEMP\wandpad-probe.json"
 
 - **#30** uses `window_show` with `focus: false` for a takeover raise that does
   not steal focus. The core already accepts the flag and the window already
-  calls `ShowWindow(SW_SHOWNOACTIVATE)` for it; the consent dialog is what is
-  missing.
-- **#29 / #30** add the Pairing and Takeover consent dialogs. The snapshot
-  already carries `pairingPending` and `takeoverPending`, and the view models
-  expose them, so the dialogs bind to data rather than polling.
+  calls `ShowWindow(SW_SHOWNOACTIVATE)` for it. It also adds Takeover to the
+  shell's dialog lane: `DialogKind.TakeoverConsent`, the `DialogRequest.Takeover`
+  payload and the queue already exist; add the mapping beside
+  `DialogCoordinator.SyncPairing` and a dialog branch in `MainWindow`. The
+  takeover deadline and consent semantics stay entirely in the core.
 - **#32** adds the Clients page (list, live connected state, revoke with
   confirmation, immediate Disconnect). The snapshot already carries
   `pairings` with `connected`, and the footer Disconnect already works.
-- **#33** adds the Pair page and the consent dialogs. `pairingPending`,
-  `takeoverPending`, `pairingOffer` and the typed decisions are already in the
-  contract and the view models; #31 leaves the full-text `InfoBar` on Status
-  and does not duplicate it on the placeholder pages.
+- **#33** adds the Pair page and the consent dialogs. #29 implements them:
+  `PairingViewModel` exposes the offer, code, countdown and decision notices;
+  `DialogCoordinator` maps `pairingPending` to one queued dialog. #33 inherits
+  the same lane for Takeover.

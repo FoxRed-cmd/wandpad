@@ -129,6 +129,27 @@ pub enum ClientMessage {
     Quit {
         proto: u32,
     },
+    /// Create (or replace) the one-time pairing offer.
+    PairingStart {
+        proto: u32,
+    },
+    /// Cancel the live offer and deny any waiting request.
+    PairingCancel {
+        proto: u32,
+    },
+    /// Approve the pending request with the backend's capabilities.
+    PairingApprove {
+        proto: u32,
+        id: String,
+    },
+    /// Deny the pending request with a reason the phone can read.
+    PairingDeny {
+        proto: u32,
+        id: String,
+        /// A stable code such as `denied_by_user`, or free-form text.
+        #[serde(default)]
+        reason: Option<String>,
+    },
     /// Change one setting. `field` is one of `settings::ConfigField`.
     Set {
         proto: u32,
@@ -193,6 +214,37 @@ impl ClientMessage {
         }
     }
 
+    /// Create a pairing offer.
+    pub fn pairing_start() -> Self {
+        Self::PairingStart {
+            proto: PROTO_VERSION,
+        }
+    }
+
+    /// Cancel the live pairing offer.
+    pub fn pairing_cancel() -> Self {
+        Self::PairingCancel {
+            proto: PROTO_VERSION,
+        }
+    }
+
+    /// Approve one pending pairing request.
+    pub fn pairing_approve(id: impl Into<String>) -> Self {
+        Self::PairingApprove {
+            proto: PROTO_VERSION,
+            id: id.into(),
+        }
+    }
+
+    /// Deny one pending pairing request with a stable reason code.
+    pub fn pairing_deny(id: impl Into<String>, reason: Option<String>) -> Self {
+        Self::PairingDeny {
+            proto: PROTO_VERSION,
+            id: id.into(),
+            reason,
+        }
+    }
+
     /// The protocol version the message claims to speak.
     pub fn proto(&self) -> u32 {
         match self {
@@ -204,6 +256,10 @@ impl ClientMessage {
             | Self::Disconnect { proto }
             | Self::TextOpen { proto }
             | Self::Quit { proto }
+            | Self::PairingStart { proto }
+            | Self::PairingCancel { proto }
+            | Self::PairingApprove { proto, .. }
+            | Self::PairingDeny { proto, .. }
             | Self::Set { proto, .. }
             | Self::WindowVisible { proto, .. } => *proto,
         }
@@ -215,6 +271,10 @@ impl ClientMessage {
             Self::Hello { .. }
             | Self::Subscribe { .. }
             | Self::Set { .. }
+            | Self::PairingStart { .. }
+            | Self::PairingCancel { .. }
+            | Self::PairingApprove { .. }
+            | Self::PairingDeny { .. }
             | Self::WindowVisible { .. } => None,
             Self::Show { .. } => Some(Command::Show),
             Self::Status { .. } => Some(Command::Status),
@@ -222,6 +282,19 @@ impl ClientMessage {
             Self::Disconnect { .. } => Some(Command::Disconnect),
             Self::TextOpen { .. } => Some(Command::TextOpen),
             Self::Quit { .. } => Some(Command::Quit),
+        }
+    }
+
+    /// The pairing command, if this message is one.
+    pub fn as_pairing(&self) -> Option<PairingCommand<'_>> {
+        match self {
+            Self::PairingStart { .. } => Some(PairingCommand::Start),
+            Self::PairingCancel { .. } => Some(PairingCommand::Cancel),
+            Self::PairingApprove { id, .. } => Some(PairingCommand::Approve(id)),
+            Self::PairingDeny { id, reason, .. } => {
+                Some(PairingCommand::Deny(id, reason.as_deref()))
+            }
+            _ => None,
         }
     }
 
@@ -250,6 +323,19 @@ impl ClientMessage {
             _ => None,
         }
     }
+}
+
+/// One pairing command carried by a [`ClientMessage`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairingCommand<'a> {
+    /// Create (or replace) the offer.
+    Start,
+    /// Clear the offer and deny a waiting request.
+    Cancel,
+    /// Approve the pending request with the core's backend capabilities.
+    Approve(&'a str),
+    /// Deny the pending request; the reason is a code or free-form text.
+    Deny(&'a str, Option<&'a str>),
 }
 
 /// Turn a `set` field name and JSON value into a typed setting.
@@ -303,6 +389,14 @@ pub enum ErrorCode {
     Forbidden,
     /// The debounced config write failed.
     ConfigWriteFailed,
+    /// The pairing offer expired before the decision.
+    PairingOfferExpired,
+    /// The pairing request is no longer waiting (stale, decided or withdrawn).
+    PairingNotWaiting,
+    /// The pairing store could not be written.
+    PairingStoreFailed,
+    /// Any other pairing failure; `message` is the core's English text.
+    PairingFailed,
 }
 
 /// One message from the Host.
@@ -386,6 +480,8 @@ pub enum ServerMessage {
         id: String,
         client_name: String,
         approved: bool,
+        /// A stable reason code such as `denied_by_user` or `expired`.
+        reason_code: String,
         reason: Option<String>,
     },
     TakeoverPendingChanged {
@@ -570,7 +666,8 @@ pub fn parse_client_message(line: &str) -> Result<ClientMessage, ProtocolError> 
 
     match kind.as_str() {
         "hello" | "subscribe" | "show" | "status" | "pair" | "disconnect" | "text_open"
-        | "quit" | "set" | "window_visible" => serde_json::from_value(value).map_err(|error| {
+        | "quit" | "set" | "window_visible" | "pairing_start" | "pairing_cancel"
+        | "pairing_approve" | "pairing_deny" => serde_json::from_value(value).map_err(|error| {
             ProtocolError::bad_request(format!("invalid {kind} message: {error}"))
         }),
         _ => Err(ProtocolError::unknown_command(&kind)),
@@ -587,6 +684,8 @@ pub struct HostSnapshot {
     pub listener: ListenerState,
     /// The Host identity fingerprint in colon-separated uppercase hex.
     pub fingerprint: Option<String>,
+    /// The LAN address and port the manual pairing path advertises.
+    pub advertisement: AdvertisementView,
     /// The one Session summary.
     pub session: SessionState,
     /// Full-text state and the restore affordance.
@@ -633,6 +732,16 @@ pub struct ListenerState {
     pub restart_required: bool,
     /// The `--port` value, when one is active.
     pub override_port: Option<u16>,
+}
+
+/// The address the manual pairing path advertises.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdvertisementView {
+    /// The LAN address or host name a phone should connect to.
+    pub host: String,
+    /// The TCP port the listener bound.
+    pub port: u16,
 }
 
 /// The active Session as the Host window shows it.
@@ -847,6 +956,10 @@ mod tests {
                 override_port: None,
             },
             fingerprint: None,
+            advertisement: AdvertisementView {
+                host: "192.168.1.10".to_owned(),
+                port: 17321,
+            },
             session: SessionState {
                 count: 0,
                 summary: "no active Session".to_owned(),
@@ -898,6 +1011,28 @@ mod tests {
             let parsed: ServerMessage = serde_json::from_str(&text).expect("parse");
             assert_eq!(parsed, message);
         }
+    }
+
+    #[test]
+    fn pairing_client_commands_round_trip_with_their_fields() {
+        for message in [
+            ClientMessage::pairing_start(),
+            ClientMessage::pairing_cancel(),
+            ClientMessage::pairing_approve("request-1"),
+            ClientMessage::pairing_deny("request-1", Some("denied_by_user".to_owned())),
+        ] {
+            let text = serde_json::to_string(&message).expect("serialise");
+            let parsed: ClientMessage = serde_json::from_str(&text).expect("parse");
+            assert_eq!(parsed, message);
+        }
+        let deny: ClientMessage =
+            serde_json::from_str(r#"{"proto":1,"kind":"pairing_deny","id":"request-1"}"#)
+                .expect("a deny without a reason is valid");
+        assert_eq!(
+            deny.as_pairing(),
+            Some(PairingCommand::Deny("request-1", None))
+        );
+        assert!(ClientMessage::pairing_start().as_command().is_none());
     }
 
     #[test]

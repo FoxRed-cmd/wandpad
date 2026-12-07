@@ -1,5 +1,6 @@
 using System.Globalization;
 using Microsoft.Windows.ApplicationModel.Resources;
+using Wandpad.HostWindow.Core.Ipc;
 
 namespace Wandpad.HostWindow;
 
@@ -20,6 +21,23 @@ internal static class ResourceText
 
     /// <summary>The resource for a key, or <c>null</c> when this build has none.</summary>
     public static string? Lookup(string key) => LookupOrNull(key);
+
+    /// <summary>
+    /// Render a code-bearing notice: a known resource is formatted with the
+    /// notice's parameters, and an unknown code falls back to the core's
+    /// English sentence.
+    /// </summary>
+    public static string Notice(Notice notice, string? key)
+    {
+        if (string.IsNullOrEmpty(key))
+        {
+            return notice.Message;
+        }
+        object?[] values = notice.Params is null
+            ? Array.Empty<object?>()
+            : notice.Params.Values.Cast<object?>().ToArray();
+        return values.Length == 0 ? Load(key, notice.Message) : Format(key, values);
+    }
 
     /// <summary>
     /// MRT Core throws when a key is absent from the PRI. A missing string is a
