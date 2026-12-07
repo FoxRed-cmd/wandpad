@@ -100,6 +100,12 @@ pub fn dispatch(command: Command, handles: &HostHandles) -> ServerMessage {
                 "no active Session".to_owned()
             }
         }
+        Command::Quit => {
+            // The headless core waits on this flag, so the reply is queued
+            // before the core begins shutting the listener down.
+            handles.control().request_quit();
+            "quitting".to_owned()
+        }
     };
     ServerMessage::Reply {
         proto: PROTO_VERSION,
@@ -227,11 +233,24 @@ fn serve_connection(stream: Stream, handles: &HostHandles, feed: &Arc<LiveFeed>)
 
     let (replies, reply_rx) = mpsc::channel::<ServerMessage>(REPLY_CAPACITY);
     let (stop_writer, stop_rx) = watch::channel(false);
+    // A one-shot CLI client never subscribes, so it must never be written a
+    // delta: its first line has to be the reply to the command it sent.
+    let live = Arc::new(AtomicBool::new(false));
+    let writer_live = Arc::clone(&live);
     let deltas = feed.subscribe();
     let writer_feed = Arc::clone(feed);
     let writer = thread::Builder::new()
         .name("wandpad-ipc-writer".to_owned())
-        .spawn(move || writer_loop(writer_stream, reply_rx, deltas, writer_feed, stop_rx));
+        .spawn(move || {
+            writer_loop(
+                writer_stream,
+                reply_rx,
+                deltas,
+                writer_feed,
+                writer_live,
+                stop_rx,
+            )
+        });
 
     let mut stream = BufReader::new(stream);
     let mut hello_seen = false;
@@ -340,6 +359,7 @@ fn serve_connection(stream: Stream, handles: &HostHandles, feed: &Arc<LiveFeed>)
             {
                 break;
             }
+            live.store(true, Ordering::SeqCst);
             subscribed = true;
             continue;
         }
@@ -380,6 +400,7 @@ fn writer_loop(
     mut replies: mpsc::Receiver<ServerMessage>,
     mut deltas: broadcast::Receiver<ServerMessage>,
     feed: Arc<LiveFeed>,
+    live: Arc<AtomicBool>,
     mut stop: watch::Receiver<bool>,
 ) {
     let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -404,6 +425,12 @@ fn writer_loop(
                     }
                 }
                 message = deltas.recv() => {
+                    // Only a subscribed connection sees the feed, and nothing
+                    // may overtake its snapshot. A non-revisioned message such
+                    // as `config_error` must wait for the same barrier.
+                    if !live.load(Ordering::SeqCst) || floor == u64::MAX {
+                        continue;
+                    }
                     match message {
                         Ok(message) => {
                             if let Some(revision) = message.revision()
@@ -787,6 +814,17 @@ mod tests {
 
     static NEXT_NAME: AtomicU64 = AtomicU64::new(0);
 
+    fn wait_until(mut condition: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !condition() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the condition was not met before the deadline"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn unique_name() -> String {
         format!(
             "wandpad-ipc-test-{}-{}",
@@ -882,6 +920,29 @@ mod tests {
                 proto: PROTO_VERSION,
                 text: started.status.summary()
             }
+        );
+        drop(started.server);
+    }
+
+    #[test]
+    fn a_one_shot_client_is_never_written_a_delta_before_its_reply() {
+        let started = start();
+        let mut stream = connect(&started.name);
+        handshake(&mut stream);
+
+        // Publish a real change while the connection is open but not
+        // subscribed. The feed's revision proves it was broadcast before the
+        // command below is sent.
+        let before = started.server.feed.snapshot().0;
+        started.status.session_started();
+        wait_until(|| started.server.feed.snapshot().0 > before);
+        thread::sleep(Duration::from_millis(50));
+
+        send(&mut stream, r#"{"proto":1,"kind":"status"}"#);
+        let first = read_message(&mut stream);
+        assert!(
+            matches!(first, ServerMessage::Reply { .. }),
+            "a one-shot client must get its reply first, not a delta: {first:?}"
         );
         drop(started.server);
     }
@@ -1028,6 +1089,21 @@ mod tests {
         );
         assert!(started.control.take_pair_request());
         assert!(started.control.take_show_request());
+        drop(started.server);
+    }
+
+    #[test]
+    fn a_quit_command_asks_the_core_to_stop() {
+        let started = start();
+        let mut client = Client::connect(&started.name).expect("handshake");
+        assert_eq!(
+            client.command(Command::Quit).expect("quit the Host"),
+            "quitting"
+        );
+        assert!(
+            started.control.take_quit_request(),
+            "quit stops the headless core"
+        );
         drop(started.server);
     }
 
