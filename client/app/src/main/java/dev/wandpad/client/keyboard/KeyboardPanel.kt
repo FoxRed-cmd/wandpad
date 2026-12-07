@@ -6,14 +6,13 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -28,6 +27,9 @@ import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.wandpad.client.R
@@ -40,6 +42,12 @@ import dev.wandpad.client.R
  * repeat client-side after [KeyboardRepeat.INITIAL_DELAY_MS] as discrete
  * down/up pulses: injected key-downs do not auto-repeat on Windows, and on X11
  * a held XTest key could repeat on its own and double every tick.
+ *
+ * The panel never scrolls. Portrait stacks the text composer, modifiers and
+ * every key row, and the key rows share the remaining height. Landscape has
+ * too little height for that stack, so it splits into two columns: the text
+ * composer, locale, modifiers and the secondary keys on the left, and the
+ * letter block with Space on the right.
  */
 @Composable
 fun KeyboardPanel(
@@ -50,62 +58,121 @@ fun KeyboardPanel(
     onTextChange: (String) -> Unit,
     onSend: () -> Unit,
     modifier: Modifier = Modifier,
+    landscape: Boolean = false,
 ) {
-    val state = controller.state
+    if (landscape) {
+        LandscapeKeyboard(locale, onLocaleChange, controller, textField, onTextChange, onSend, modifier)
+    } else {
+        PortraitKeyboard(locale, onLocaleChange, controller, textField, onTextChange, onSend, modifier)
+    }
+}
+
+/** Space is wider than the editing keys but still fits one portrait row. */
+private val EDITING_ROW_WEIGHTS = listOf(1f, 1f, 1f, 2f, 1f, 1f)
+
+@Composable
+private fun PortraitKeyboard(
+    locale: KeyboardLocale,
+    onLocaleChange: (KeyboardLocale) -> Unit,
+    controller: KeyboardController,
+    textField: TextFieldState,
+    onTextChange: (String) -> Unit,
+    onSend: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
     Column(
-        modifier = modifier
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 8.dp, vertical = 6.dp),
+        modifier = modifier.padding(horizontal = 8.dp, vertical = 6.dp),
         verticalArrangement = Arrangement.spacedBy(5.dp),
     ) {
-        TextComposer(textField, onTextChange, onSend)
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        TextComposer(textField, onTextChange, onSend, compact = false)
+        LocaleRow(locale, onLocaleChange, showHint = true)
+        ModifierRow(controller, height = 36.dp)
+        // Weighted rows always share the height that is left, so a long draft
+        // or a warning line shrinks the caps instead of pushing the last row
+        // behind the bottom bar.
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            LocaleChip("EN", KeyboardLocale.EN, locale, onLocaleChange)
-            LocaleChip("РУ", KeyboardLocale.RU, locale, onLocaleChange)
-            Spacer(Modifier.weight(1f))
-            Text(
-                text = stringResource(R.string.keyboard_hint),
-                style = MaterialTheme.typography.labelSmall,
-                textAlign = TextAlign.End,
+            for (row in KeyboardLayouts.rows(locale)) {
+                KeyRow(row, controller, Modifier.weight(1f))
+            }
+            KeyRow(
+                keys = KeyboardLayouts.editingRowWithSpace(locale),
+                controller = controller,
+                modifier = Modifier.weight(1f),
+                weights = EDITING_ROW_WEIGHTS,
             )
-        }
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
-        ) {
-            for (mod in KeyModifier.entries) {
-                ModifierKey(
-                    label = stringResource(modifierLabel(mod)),
-                    keyModifier = mod,
-                    controller = controller,
-                    highlight = mod in state.locked,
-                    selected = mod in state.armed || mod in state.locked,
-                    modifier = Modifier.weight(1f),
-                )
+            KeyRow(KeyboardLayouts.navigationRow(), controller, Modifier.weight(1f))
+            KeyRow(KeyboardLayouts.arrowRow(), controller, Modifier.weight(1f))
+            for (row in KeyboardLayouts.functionRows()) {
+                KeyRow(row, controller, Modifier.weight(1f))
             }
         }
+    }
+}
 
-        for (row in KeyboardLayouts.rows(locale)) {
-            KeyRow(row, controller)
+@Composable
+private fun LandscapeKeyboard(
+    locale: KeyboardLocale,
+    onLocaleChange: (KeyboardLocale) -> Unit,
+    controller: KeyboardController,
+    textField: TextFieldState,
+    onTextChange: (String) -> Unit,
+    onSend: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Column(
+            modifier = Modifier
+                .weight(0.5f)
+                .fillMaxHeight(),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            TextComposer(textField, onTextChange, onSend, compact = true)
+            LocaleRow(locale, onLocaleChange, showHint = false)
+            ModifierRow(controller, height = 32.dp)
+            // Secondary keys live on the left so the letter block keeps the
+            // wide right column and the tallest caps the screen allows.
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                KeyRow(
+                    KeyboardLayouts.navigationRow(),
+                    controller,
+                    Modifier.weight(1f),
+                    fontSize = 10.sp,
+                )
+                KeyRow(KeyboardLayouts.arrowRow(), controller, Modifier.weight(1f))
+                for (row in KeyboardLayouts.functionRows()) {
+                    KeyRow(row, controller, Modifier.weight(1f), fontSize = 10.sp)
+                }
+            }
         }
-
-        KeyRow(
-            keys = listOf(KeyboardLayouts.grave(locale)) + KeyboardLayouts.editingRow(),
-            controller = controller,
-        )
-        KeyRow(listOf(KeyboardLayouts.space), controller = controller)
-        KeyRow(KeyboardLayouts.navigationRow(), controller)
-        KeyRow(KeyboardLayouts.arrowRow(), controller)
-        for (row in KeyboardLayouts.functionRows()) {
-            KeyRow(row, controller)
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxHeight(),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            for (row in KeyboardLayouts.rows(locale)) {
+                KeyRow(row, controller, Modifier.weight(1f))
+            }
+            KeyRow(
+                keys = KeyboardLayouts.editingRowWithSpace(locale),
+                controller = controller,
+                modifier = Modifier.weight(1f),
+                weights = EDITING_ROW_WEIGHTS,
+            )
         }
-        Spacer(Modifier.height(4.dp))
     }
 }
 
@@ -122,46 +189,108 @@ private fun TextComposer(
     textField: TextFieldState,
     onTextChange: (String) -> Unit,
     onSend: () -> Unit,
+    compact: Boolean,
 ) {
     val error = textField.error
-    OutlinedTextField(
-        value = textField.draft,
-        onValueChange = onTextChange,
-        modifier = Modifier.fillMaxWidth(),
-        label = { Text(stringResource(R.string.keyboard_text_label)) },
-        minLines = 1,
-        maxLines = 4,
-        isError = error != null,
-        supportingText = {
-            when (error) {
-                is TextFieldError.TooLong -> Text(
-                    pluralStringResource(
-                        R.plurals.keyboard_text_too_long,
-                        error.codePoints,
-                        error.codePoints,
-                        MAX_TEXT_CODE_POINTS,
-                    ),
-                )
+    val support: String? = when (error) {
+        is TextFieldError.TooLong -> pluralStringResource(
+            R.plurals.keyboard_text_too_long,
+            error.codePoints,
+            error.codePoints,
+            MAX_TEXT_CODE_POINTS,
+        )
 
-                is TextFieldError.Host -> Text(
-                    stringResource(R.string.keyboard_text_host_error, error.message),
-                )
+        is TextFieldError.Host -> stringResource(R.string.keyboard_text_host_error, error.message)
 
-                null -> if (textField.degradedWarning) {
-                    Text(stringResource(R.string.keyboard_text_degraded))
-                }
-            }
-        },
-    )
+        null -> if (textField.degradedWarning) {
+            stringResource(R.string.keyboard_text_degraded)
+        } else {
+            null
+        }
+    }
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.End,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
+        OutlinedTextField(
+            value = textField.draft,
+            onValueChange = onTextChange,
+            modifier = Modifier.weight(1f),
+            label = { Text(stringResource(R.string.keyboard_text_label)) },
+            minLines = 1,
+            maxLines = if (compact) 1 else 3,
+            isError = error != null,
+            supportingText = support?.let { message ->
+                {
+                    Text(
+                        text = message,
+                        maxLines = if (compact) 1 else 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            },
+        )
         Button(
             onClick = onSend,
             enabled = textField.draft.isNotBlank(),
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+            modifier = Modifier.height(if (compact) 44.dp else 48.dp),
         ) {
-            Text(stringResource(R.string.keyboard_text_send))
+            Text(
+                text = stringResource(R.string.keyboard_text_send),
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+@Composable
+private fun LocaleRow(
+    locale: KeyboardLocale,
+    onLocaleChange: (KeyboardLocale) -> Unit,
+    showHint: Boolean,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        LocaleChip("EN", KeyboardLocale.EN, locale, onLocaleChange)
+        LocaleChip("РУ", KeyboardLocale.RU, locale, onLocaleChange)
+        if (showHint) {
+            Text(
+                text = stringResource(R.string.keyboard_hint),
+                style = MaterialTheme.typography.labelSmall,
+                textAlign = TextAlign.End,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+        }
+    }
+}
+
+@Composable
+private fun ModifierRow(
+    controller: KeyboardController,
+    height: Dp,
+) {
+    val state = controller.state
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        for (mod in KeyModifier.entries) {
+            ModifierKey(
+                label = stringResource(modifierLabel(mod)),
+                keyModifier = mod,
+                controller = controller,
+                highlight = mod in state.locked,
+                selected = mod in state.armed || mod in state.locked,
+                height = height,
+                modifier = Modifier.weight(1f),
+            )
         }
     }
 }
@@ -249,14 +378,31 @@ private fun LocaleChip(
     }
 }
 
+/**
+ * One row of caps that fills whatever height its weight grants it.
+ *
+ * [weights] lets Space be wider than its neighbours without a second row.
+ */
 @Composable
-private fun KeyRow(keys: List<KeyboardKey>, controller: KeyboardController) {
+private fun KeyRow(
+    keys: List<KeyboardKey>,
+    controller: KeyboardController,
+    modifier: Modifier = Modifier,
+    weights: List<Float>? = null,
+    fontSize: TextUnit = 12.sp,
+) {
     Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        for (key in keys) {
-            KeyCap(key, controller, Modifier.weight(1f))
+        keys.forEachIndexed { index, key ->
+            KeyCap(
+                key = key,
+                controller = controller,
+                modifier = Modifier.weight(weights?.getOrNull(index) ?: 1f),
+                height = null,
+                fontSize = fontSize,
+            )
         }
     }
 }
@@ -268,6 +414,7 @@ private fun ModifierKey(
     controller: KeyboardController,
     highlight: Boolean,
     selected: Boolean,
+    height: Dp = 40.dp,
     modifier: Modifier = Modifier,
 ) {
     val container: Color = when {
@@ -281,7 +428,7 @@ private fun ModifierKey(
     }
     Box(
         modifier = modifier
-            .height(40.dp)
+            .height(height)
             .clip(RoundedCornerShape(7.dp))
             .background(container)
             .pointerInput(keyModifier) {

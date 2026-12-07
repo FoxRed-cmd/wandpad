@@ -112,6 +112,21 @@ class KeyboardLayoutTest {
     }
 
     @Test
+    fun spaceMovesIntoTheEditingRowWithoutLosingOrDuplicatingAKey() {
+        for (locale in KeyboardLocale.entries) {
+            val row = KeyboardLayouts.editingRowWithSpace(locale)
+            val editing = KeyboardLayouts.editingRow()
+
+            assertEquals(6, row.size)
+            assertEquals(KeyboardLayouts.space, row[KeyboardLayouts.SPACE_INDEX_IN_EDITING_ROW])
+            assertEquals(KeyboardLayouts.grave(locale), row.first())
+            // Every editing key is still there, in its original order.
+            assertEquals(editing, row.filter { it in editing })
+            assertEquals(1, row.count { it.code == KeyboardLayouts.space.code })
+        }
+    }
+
+    @Test
     fun modifiersUseLeftCtrlAltShiftAndWinCodes() {
         assertEquals(29, KeyModifier.CTRL.code.value)
         assertEquals(56, KeyModifier.ALT.code.value)

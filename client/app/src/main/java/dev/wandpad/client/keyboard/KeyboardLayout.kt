@@ -77,6 +77,21 @@ object KeyboardLayouts {
         key(28, "⏎"),
     )
 
+    /**
+     * The grave/backtick key, editing keys and Space in one row.
+     *
+     * Portrait phones have no vertical room for a separate Space row, so the
+     * narrow Space cap sits between Tab and Backspace. It keeps its own code
+     * and label; only its position changed.
+     */
+    fun editingRowWithSpace(locale: KeyboardLocale): List<KeyboardKey> {
+        val editing = editingRow()
+        return listOf(grave(locale), editing[0], editing[1], space, editing[2], editing[3])
+    }
+
+    /** The space cap's index inside [editingRowWithSpace]. */
+    const val SPACE_INDEX_IN_EDITING_ROW = 3
+
     /** Home/End/PgUp/PgDn/Insert/Delete. Delete repeats while held. */
     fun navigationRow(): List<KeyboardKey> = listOf(
         key(102, "Home"),

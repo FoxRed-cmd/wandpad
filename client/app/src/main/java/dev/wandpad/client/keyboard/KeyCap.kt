@@ -3,6 +3,7 @@ package dev.wandpad.client.keyboard
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -42,7 +43,7 @@ fun KeyCap(
     key: KeyboardKey,
     controller: KeyboardController,
     modifier: Modifier = Modifier,
-    height: Dp = 42.dp,
+    height: Dp? = 42.dp,
     corner: Dp = 7.dp,
     fontSize: TextUnit = 12.sp,
     contentDescription: String? = null,
@@ -63,7 +64,7 @@ fun KeyCap(
     }
     Box(
         modifier = modifier
-            .height(height)
+            .then(if (height != null) Modifier.height(height) else Modifier.fillMaxHeight())
             .clip(RoundedCornerShape(corner))
             .background(MaterialTheme.colorScheme.surfaceVariant)
             .then(semantics)

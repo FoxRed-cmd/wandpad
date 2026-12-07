@@ -565,8 +565,9 @@ fun SessionScreen(
     }
 
     val configuration = LocalConfiguration.current
-    val landscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE &&
-        configuration.screenWidthDp >= 600
+    val landscapeOrientation =
+        configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+    val landscape = landscapeOrientation && configuration.screenWidthDp >= 600
     val sessionActive = state is SessionState.Connected && !showHosts
     val keyboardAvailable = connected?.let { Capability.KEYBOARD in it.capabilities } == true
     val effectiveMode = if (mode == SessionMode.KEYBOARD && !keyboardAvailable) {
@@ -613,6 +614,7 @@ fun SessionScreen(
                     null
                 },
                 onThemeChange = onThemeChange,
+                compact = landscapeOrientation,
             )
         }
         updateNotice?.let { notice ->
@@ -676,6 +678,7 @@ fun SessionScreen(
                                 }
                             },
                             modifier = Modifier.fillMaxSize(),
+                            landscape = landscapeOrientation,
                         )
                     } else {
                         PadScreen(
@@ -795,7 +798,7 @@ fun SessionScreen(
                 mode = effectiveMode,
                 keyboardAvailable = keyboardAvailable,
                 onModeChange = changeMode,
-                compact = landscape,
+                compact = landscapeOrientation,
             )
         }
     }

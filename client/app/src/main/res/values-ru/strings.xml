@@ -81,7 +81,7 @@
     <string name="pad_arrow_right">Стрелка вправо</string>
     <string name="keyboard_tab_pad">Pad</string>
     <string name="keyboard_tab_keyboard">Клавиатура</string>
-    <string name="keyboard_hint">Кратко: следующая клавиша · Удержание: фиксация</string>
+    <string name="keyboard_hint">Тап: след. клавиша · Удерж.: фиксация</string>
     <string name="keyboard_text_label">Текст</string>
     <string name="keyboard_text_send">Отправить</string>
     <string name="keyboard_text_degraded">Этот Host умеет печатать только свою раскладку: смешанные языки и эмодзи могут не дойти.</string>
