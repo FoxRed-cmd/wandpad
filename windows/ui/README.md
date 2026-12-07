@@ -84,6 +84,10 @@ The tests cover the bridge and view models, not rendering:
 - a core that cannot start produces a failure naming the expected executable
   path, a core that exits during startup produces the same, and cancelling the
   retry loop leaves the last truthful state;
+- `CoreExecutable.Resolve` finds `wandpad.exe` beside the window or one
+  directory up in the installed `window\` layout, prefers a flat sibling, and
+  honours `WANDPAD_CORE_EXE`; `--page` defaults to status and understands
+  `pair`, `clients` and `settings`;
 - `window_show` and `window_navigate` reach the window command sink without
   being mistaken for state, and `window_visible` is written as a protocol line;
 - `disconnect`, `set`, `text_open` and `quit` are written as protocol lines;
@@ -487,7 +491,9 @@ to be checked by `Test-WindowLaunch.ps1`.
 
 No Windows 10 or clean Windows 11 VM is available in this environment. These
 acceptance criteria are **not** verified and must be recorded on the relevant
-ticket when someone runs them:
+ticket when someone runs them. The maintained checklist, including install,
+lifecycle, scaling and consent rows and what to observe on each, is
+[docs/spec.md §12](../../docs/spec.md#manual-checklist-windows-host-window-and-installer).
 
 - Running the published folder on a clean Windows 10 22H2 VM and a clean
   Windows 11 VM with neither .NET nor the Windows App SDK installed.
@@ -522,6 +528,8 @@ Get-Content "$env:TEMP\wandpad-probe.json"
   window in `window\`, the release workflow publishes it from a tag, CI
   verifies the packaged artifact, and Revoke shares the dialog lane. Later
   packaging work inherits `packaging/windows/Test-Packaging.ps1` as the gate.
-- **#33** inherits the one dialog lane used by pairing, takeover, revoke and
-  About, and the installed layout (`window\` beside the core) to document in
-  the spec and the manual checklist.
+- **#33** is done: `docs/windows.md` describes the two-process Host, the
+  installed layout and the measured size; `docs/spec.md` §9–§12 and
+  ADR-0006/ADR-0007 carry the same facts; the manual checklist lives in the
+  test plan (`docs/spec.md` §12) and `docs/release-notes/windows.md` is the
+  Windows release note.
