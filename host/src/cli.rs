@@ -23,7 +23,7 @@ use crate::status::StatusHandle;
 use crate::text::{TextController, TokenStore};
 #[cfg(target_os = "linux")]
 use crate::ui;
-use crate::window::{self, ProcessLauncher, WindowManager};
+use crate::window::{ProcessLauncher, WindowManager};
 
 /// Wireless pad, keyboard and media remote for a computer.
 #[derive(Debug, Parser)]
@@ -308,7 +308,7 @@ fn host(
     // autostart) and the start-minimized setting leave the core and tray with
     // no window process at all.
     #[cfg(not(target_os = "linux"))]
-    if window::opens_window_on_launch(hidden) {
+    if crate::window::opens_window_on_launch(hidden) {
         window.request_show(true);
     }
     let shutdown = serve_listener(&runtime, server);
