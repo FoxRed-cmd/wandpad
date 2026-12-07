@@ -3,13 +3,12 @@
 Wandpad ships on Windows 10 and 11 as a per-user NSIS installer. It does not
 need administrator rights, a development toolchain, or a system-wide service:
 the Host runs in the user's session and listens on the LAN. On Windows the Host
-is up to two processes: the headless **Host core** (`wandpad.exe`) owns the
+is one or two processes: the headless **Host core** (`wandpad.exe`) owns the
 listener, the tray, the Pairings and the live Session, and the optional
-**Host window**
-(`window\Wandpad.HostWindow.exe`, WinUI 3) projects core state and asks the two
-consent questions. Both run as the same user. Closing the window leaves the
-core, the tray and the Session running; Quit stops the core (ADR-0006,
-ADR-0007).
+**Host window** (`window\Wandpad.HostWindow.exe`, WinUI 3) projects core state
+and asks the two consent questions. Both run as the same user. Closing the
+window leaves the core, the tray and the Session running; Quit stops the core
+(ADR-0006, ADR-0007).
 
 ## Verification status
 

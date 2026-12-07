@@ -10,9 +10,9 @@ C# was chosen over C++/WinRT because the window is small (four pages and a
 handful of dialogs) and iteration speed outweighs the smaller binary. The app
 stays unpackaged and per-user: the Windows App SDK and .NET are published
 self-contained in the install's `window\` folder beside `wandpad.exe`, so the
-installer needs no administrator rights, no prerequisites and no network. Windows 10 1809+ stays supported; only
-Windows 11 22H2+ gets Mica, and Windows 10 gets a solid system-coloured
-background instead. The UX is redesigned with WinUI idioms rather than ported
+installer needs no administrator rights, no prerequisites and no network.
+Windows 10 1809+ stays supported; only Windows 11 22H2+ gets Mica, and Windows
+10 gets a solid system-coloured background instead. The UX is redesigned with WinUI idioms rather than ported
 1:1 — `NavigationView` for the four pages, `ContentDialog` for pairing and
 takeover consent, `InfoBar` for full-text limitations, About in a dialog, and
 only Revoke asks for confirmation because Disconnect is the kill switch. One
