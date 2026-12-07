@@ -28,7 +28,7 @@ docs/        spec, ADRs, platform notes, release notes and agent notes
 ## Prerequisites
 
 - [rustup](https://rustup.rs). The pinned toolchain in `rust-toolchain.toml` is installed automatically on the first `cargo` command.
-- .NET SDK 10 **only** to build or run the Windows Host window. The Rust core, its tests and the Linux build need no .NET SDK or Windows App SDK.
+- .NET SDK 10 **only** to build or run the Windows Host window from source. The Rust core, its tests, the Linux build and the installed Windows app need no .NET SDK or Windows App SDK.
 - JDK 21 (for example Temurin) for Gradle and the Android build.
 - Android SDK with platform 36 and build-tools 36.0.0. Point `ANDROID_HOME` at it, or create the ignored `client/local.properties` with `sdk.dir=/path/to/android-sdk`.
 
@@ -45,7 +45,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-This is the whole core: on Windows it builds `wandpad.exe` with the listener, tray and CLI and opens no window; on Linux it still carries the interim egui window. None of it needs the .NET SDK.
+This is the whole core: on Windows it builds `wandpad.exe` with the listener, tray and CLI and opens no window of its own; on Linux it still carries the interim egui window. None of it needs the .NET SDK.
 
 ## Build and test the Windows Host window
 
@@ -127,9 +127,9 @@ not depend on Google Play Services.
 
 `.github/workflows/release-windows.yml` builds the core, publishes the window
 self-contained, builds and verifies the NSIS installer for a `v*` tag and
-uploads `Wandpad-<version>-setup.exe`; it does not create the GitHub Release.
-`docs/windows.md` describes the artifact, the installed `window\` layout and
-the measured size.
+uploads `Wandpad-<version>-setup.exe` as a workflow artifact; it does not
+create the GitHub Release. `docs/windows.md` describes the artifact, the
+installed `window\` layout and the measured size.
 
 `.github/workflows/release-android.yml` builds and signs the APK for a strict
 `vMAJOR.MINOR.PATCH` tag (or a manual `workflow_dispatch` run), requires the tag

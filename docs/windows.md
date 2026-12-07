@@ -54,7 +54,10 @@ A tag build has no manual steps: it builds the Rust core (`cargo build
 (`windows/ui/scripts/publish.ps1`), installs NSIS, runs `makensis` with
 `/DSRCDIR` and `/DWINDOWDIR`, verifies the artifact
 (`packaging/windows/Test-Packaging.ps1`) and uploads
-`Wandpad-<version>-setup.exe`. CI runs the same jobs on every pull request.
+`Wandpad-<version>-setup.exe` as a workflow artifact. Until the unified release
+workflow attaches it to a GitHub Release, that workflow run's
+`wandpad-windows-installer` artifact is where the installer is published. CI
+runs the same jobs on every pull request.
 
 ## Build from source
 
@@ -121,16 +124,16 @@ The installer is per-user:
 
 The window is a self-contained WinUI 3 publish: its own `Wandpad.HostWindow.exe`,
 the .NET runtime and the Windows App SDK all live in `window\`, so there is no
-prerequisite and no download at install time; the install works with the
-network disabled. The NSIS script requests `asInvoker` (`RequestExecutionLevel
-user`), so the install needs no elevation and no system-wide service.
+prerequisite and no download at install time. The NSIS script requests
+`asInvoker` (`RequestExecutionLevel user`), so the install asks for no
+elevation and adds no system-wide service.
 `wandpad.exe` finds the window there (and still prefers a flat
 `Wandpad.HostWindow.exe` beside the core, which is what a development publish
 uses); a window started on its own walks up one directory to find the core. The
 two executables are never mixed into the install root, so uninstall can remove
 exactly the payload folder. These are construction facts checked by
-`Test-Packaging.ps1`; the clean-VM, non-administrator and offline runs are
-still [manual checks](spec.md#manual-checklist-windows-host-window-and-installer).
+`Test-Packaging.ps1`; the clean-VM, non-administrator and network-disabled runs
+are still [manual checks](spec.md#manual-checklist-windows-host-window-and-installer).
 
 `%LOCALAPPDATA%\Programs` is the conventional per-user program directory: it
 keeps executables under the user profile, separate from the configuration in
@@ -216,7 +219,7 @@ install starts the window from the installed payload; `WANDPAD_CORE_EXE` and
 `WANDPAD_WINDOW_EXE` are test-only overrides for pointing the halves at each
 other during development.
 
-Host window checks on a real desktop (tickets #27, #29, #30, #31 and the
+Host window checks on a real desktop (tickets #27, #28, #29, #30, #31 and the
 installer ticket #32):
 
 - The listener row shows the port the Host is actually bound to, and says
