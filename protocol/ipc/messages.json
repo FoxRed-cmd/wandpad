@@ -14,7 +14,10 @@
     "pairing_start",
     "pairing_cancel",
     "pairing_approve",
-    "pairing_deny"
+    "pairing_deny",
+    "pairing_revoke",
+    "takeover_allow",
+    "takeover_deny"
   ],
   "serverMessages": [
     "hello_ok",

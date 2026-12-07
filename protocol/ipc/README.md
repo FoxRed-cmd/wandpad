@@ -97,7 +97,8 @@ and `wandpad pair` all go through one window manager:
 
 - a connected window receives `window_show`/`window_navigate`;
 - with no window connected, the core starts `Wandpad.HostWindow.exe` beside
-  itself, with `--page status|pair|clients|settings`;
+  itself, with `--page status|pair|clients|settings` and, for a takeover raise,
+  `--no-focus` so the new window does not steal focus;
 - a window that finds no core starts the sibling `wandpad.exe` with
   `--minimized --from-window` (so a racing second core does not ask for yet
   another window), then retries this channel with bounded backoff; on failure
@@ -133,10 +134,12 @@ resulting deltas.
 | `pairing_cancel` | — | end the offer and deny a waiting request |
 | `pairing_approve` | `id` | approve the pending request |
 | `pairing_deny` | `id`, optional `reason` | deny the pending request |
+| `pairing_revoke` | `id` | remove a saved Pairing; its live Session closes |
 
 The reply is a plain `reply` on success (`pairing offer created`,
-`pairing offer cancelled`, `pairing approved`, `pairing denied`). A refusal is
-an `error` with a stable `code` and the core's English sentence:
+`pairing offer cancelled`, `pairing approved`, `pairing denied`,
+`pairing revoked`). A refusal is an `error` with a stable `code` and the
+core's English sentence:
 
 | `code` | Meaning |
 | --- | --- |
@@ -144,6 +147,7 @@ an `error` with a stable `code` and the core's English sentence:
 | `pairing_not_waiting` | the request is stale, decided or withdrawn |
 | `pairing_store_failed` | the pairing store could not be written |
 | `pairing_failed` | any other pairing failure; show `message` |
+| `pairing_not_found` | no saved Pairing has that id; it was already revoked |
 
 Approval grants exactly the capabilities the Host's Input backend advertises;
 it never grants more, and it can never be granted by the window alone. The
@@ -161,6 +165,32 @@ Omitting it is the same as `denied_by_user`.
 `approved`, `denied_by_user`, `cancelled`, `expired`, `superseded`,
 `store_failed`, `client_left` or `denied` for free-form text. `reason` carries
 the sentence the phone received, or `null` on approval.
+
+`pairing_revoke` is the Clients page's removal: it deletes the saved Pairing
+and publishes `pairings_changed`; the core's existing revocation notice closes
+any live Session using that Pairing through its normal teardown. Disconnect
+stays a separate, immediate footer action with no confirmation.
+
+## Takeover commands
+
+| `kind` | Carries | Meaning |
+| --- | --- | --- |
+| `takeover_allow` | `id` | evict the current Session with a stated reason and admit the requester |
+| `takeover_deny` | `id`, optional `reason` | leave the current Session untouched and tell the requester why |
+
+The reply is a plain `reply` (`takeover allowed`, `takeover denied`). A stale
+id is an `error` with `code: takeover_not_waiting`. The window never decides by
+itself: the core still enforces the 30-second decision deadline, one waiting
+request at a time and the per-Pairing rate limit, and the existing `busy` wire
+semantics are unchanged. An Allow whose target Session already ended settles
+as a denial with the core's reason.
+
+A takeover request raises the window in both states. A connected window gets
+`window_show` with `focus: false`; with no window connected the core starts
+`Wandpad.HostWindow.exe` with `--no-focus`. A window that reported
+`window_visible: true` is already showing the modal dialog and gets no toast;
+a closed, hidden or minimized window also gets the `TakeoverRequested`
+notification. The window reports `window_visible` whenever that changes.
 
 ## Fixtures
 

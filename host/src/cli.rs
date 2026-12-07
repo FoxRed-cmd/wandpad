@@ -267,7 +267,8 @@ fn host(
             return ExitCode::FAILURE;
         }
     };
-    let server = server.with_control(Arc::clone(&control));
+    let window = window_manager(status.clone(), Arc::clone(&control));
+    let server = server.with_window(window.clone());
     // `--port 0` only learns its real port at bind; the QR and the manual path
     // must advertise the port a phone can actually reach, never 0.
     if address.port() != advertisement.port {
@@ -278,7 +279,6 @@ fn host(
     }
     let disconnects = server.disconnect_handle();
     let arbiter = server.arbiter();
-    let window = window_manager(status.clone(), Arc::clone(&control));
     let handles = HostHandles::with_core(
         status.clone(),
         Arc::clone(&control),

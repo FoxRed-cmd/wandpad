@@ -62,7 +62,10 @@ pub trait WindowLauncher: Send + Sync {
     fn executable_path(&self) -> &Path;
 
     /// Start the window on `page`, or return why it could not be started.
-    fn spawn(&self, page: Option<WindowPage>) -> io::Result<Box<dyn WindowProcess>>;
+    ///
+    /// `focus` is false for the takeover raise: the process must appear
+    /// without taking focus from the application the person is typing in.
+    fn spawn(&self, page: Option<WindowPage>, focus: bool) -> io::Result<Box<dyn WindowProcess>>;
 }
 
 /// The manager shared by the IPC dispatch, the tray and the CLI.
@@ -179,10 +182,10 @@ impl WindowManager {
             }
             return;
         }
-        self.spawn(page);
+        self.spawn(page, focus);
     }
 
-    fn spawn(&self, page: Option<WindowPage>) {
+    fn spawn(&self, page: Option<WindowPage>, focus: bool) {
         let Some(launcher) = &self.inner.launcher else {
             // The in-process window (Linux) has no separate executable.
             return;
@@ -201,7 +204,7 @@ impl WindowManager {
         }
         state.child = None;
 
-        match launcher.spawn(page) {
+        match launcher.spawn(page, focus) {
             Ok(child) => {
                 state.child = Some(child);
                 state.last_error = None;
@@ -267,7 +270,7 @@ impl WindowLauncher for ProcessLauncher {
         &self.window_exe
     }
 
-    fn spawn(&self, page: Option<WindowPage>) -> io::Result<Box<dyn WindowProcess>> {
+    fn spawn(&self, page: Option<WindowPage>, focus: bool) -> io::Result<Box<dyn WindowProcess>> {
         let mut command = Command::new(&self.window_exe);
         command
             .arg("--page")
@@ -275,6 +278,11 @@ impl WindowLauncher for ProcessLauncher {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        if !focus {
+            // The window reads this and shows itself without activation, so a
+            // takeover request never steals focus from the person's work.
+            command.arg("--no-focus");
+        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -343,6 +351,7 @@ mod tests {
     struct FakeLauncher {
         path: PathBuf,
         pages: Mutex<Vec<Option<WindowPage>>>,
+        focuses: Mutex<Vec<bool>>,
         exited: Arc<AtomicBool>,
         launches: AtomicUsize,
         fail: AtomicBool,
@@ -353,6 +362,7 @@ mod tests {
             Arc::new(Self {
                 path: PathBuf::from(r"C:\stub\Wandpad.HostWindow.exe"),
                 pages: Mutex::new(Vec::new()),
+                focuses: Mutex::new(Vec::new()),
                 exited: Arc::new(AtomicBool::new(false)),
                 launches: AtomicUsize::new(0),
                 fail: AtomicBool::new(false),
@@ -361,6 +371,10 @@ mod tests {
 
         fn pages(&self) -> Vec<Option<WindowPage>> {
             self.pages.lock().expect("fake launcher lock").clone()
+        }
+
+        fn focuses(&self) -> Vec<bool> {
+            self.focuses.lock().expect("fake launcher lock").clone()
         }
 
         fn launches(&self) -> usize {
@@ -373,12 +387,17 @@ mod tests {
             &self.path
         }
 
-        fn spawn(&self, page: Option<WindowPage>) -> io::Result<Box<dyn WindowProcess>> {
+        fn spawn(
+            &self,
+            page: Option<WindowPage>,
+            focus: bool,
+        ) -> io::Result<Box<dyn WindowProcess>> {
             self.launches.fetch_add(1, Ordering::SeqCst);
             if self.fail.load(Ordering::SeqCst) {
                 return Err(io::Error::other("the stub failed to start"));
             }
             self.pages.lock().expect("fake launcher lock").push(page);
+            self.focuses.lock().expect("fake launcher lock").push(focus);
             Ok(Box::new(FakeChild {
                 exited: Arc::clone(&self.exited),
             }))
@@ -409,6 +428,42 @@ mod tests {
 
         assert_eq!(launcher.launches(), 1, "one window process, not two");
         assert_eq!(launcher.pages(), vec![None]);
+        assert_eq!(launcher.focuses(), vec![true]);
+    }
+
+    #[test]
+    fn a_no_focus_raise_starts_a_window_without_focus() {
+        let launcher = FakeLauncher::new();
+        let (manager, _status) = manager(Arc::clone(&launcher));
+
+        manager.request_show(false);
+
+        assert_eq!(launcher.launches(), 1);
+        assert_eq!(
+            launcher.focuses(),
+            vec![false],
+            "a takeover raise must not activate the new window"
+        );
+    }
+
+    #[test]
+    fn a_no_focus_raise_of_a_connected_window_does_not_request_focus() {
+        let launcher = FakeLauncher::new();
+        let (manager, _status) = manager(Arc::clone(&launcher));
+        let mut commands = manager.subscribe_commands();
+        let lease = manager.connect();
+
+        manager.request_show(false);
+
+        assert_eq!(launcher.launches(), 0);
+        assert_eq!(
+            next_command(&mut commands),
+            ServerMessage::WindowShow {
+                proto: PROTO_VERSION,
+                focus: false,
+            }
+        );
+        drop(lease);
     }
 
     #[test]

@@ -52,6 +52,7 @@ impl WindowProcess for FakeChild {
 
 struct FakeLauncher {
     pages: Mutex<Vec<Option<WindowPage>>>,
+    focuses: Mutex<Vec<bool>>,
     launches: AtomicUsize,
     exited: Arc<AtomicBool>,
 }
@@ -60,6 +61,7 @@ impl FakeLauncher {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             pages: Mutex::new(Vec::new()),
+            focuses: Mutex::new(Vec::new()),
             launches: AtomicUsize::new(0),
             exited: Arc::new(AtomicBool::new(false)),
         })
@@ -72,6 +74,10 @@ impl FakeLauncher {
     fn pages(&self) -> Vec<Option<WindowPage>> {
         self.pages.lock().expect("fake launcher lock").clone()
     }
+
+    fn focuses(&self) -> Vec<bool> {
+        self.focuses.lock().expect("fake launcher lock").clone()
+    }
 }
 
 impl WindowLauncher for FakeLauncher {
@@ -79,9 +85,10 @@ impl WindowLauncher for FakeLauncher {
         Path::new(r"C:\stub\Wandpad.HostWindow.exe")
     }
 
-    fn spawn(&self, page: Option<WindowPage>) -> io::Result<Box<dyn WindowProcess>> {
+    fn spawn(&self, page: Option<WindowPage>, focus: bool) -> io::Result<Box<dyn WindowProcess>> {
         self.launches.fetch_add(1, Ordering::SeqCst);
         self.pages.lock().expect("fake launcher lock").push(page);
+        self.focuses.lock().expect("fake launcher lock").push(focus);
         Ok(Box::new(FakeChild {
             exited: Arc::clone(&self.exited),
         }))
@@ -135,6 +142,7 @@ fn a_show_with_no_window_starts_one_and_a_second_show_does_not_duplicate_it() {
     );
     assert_eq!(started.launcher.launches(), 1);
     assert_eq!(started.launcher.pages(), vec![None]);
+    assert_eq!(started.launcher.focuses(), vec![true]);
 
     ipc::request(&started.name, Command::Show).expect("ask again");
     assert_eq!(
