@@ -613,6 +613,10 @@ mod tests {
         drop(lease);
     }
 
+    // Windows path semantics: on Unix the backslashes are ordinary filename
+    // characters and the sibling parent is empty, so this layout assertion
+    // only makes sense on Windows.
+    #[cfg(windows)]
     #[test]
     fn the_window_executable_is_the_override_or_a_sibling() {
         let core = Path::new(r"C:\Program Files\Wandpad\wandpad.exe");
