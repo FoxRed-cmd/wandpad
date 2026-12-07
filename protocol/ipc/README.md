@@ -98,8 +98,9 @@ and `wandpad pair` all go through one window manager:
 - with no window connected, the core starts `Wandpad.HostWindow.exe` beside
   itself, with `--page status|pair|clients|settings`;
 - a window that finds no core starts the sibling `wandpad.exe` with
-  `--minimized`, then retries this channel with bounded backoff; on failure it
-  names the expected executable path;
+  `--minimized --from-window` (so a racing second core does not ask for yet
+  another window), then retries this channel with bounded backoff; on failure
+  it names the expected executable path;
 - `--minimized` at login starts the core and the tray only: no window process
   exists until one is asked for.
 

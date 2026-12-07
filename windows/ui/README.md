@@ -124,9 +124,10 @@ pwsh -File windows/ui/scripts/run-published.ps1
 
 Or start `windows/ui/artifacts/publish/win-x64/Wandpad.HostWindow.exe` directly.
 It connects to the running Host core; when none is running it starts the
-sibling `wandpad.exe` (with `--minimized`, so the core does not also open a
-window) and retries the channel for up to ten seconds. On failure the Status
-page names the executable path it expected and offers Start Host and Close.
+sibling `wandpad.exe` (with `--minimized --from-window`, so the core does not
+also open a window) and retries the channel for up to ten seconds. On failure
+the Status page names the executable path it expected and offers Start Host and
+Close.
 Set `WANDPAD_CORE_EXE` to point a development window at a core elsewhere.
 
 ## The local channel
@@ -281,6 +282,27 @@ autostart showed applying and then reverted with "Could not change autostart:
 access denied"; Status showed the Restore action only with `canRestore` true.
 A unit test pins the slider's one-set-on-settle behaviour and every state
 above; the live window is only the smoke check.
+
+## Lifecycle end-to-end smoke verified for #28
+
+On Windows 11 26100 with the debug core and window, a temporary `APPDATA` and a
+unique `WANDPAD_INSTANCE_NAME`, so no real Host was touched:
+
+- `wandpad --minimized --input fake --port 0` started the core and no window
+  process existed.
+- `wandpad pair` against that core answered `opening the Pair page` and started
+  one window whose command line was exactly
+  `Wandpad.HostWindow.exe --page pair`.
+- A normal second launch of the core started one window and printed
+  `already running; showing the window`; a third launch reused that window
+  instead of starting another.
+- Starting the window alone with `WANDPAD_CORE_EXE` pointing at the sibling
+  core started the core; `wandpad status` then reported it running. The core
+  and window were killed after each check.
+
+The C# startup failure and bounded-retry paths are covered by the automated
+tests rather than a manual screenshot; the window's own visible state continues
+to be checked by `Test-WindowLaunch.ps1`.
 
 ## Still pending a clean-VM / manual check
 
