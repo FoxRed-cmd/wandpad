@@ -253,6 +253,14 @@ The bridge mirrors the Rust core's rules exactly:
   the window reports `window_visible` so the core's notification and takeover
   decisions are truthful. `window_show` with `focus: false` is the #30 seam for
   raising the window without stealing focus.
+- The window saves its physical bounds, the DPI it was saved at and its
+  maximized state to `%LOCALAPPDATA%\Wandpad\window-placement.json` after a
+  move/resize settles and on close, then restores them on the next launch. The
+  UI-free `WindowPlacementPolicy` picks a display that still exists, scales the
+  size when the target DPI differs, and clamps the window fully into the work
+  area; a corrupt file or impossible geometry falls back to a centred default.
+  This is a window preference only: the window never writes the core's
+  `config.toml`.
 
 ## The QR code
 
@@ -326,9 +334,10 @@ using `includedFrameworks` (not a shared framework), no `AppxManifest.xml`,
 process survives, the window titled `Wandpad` is visible, the window is
 PerMonitorV2 DPI aware and not elevated. It sets `WANDPAD_HOSTWINDOW_PROBE` to a
 temporary JSON file; the app writes its OS build, Mica support, chosen
-`SystemBackdrop`, actual theme, accent colour, DPI and initial window size. That
-probe is how the test proves it follows the system light/dark setting and uses
-`MicaBackdrop` on Windows 11 without guessing from a screenshot.
+`SystemBackdrop`, actual theme, accent colour, DPI, initial window position and
+size. That probe is how the test proves it follows the system light/dark setting
+and uses `MicaBackdrop` on Windows 11 without guessing from a screenshot, and it
+makes a two-launch placement check observable.
 
 The same test sets `WANDPAD_HOSTWINDOW_FORCE_NO_MICA=1` for a second launch to
 exercise the Windows 10 fallback path on this Windows 11 machine: no system

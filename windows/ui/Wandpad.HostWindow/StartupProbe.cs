@@ -34,6 +34,8 @@ internal static class StartupProbe
             actualTheme = root.ActualTheme.ToString(),
             accent = $"#{accent.R:X2}{accent.G:X2}{accent.B:X2}",
             dpi,
+            windowX = window.AppWindow.Position.X,
+            windowY = window.AppWindow.Position.Y,
             windowWidth = window.AppWindow.Size.Width,
             windowHeight = window.AppWindow.Size.Height,
         };
