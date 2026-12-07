@@ -191,6 +191,21 @@ public sealed class HostBridgeTests
         Assert.False(quit);
     }
 
+    [Fact]
+    public async Task Connecting_to_a_missing_pipe_times_out_instead_of_hanging()
+    {
+        var name = $"wandpad-missing-{Guid.NewGuid():N}";
+        await using var transport = new Wandpad.HostWindow.Core.Ipc.NamedPipeTransport(
+            name,
+            TimeSpan.FromMilliseconds(100));
+
+        var started = DateTime.UtcNow;
+        await Assert.ThrowsAnyAsync<Exception>(() => transport.ConnectAsync(CancellationToken.None));
+        Assert.True(
+            DateTime.UtcNow - started < TimeSpan.FromSeconds(5),
+            "a missing Host must produce a stopped state, not a hang");
+    }
+
     private static string KindOf(string line)
     {
         using var document = System.Text.Json.JsonDocument.Parse(line);

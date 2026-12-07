@@ -48,9 +48,13 @@ public sealed class NamedPipeTransport : IHostTransport
 
         try
         {
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeout.CancelAfter(_connectTimeout);
-            await pipe.ConnectAsync(timeout.Token).ConfigureAwait(false);
+            // The cancellation-only overload does not honour its token for a
+            // missing Windows pipe; the timeout overload actually returns.
+            var milliseconds = (int)Math.Clamp(
+                _connectTimeout.TotalMilliseconds,
+                1,
+                int.MaxValue);
+            await pipe.ConnectAsync(milliseconds, cancellationToken).ConfigureAwait(false);
         }
         catch
         {
