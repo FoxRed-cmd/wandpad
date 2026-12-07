@@ -70,6 +70,8 @@ The tests cover the bridge and view models, not rendering:
   Session, full-text state);
 - a delta sequence - pending pairing, Session started, grant lost, autostart
   failure, Session ended - moves the view models;
+- every delta of one refresh batch (they share one revision) is applied, not
+  just the first, through both the state and the bridge;
 - a stale delta is dropped after a snapshot, and a delta before the snapshot is
   ignored (a `config_error` can legally arrive there);
 - an accepted `set_ack` replaces an optimistic settings edit; `config_error`
@@ -238,8 +240,9 @@ The bridge mirrors the Rust core's rules exactly:
   resync. One core refresh stamps every delta it sends - the decision, the
   changed Pairings, the Session, the cleared offer - with the same `revision`,
   so the window applies the whole batch: only a delta strictly older than the
-  applied revision is dropped. A delta that arrives before the first snapshot
-  is ignored, because the snapshot is the truth the window starts from.
+  applied revision is dropped (the core itself already floors deltas at the
+  snapshot's revision). A delta that arrives before the first snapshot is
+  ignored, because the snapshot is the truth the window starts from.
 - `disconnect` is sent immediately and has no confirmation. `quit` is sent,
   waited on for up to two seconds, then the window closes whether or not the
   reply arrived.

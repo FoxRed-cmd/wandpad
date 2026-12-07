@@ -27,6 +27,7 @@ public sealed class HostStartupTests
         Assert.True(final.State == HostConnectionState.Stopped);
         Assert.True(sink.Status.IsHostStopped);
         Assert.True(sink.Status.OffersClose);
+        Assert.True(sink.Status.IsHostUnavailable);
     }
 
     [Fact]
@@ -44,6 +45,7 @@ public sealed class HostStartupTests
         Assert.Equal(launcher.ExecutablePath, sink.Status.CorePath);
         Assert.Contains(launcher.ExecutablePath, sink.Status.ConnectionMessage);
         Assert.True(sink.Status.OffersClose);
+        Assert.True(sink.Status.IsHostUnavailable);
         Assert.Equal(1, launcher.Launches);
     }
 
@@ -116,6 +118,9 @@ public sealed class HostStartupTests
         Assert.True(
             sink.Status.IsStartingCore,
             "cancellation leaves the last truthful state, not an error");
+        Assert.False(
+            sink.Status.IsHostUnavailable,
+            "starting the core is transient, not a dead Host to report");
         Assert.True(clock.Elapsed < TimeSpan.FromSeconds(1));
     }
 

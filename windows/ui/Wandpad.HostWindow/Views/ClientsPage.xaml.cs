@@ -93,6 +93,7 @@ public sealed partial class ClientsPage : Page
         {
             Text = pairing.Name,
             Style = (Style)Application.Current.Resources["BodyStrongTextBlockStyle"],
+            TextWrapping = TextWrapping.Wrap,
         });
         text.Children.Add(new TextBlock
         {
@@ -100,6 +101,7 @@ public sealed partial class ClientsPage : Page
                 "ClientsCapabilities",
                 CapabilitiesText(pairing.Capabilities)),
             Foreground = SecondaryTextBrush(),
+            TextWrapping = TextWrapping.Wrap,
         });
         text.Children.Add(new TextBlock
         {
@@ -108,6 +110,7 @@ public sealed partial class ClientsPage : Page
             Foreground = pairing.Connected
                 ? ThemeBrush("SystemFillColorSuccessBrush")
                 : SecondaryTextBrush(),
+            TextWrapping = TextWrapping.Wrap,
         });
 
         var revoke = new Button

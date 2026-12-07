@@ -155,6 +155,13 @@ public sealed class StatusViewModel : INotifyPropertyChanged, IHostStateSink
 
     public bool IsStartFailed => _connection.State == HostConnectionState.StartFailed;
 
+    /// <summary>
+    /// The Host is not reachable: it stopped, refused this window or could not
+    /// be started. This is the state the shell must surface on the Status page;
+    /// Connecting and StartingCore are transient and stay on the current page.
+    /// </summary>
+    public bool IsHostUnavailable => IsHostStopped || IsConnectionRefused || IsStartFailed;
+
     public bool IsConnectionProblem =>
         IsConnecting || IsStartingCore || IsHostStopped || IsConnectionRefused || IsStartFailed;
 
@@ -185,6 +192,7 @@ public sealed class StatusViewModel : INotifyPropertyChanged, IHostStateSink
         Raise(nameof(IsHostStopped));
         Raise(nameof(IsConnectionRefused));
         Raise(nameof(IsStartFailed));
+        Raise(nameof(IsHostUnavailable));
         Raise(nameof(IsConnectionProblem));
         Raise(nameof(OffersClose));
         Raise(nameof(ConnectionCode));

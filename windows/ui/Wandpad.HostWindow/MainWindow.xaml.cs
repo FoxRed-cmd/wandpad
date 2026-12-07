@@ -68,12 +68,12 @@ public sealed partial class MainWindow : Window, IWindowCommandSink
         AppWindow.Changed += OnAppWindowChanged;
         App.Status.PropertyChanged += (_, args) =>
         {
-            // A Host that stopped under another page must still say so. Skip
-            // the transient Connecting/StartingCore states: redirecting on
-            // those would also throw away the page a launcher asked for with
+            // A Host that stopped under another page must still say so. Only a
+            // dead Host redirects; the transient Connecting/StartingCore
+            // states would also throw away the page a launcher asked for with
             // `--page` before the connection settles.
-            if (args.PropertyName == nameof(StatusViewModel.OffersClose)
-                && App.Status.OffersClose)
+            if (args.PropertyName == nameof(StatusViewModel.IsHostUnavailable)
+                && App.Status.IsHostUnavailable)
             {
                 NavigateTo(WindowPage.Status);
             }

@@ -63,8 +63,10 @@ the QR code is for.
 ## Deltas
 
 Deltas are either section replacements or typed moments. Every delta carries
-`revision`; drop any delta whose revision is not greater than the revision of the
-snapshot you applied (a resync can overtake an older delta).
+`revision`; one refresh stamps all of its deltas with the same revision, so a
+client must apply every delta whose revision is greater than or equal to the
+last applied one and drop only older ones (a resync can overtake an older
+delta).
 
 | `kind` | Carries | Meaning |
 | --- | --- | --- |

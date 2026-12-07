@@ -25,7 +25,7 @@ The **Host window**'s one connection to the **Host** core's local channel. It pe
 _Avoid_: Client (reserved for the Android app), API, socket
 
 **Snapshot** / **Delta**:
-A complete projection of **Host** state sent when a window subscribes or resyncs, and a revisioned replacement of one section sent afterwards. The window replaces its whole state on a **Snapshot** and drops a **Delta** that is not newer.
+A complete projection of **Host** state sent when a window subscribes or resyncs, and a revisioned replacement of one section sent afterwards. The window replaces its whole state on a **Snapshot**. One refresh stamps all of its **Deltas** with the same revision, so the window applies the whole batch and drops only a **Delta** strictly older than the last applied one.
 _Avoid_: State dump, event, update
 
 **Pairing**:

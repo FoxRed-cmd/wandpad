@@ -1,3 +1,4 @@
+using System.Text.Json.Nodes;
 using Wandpad.HostWindow.Core.Ipc;
 using Wandpad.HostWindow.Core.State;
 using Xunit;
@@ -83,7 +84,19 @@ public sealed class HostBridgeTests
 
         const long revision = 19;
         harness.Transport.Push(Fixtures.WithRevision("session_changed.json", revision));
-        harness.Transport.Push(Fixtures.WithRevision("pairings_changed.json", revision));
+        harness.Transport.Push(Fixtures.Edit("pairings_changed.json", node =>
+        {
+            node["revision"] = revision;
+            // The snapshot starts with Phone A; the batch brings the phone
+            // that just finished pairing.
+            node["pairings"]!.AsArray().Add(new JsonObject
+            {
+                ["id"] = "pair-2",
+                ["name"] = "Phone B",
+                ["capabilities"] = new JsonArray("pointer", "keyboard"),
+                ["connected"] = true,
+            });
+        }));
         harness.Transport.Push(Fixtures.Edit("pairing_offer_changed.json", node =>
         {
             node["revision"] = revision;
@@ -92,8 +105,10 @@ public sealed class HostBridgeTests
 
         await Wait.UntilAsync(() =>
             harness.Status.State.Session?.Count == 0
-            && harness.Status.State.Pairings.Count == 1
+            && harness.Status.State.Pairings.Count == 2
             && harness.Status.State.PairingOffer is null);
+        Assert.Equal("Phone B", harness.Status.State.Pairings[1].Name);
+        Assert.True(harness.Status.State.Pairings[1].Connected);
         Assert.Equal(revision, harness.Status.State.Revision);
     }
 

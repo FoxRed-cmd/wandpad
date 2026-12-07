@@ -40,17 +40,31 @@ public sealed class HostStateTests
     public void Every_section_of_one_refresh_batch_is_applied()
     {
         // The core stamps every delta of one refresh with the same revision:
-        // pairing_decided, pairings_changed, session_changed and the cleared
+        // pairing_decided, session_changed, pairings_changed and the cleared
         // offer all share it. Only the first would survive a "must be newer"
         // rule, leaving the Clients page and the QR code stale until restart.
         var state = new HostState();
         state.Apply(HostMessageParser.Parse(Fixtures.Read("snapshot.json")));
 
+        const long revision = 9;
+        var decided = $$"""
+            {"proto":1,"kind":"pairing_decided","revision":{{revision}},
+             "id":"request-1","clientName":"Phone B","approved":true,
+             "reasonCode":"approved","reason":null}
+            """;
+        var clearedOffer = $$"""
+            {"proto":1,"kind":"pairing_offer_changed","revision":{{revision}},"offer":null}
+            """;
+        Assert.True(state.Apply(HostMessageParser.Parse(decided)));
         Assert.True(state.Apply(HostMessageParser.Parse(
-            Fixtures.WithRevision("session_changed.json", 9))));
+            Fixtures.WithRevision("session_changed.json", revision))));
         Assert.True(state.Apply(HostMessageParser.Parse(
-            Fixtures.WithRevision("pairings_changed.json", 9))));
+            Fixtures.WithRevision("pairings_changed.json", revision))));
+        Assert.True(state.Apply(HostMessageParser.Parse(clearedOffer)));
 
+        Assert.Equal("request-1", state.LastPairingDecision?.Id);
+        Assert.Null(state.PairingPending);
+        Assert.Null(state.PairingOffer);
         Assert.Equal(0, state.Session?.Count);
         Assert.Single(state.Pairings);
         Assert.Equal(9, state.Revision);
