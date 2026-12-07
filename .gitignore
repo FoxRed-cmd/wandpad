@@ -28,3 +28,8 @@ windows/ui/artifacts/
 .scratch/
 .env
 .DS_Store
+
+# Python caches from the icon generator
+__pycache__/
+*.pyc
+

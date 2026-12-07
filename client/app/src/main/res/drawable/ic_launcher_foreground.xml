@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:name="ic_launcher_foreground"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+<path android:pathData="M 45.43 64.33 L 48.63 77.18 Q 50.33 84 54.12 78.08 L 54.12 78.08 Q 57.91 72.16 62.58 77.42 L 65.98 81.25 Q 67.32 82.76 68.89 81.5 L 68.89 81.5 Q 70.46 80.24 69.38 78.53 L 66.32 73.66 Q 62.94 68.3 68.98 66.36 L 68.98 66.36 Q 75.01 64.42 69.48 61.32 L 57.84 54.83 Q 40.67 45.25 45.43 64.33 Z" android:fillColor="#15171B" />
+<path android:pathData="M 39.55 24 L 41.01 29.1 L 46.11 30.56 L 41.01 32.02 L 39.55 37.13 L 38.09 32.02 L 32.99 30.56 L 38.09 29.1 Z" android:fillColor="#FF5C3A" />
+<path android:pathData="M 52.67 34.69 L 53.07 36.16 L 54.55 36.56 L 53.07 36.96 L 52.67 38.44 L 52.28 36.96 L 50.8 36.56 L 52.28 36.16 Z" android:fillColor="#FF5C3A" />
+</vector>
