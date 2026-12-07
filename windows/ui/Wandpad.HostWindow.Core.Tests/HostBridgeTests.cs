@@ -72,6 +72,32 @@ public sealed class HostBridgeTests
     }
 
     [Fact]
+    public async Task Every_delta_of_one_refresh_batch_reaches_the_sink()
+    {
+        // A phone finishing pairing makes the core refresh once. Pairing
+        // decided, the new saved Pairing, the Session and the cleared offer
+        // all carry that refresh's one revision; the window must apply all of
+        // them, not just the first.
+        await using var harness = BridgeHarness.Start();
+        await harness.ConnectAndSnapshotAsync();
+
+        const long revision = 19;
+        harness.Transport.Push(Fixtures.WithRevision("session_changed.json", revision));
+        harness.Transport.Push(Fixtures.WithRevision("pairings_changed.json", revision));
+        harness.Transport.Push(Fixtures.Edit("pairing_offer_changed.json", node =>
+        {
+            node["revision"] = revision;
+            node["offer"] = null;
+        }));
+
+        await Wait.UntilAsync(() =>
+            harness.Status.State.Session?.Count == 0
+            && harness.Status.State.Pairings.Count == 1
+            && harness.Status.State.PairingOffer is null);
+        Assert.Equal(revision, harness.Status.State.Revision);
+    }
+
+    [Fact]
     public async Task A_snapshot_mid_stream_resynchronises_the_state()
     {
         await using var harness = BridgeHarness.Start();

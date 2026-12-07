@@ -67,8 +67,9 @@ public sealed record HostConnectionStatus(
 
 /// <summary>
 /// The window's copy of the core's state. Immutable sections are replaced
-/// wholesale; a snapshot replaces everything, and a delta whose revision is not
-/// newer than the snapshot is dropped.
+/// wholesale; a snapshot replaces everything. Every delta from one core refresh
+/// shares that refresh's revision, so anything strictly older than the last
+/// applied revision is dropped while the rest of the batch still applies.
 /// </summary>
 public sealed class HostState
 {
@@ -130,7 +131,10 @@ public sealed class HostState
                 HasSnapshot = true;
                 return true;
 
-            case RevisionedMessage revisioned when !HasSnapshot || revisioned.Revision <= Revision:
+            // One core refresh stamps every section it changed with the same
+            // revision, so an equal revision is the rest of the current batch,
+            // not a stale message. Only a strictly older revision is stale.
+            case RevisionedMessage revisioned when !HasSnapshot || revisioned.Revision < Revision:
                 return false;
 
             case ListenerChangedMessage changed:

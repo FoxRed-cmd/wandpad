@@ -30,10 +30,30 @@ public sealed class HostStateTests
         state.Apply(HostMessageParser.Parse(Fixtures.Read("snapshot.json")));
 
         var stale = HostMessageParser.Parse(
-            Fixtures.WithRevision("listener_changed.json", 7));
+            Fixtures.WithRevision("listener_changed.json", 6));
         Assert.False(state.Apply(stale));
         Assert.False(state.Listener?.RestartRequired ?? true);
         Assert.Equal(7, state.Revision);
+    }
+
+    [Fact]
+    public void Every_section_of_one_refresh_batch_is_applied()
+    {
+        // The core stamps every delta of one refresh with the same revision:
+        // pairing_decided, pairings_changed, session_changed and the cleared
+        // offer all share it. Only the first would survive a "must be newer"
+        // rule, leaving the Clients page and the QR code stale until restart.
+        var state = new HostState();
+        state.Apply(HostMessageParser.Parse(Fixtures.Read("snapshot.json")));
+
+        Assert.True(state.Apply(HostMessageParser.Parse(
+            Fixtures.WithRevision("session_changed.json", 9))));
+        Assert.True(state.Apply(HostMessageParser.Parse(
+            Fixtures.WithRevision("pairings_changed.json", 9))));
+
+        Assert.Equal(0, state.Session?.Count);
+        Assert.Single(state.Pairings);
+        Assert.Equal(9, state.Revision);
     }
 
     [Fact]

@@ -5,7 +5,7 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
 
     <ScrollViewer HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
-        <StackPanel MaxWidth="880" Padding="32,24,32,32" Spacing="20">
+        <StackPanel Padding="32,24,32,32" Spacing="20">
 
             <StackPanel Spacing="6">
                 <Border Width="44" Height="4" CornerRadius="2"
@@ -108,6 +108,7 @@
                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                    VerticalAlignment="Center" />
                         <ComboBox x:Name="LayoutBox"
+                                  Grid.Column="1"
                                   MinWidth="180"
                                   HorizontalAlignment="Left"
                                   SelectionChanged="LayoutBox_SelectionChanged" />

@@ -10,7 +10,7 @@
     <!-- A projection of the core's state. Every value here is driven by the
          bridge; the page owns no data. -->
     <ScrollViewer HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
-        <StackPanel MaxWidth="880" Padding="32,24,32,32" Spacing="20">
+        <StackPanel Padding="32,24,32,32" Spacing="20">
 
             <StackPanel Spacing="6">
                 <Border Width="44" Height="4" CornerRadius="2"
@@ -136,7 +136,7 @@
                         </Grid.ColumnDefinitions>
                         <TextBlock x:Uid="StatusFullTextLabel"
                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                        <TextBlock x:Name="FullTextValueText" TextWrapping="Wrap" />
+                        <TextBlock x:Name="FullTextValueText" Grid.Column="1" TextWrapping="Wrap" />
                     </Grid>
 
                 </StackPanel>

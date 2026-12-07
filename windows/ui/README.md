@@ -234,10 +234,12 @@ The bridge mirrors the Rust core's rules exactly:
 - UTF-8 JSON lines, `camelCase` fields, snake-case `kind` and enum names,
   `proto: 1`.
 - Flow: `hello` -> `hello_ok` -> `subscribe` -> one `snapshot` -> deltas.
-- Every `snapshot` replaces the whole projection. A delta whose `revision` is
-  not newer than the applied snapshot is dropped; a replaced snapshot is a
-  resync. A delta that arrives before the first snapshot is ignored, because
-  the snapshot is the truth the window starts from.
+- Every `snapshot` replaces the whole projection; a replaced snapshot is a
+  resync. One core refresh stamps every delta it sends - the decision, the
+  changed Pairings, the Session, the cleared offer - with the same `revision`,
+  so the window applies the whole batch: only a delta strictly older than the
+  applied revision is dropped. A delta that arrives before the first snapshot
+  is ignored, because the snapshot is the truth the window starts from.
 - `disconnect` is sent immediately and has no confirmation. `quit` is sent,
   waited on for up to two seconds, then the window closes whether or not the
   reply arrived.
