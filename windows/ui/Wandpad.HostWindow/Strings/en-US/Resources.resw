@@ -1,0 +1,536 @@
+<?xml version="1.0" encoding="utf-8"?>
+<root>
+  <xsd:schema id="root" xmlns="" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:msdata="urn:schemas-microsoft-com:xml-msdata">
+    <xsd:import namespace="http://www.w3.org/XML/1998/namespace" />
+    <xsd:element name="root" msdata:IsDataSet="true">
+      <xsd:complexType>
+        <xsd:choice maxOccurs="unbounded">
+          <xsd:element name="metadata">
+            <xsd:complexType>
+              <xsd:sequence>
+                <xsd:element name="value" type="xsd:string" minOccurs="0" />
+              </xsd:sequence>
+              <xsd:attribute name="name" use="required" type="xsd:string" />
+              <xsd:attribute name="type" type="xsd:string" />
+              <xsd:attribute name="mimetype" type="xsd:string" />
+              <xsd:attribute ref="xml:space" />
+            </xsd:complexType>
+          </xsd:element>
+          <xsd:element name="assembly">
+            <xsd:complexType>
+              <xsd:attribute name="alias" type="xsd:string" />
+              <xsd:attribute name="name" type="xsd:string" />
+            </xsd:complexType>
+          </xsd:element>
+          <xsd:element name="data">
+            <xsd:complexType>
+              <xsd:sequence>
+                <xsd:element name="value" type="xsd:string" minOccurs="0" msdata:Ordinal="1" />
+                <xsd:element name="comment" type="xsd:string" minOccurs="0" msdata:Ordinal="2" />
+              </xsd:sequence>
+              <xsd:attribute name="name" type="xsd:string" use="required" msdata:Ordinal="1" />
+              <xsd:attribute name="type" type="xsd:string" msdata:Ordinal="3" />
+              <xsd:attribute name="mimetype" type="xsd:string" msdata:Ordinal="4" />
+              <xsd:attribute ref="xml:space" />
+            </xsd:complexType>
+          </xsd:element>
+          <xsd:element name="resheader">
+            <xsd:complexType>
+              <xsd:sequence>
+                <xsd:element name="value" type="xsd:string" minOccurs="0" msdata:Ordinal="1" />
+              </xsd:sequence>
+              <xsd:attribute name="name" type="xsd:string" use="required" />
+            </xsd:complexType>
+          </xsd:element>
+        </xsd:choice>
+      </xsd:complexType>
+    </xsd:element>
+  </xsd:schema>
+  <resheader name="resmimetype">
+    <value>text/microsoft-resx</value>
+  </resheader>
+  <resheader name="version">
+    <value>2.0</value>
+  </resheader>
+  <resheader name="reader">
+    <value>System.Resources.ResXResourceReader, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
+  </resheader>
+  <resheader name="writer">
+    <value>System.Resources.ResXResourceWriter, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
+  </resheader>
+
+  <data name="AppTitle" xml:space="preserve">
+    <value>Wandpad</value>
+  </data>
+  <data name="AppTitleBar.Title" xml:space="preserve">
+    <value>Wandpad</value>
+  </data>
+
+  <data name="NavStatus.Content" xml:space="preserve">
+    <value>Status</value>
+  </data>
+  <data name="NavPair.Content" xml:space="preserve">
+    <value>Pair</value>
+  </data>
+  <data name="NavClients.Content" xml:space="preserve">
+    <value>Clients</value>
+  </data>
+  <data name="NavSettings.Content" xml:space="preserve">
+    <value>Settings</value>
+  </data>
+  <data name="NavDisconnect.Content" xml:space="preserve">
+    <value>Disconnect</value>
+  </data>
+  <data name="NavAbout.Content" xml:space="preserve">
+    <value>About</value>
+  </data>
+  <data name="NavQuit.Content" xml:space="preserve">
+    <value>Quit</value>
+  </data>
+
+  <data name="StatusTitle.Text" xml:space="preserve">
+    <value>Status</value>
+  </data>
+  <data name="StatusSubtitle.Text" xml:space="preserve">
+    <value>Everything the person at the Host needs to tell whether Wandpad is healthy.</value>
+  </data>
+  <data name="StatusListenerLabel.Text" xml:space="preserve">
+    <value>Listener</value>
+  </data>
+  <data name="StatusListenerListening" xml:space="preserve">
+    <value>Listening on port {0}</value>
+  </data>
+  <data name="StatusListenerStopped" xml:space="preserve">
+    <value>Not listening</value>
+  </data>
+  <data name="StatusFingerprintLabel.Text" xml:space="preserve">
+    <value>Host fingerprint</value>
+  </data>
+  <data name="StatusFingerprintUnavailable" xml:space="preserve">
+    <value>Not available yet</value>
+  </data>
+  <data name="FingerprintCopy.Content" xml:space="preserve">
+    <value>Copy fingerprint</value>
+  </data>
+  <data name="FingerprintCopied.Text" xml:space="preserve">
+    <value>Copied</value>
+  </data>
+  <data name="StatusSessionLabel.Text" xml:space="preserve">
+    <value>Current Session</value>
+  </data>
+  <data name="StatusActiveClient" xml:space="preserve">
+    <value>Client: {0}</value>
+  </data>
+  <data name="StatusFullTextLabel.Text" xml:space="preserve">
+    <value>Full-text input</value>
+  </data>
+  <data name="StatusFooter.Text" xml:space="preserve">
+    <value>Wandpad Host window</value>
+  </data>
+
+  <data name="FullTextBar.Title" xml:space="preserve">
+    <value>Full-text input</value>
+  </data>
+  <data name="ConfigWarningBar.Title" xml:space="preserve">
+    <value>Configuration warning</value>
+  </data>
+  <data name="ConnectionClose" xml:space="preserve">
+    <value>Close window</value>
+  </data>
+  <data name="ConnectionStartHost" xml:space="preserve">
+    <value>Start Host</value>
+  </data>
+  <data name="ConnectionHostConnectingTitle" xml:space="preserve">
+    <value>Connecting to the Host</value>
+  </data>
+  <data name="ConnectionHostConnectingMessage" xml:space="preserve">
+    <value>Looking for the running Wandpad Host.</value>
+  </data>
+  <data name="ConnectionHostStartingTitle" xml:space="preserve">
+    <value>Starting the Host</value>
+  </data>
+  <data name="ConnectionHostStartingMessage" xml:space="preserve">
+    <value>Starting Wandpad from {0}</value>
+  </data>
+  <data name="ConnectionStartFailedTitle" xml:space="preserve">
+    <value>Could not start the Host</value>
+  </data>
+  <data name="ConnectionStartFailedMessage" xml:space="preserve">
+    <value>Wandpad could not start the Host at {0}. {1}</value>
+  </data>
+
+  <data name="TextStateUnavailable" xml:space="preserve">
+    <value>Not available</value>
+  </data>
+  <data name="TextStateNeedsGrant" xml:space="preserve">
+    <value>Permission needed</value>
+  </data>
+  <data name="TextStateGranted" xml:space="preserve">
+    <value>Available</value>
+  </data>
+  <data name="TextStateRestoreFailed" xml:space="preserve">
+    <value>Restore failed</value>
+  </data>
+  <data name="TextStateNative" xml:space="preserve">
+    <value>Available</value>
+  </data>
+  <data name="TextStateClipboard" xml:space="preserve">
+    <value>Clipboard only</value>
+  </data>
+  <data name="TextStateUnknown" xml:space="preserve">
+    <value>Unknown</value>
+  </data>
+
+  <data name="NoticeTextUnavailable" xml:space="preserve">
+    <value>Full-text input is not available on this Host.</value>
+  </data>
+  <data name="NoticeTextNeedsGrant" xml:space="preserve">
+    <value>Full-text input needs permission from the desktop.</value>
+  </data>
+  <data name="NoticeTextGranted" xml:space="preserve">
+    <value>Full-text input is available.</value>
+  </data>
+  <data name="NoticeTextRestoreFailed" xml:space="preserve">
+    <value>Restore failed; full text is back to layout keycodes until access is granted again.</value>
+  </data>
+  <data name="NoticeTextNative" xml:space="preserve">
+    <value>Full-text input is available.</value>
+  </data>
+  <data name="NoticeTextClipboard" xml:space="preserve">
+    <value>Full-text input uses the clipboard path on this desktop.</value>
+  </data>
+  <data name="NoticeConfigInvalid" xml:space="preserve">
+    <value>The Host configuration file is not valid. The Host is using defaults where needed.</value>
+  </data>
+  <data name="NoticeConfigWriteFailed" xml:space="preserve">
+    <value>The Host could not save the settings change. The new value applies for this run only.</value>
+  </data>
+  <data name="NoticeProtocolMismatch" xml:space="preserve">
+    <value>The Host window and the Host speak different protocol versions. Update both together.</value>
+  </data>
+  <data name="NoticeHandshakeRequired" xml:space="preserve">
+    <value>The Host did not accept the window handshake.</value>
+  </data>
+  <data name="NoticeUnknownCommand" xml:space="preserve">
+    <value>The Host does not understand a command from this window.</value>
+  </data>
+  <data name="NoticeUnknownField" xml:space="preserve">
+    <value>The Host does not know that setting.</value>
+  </data>
+  <data name="NoticeInvalidValue" xml:space="preserve">
+    <value>The Host rejected that value.</value>
+  </data>
+  <data name="NoticeBadRequest" xml:space="preserve">
+    <value>The Host did not understand a message from this window.</value>
+  </data>
+  <data name="NoticeForbidden" xml:space="preserve">
+    <value>Only the OS user who owns the Host may control it.</value>
+  </data>
+
+  <data name="ConnectionHostNotRunningTitle" xml:space="preserve">
+    <value>Host not running</value>
+  </data>
+  <data name="ConnectionHostNotRunningMessage" xml:space="preserve">
+    <value>Start Wandpad to see live Host state.</value>
+  </data>
+  <data name="ConnectionHostStoppedTitle" xml:space="preserve">
+    <value>Host has stopped</value>
+  </data>
+  <data name="ConnectionHostStoppedMessage" xml:space="preserve">
+    <value>The Wandpad Host is no longer running. Close this window; start Wandpad again to reconnect.</value>
+  </data>
+  <data name="ConnectionProtocolTitle" xml:space="preserve">
+    <value>Cannot talk to this Host</value>
+  </data>
+
+  <data name="PairTitle.Text" xml:space="preserve">
+    <value>Pair a phone</value>
+  </data>
+  <data name="PairSubtitle.Text" xml:space="preserve">
+    <value>Scan the code with the Wandpad Client, or type the address and six-digit code by hand.</value>
+  </data>
+  <data name="PairScanInstruction.Text" xml:space="preserve">
+    <value>Scan this QR code with the Wandpad Client. The code is one-time and expires shortly.</value>
+  </data>
+  <data name="PairCodeLabel.Text" xml:space="preserve">
+    <value>Six-digit code</value>
+  </data>
+  <data name="PairExpiresIn" xml:space="preserve">
+    <value>Expires in {0} s</value>
+  </data>
+  <data name="PairExpired" xml:space="preserve">
+    <value>The code expired. Create a new one.</value>
+  </data>
+  <data name="PairNewCode.Content" xml:space="preserve">
+    <value>New code</value>
+  </data>
+  <data name="PairCancel.Content" xml:space="preserve">
+    <value>Cancel</value>
+  </data>
+  <data name="PairCreateCode.Content" xml:space="preserve">
+    <value>Create 6-digit code</value>
+  </data>
+  <data name="PairNoOfferTitle.Text" xml:space="preserve">
+    <value>No live code</value>
+  </data>
+  <data name="PairNoOfferBody.Text" xml:space="preserve">
+    <value>Create a one-time code, then scan it or enter it in the Client. Nothing is approved until you allow it.</value>
+  </data>
+  <data name="PairManualLabel.Text" xml:space="preserve">
+    <value>Address</value>
+  </data>
+  <data name="PairCopyAddress.Content" xml:space="preserve">
+    <value>Copy address</value>
+  </data>
+  <data name="PairAddressCopied.Text" xml:space="preserve">
+    <value>Copied</value>
+  </data>
+  <data name="PairFooter.Text" xml:space="preserve">
+    <value>The QR carries the Host address, port, fingerprint and a one-time token. The six-digit code is for the manual path when the camera is unavailable.</value>
+  </data>
+
+  <data name="PairingConsentTitle" xml:space="preserve">
+    <value>Pairing request</value>
+  </data>
+  <data name="PairingConsentBody" xml:space="preserve">
+    <value>“{0}” wants to pair with this Host.</value>
+  </data>
+  <data name="PairingConsentRemote" xml:space="preserve">
+    <value>Request from {0}</value>
+  </data>
+  <data name="PairingConsentHint" xml:space="preserve">
+    <value>Only allow a phone you are holding. Allow stores this Client's secret; Deny tells the phone it was refused.</value>
+  </data>
+  <data name="PairingAllow" xml:space="preserve">
+    <value>Allow</value>
+  </data>
+  <data name="PairingDeny" xml:space="preserve">
+    <value>Deny</value>
+  </data>
+  <data name="PairingProblemTitle" xml:space="preserve">
+    <value>Pairing problem</value>
+  </data>
+  <data name="PairingApprovedNotice" xml:space="preserve">
+    <value>“{0}” is now paired.</value>
+  </data>
+  <data name="PairingDeniedNotice" xml:space="preserve">
+    <value>The pairing request from “{0}” was denied. The phone was told why.</value>
+  </data>
+  <data name="NoticePairingOfferExpired" xml:space="preserve">
+    <value>The pairing offer expired. Create a new code.</value>
+  </data>
+  <data name="NoticePairingNotWaiting" xml:space="preserve">
+    <value>That pairing request is no longer waiting. It may have expired or been answered already.</value>
+  </data>
+  <data name="NoticePairingStoreFailed" xml:space="preserve">
+    <value>The Host could not save the pairing. Check that its data folder is writable and try again.</value>
+  </data>
+  <data name="NoticePairingFailed" xml:space="preserve">
+    <value>The Host could not complete the pairing.</value>
+  </data>
+  <data name="NoticePairingCancelled" xml:space="preserve">
+    <value>The pairing request was cancelled.</value>
+  </data>
+  <data name="NoticePairingExpired" xml:space="preserve">
+    <value>The pairing request expired before it was answered.</value>
+  </data>
+  <data name="NoticePairingSuperseded" xml:space="preserve">
+    <value>A new pairing code replaced the request.</value>
+  </data>
+  <data name="NoticePairingClientLeft" xml:space="preserve">
+    <value>The phone disconnected before the request was answered.</value>
+  </data>
+  <data name="NoticePairingDenied" xml:space="preserve">
+    <value>The pairing request was denied.</value>
+  </data>
+
+  <data name="ClientsTitle.Text" xml:space="preserve">
+    <value>Clients</value>
+  </data>
+  <data name="ClientsSubtitle.Text" xml:space="preserve">
+    <value>Every phone this Host trusts. The list follows the Host's live Session state.</value>
+  </data>
+  <data name="ClientsEmpty.Text" xml:space="preserve">
+    <value>No phones are paired yet. Pair one from the Pair page.</value>
+  </data>
+  <data name="ClientsFooter.Text" xml:space="preserve">
+    <value>Disconnect in the footer ends the live Session immediately. Revoke removes the trust relationship and asks again first.</value>
+  </data>
+  <data name="ClientsErrorBar.Title" xml:space="preserve">
+    <value>Could not revoke the phone</value>
+  </data>
+  <data name="ClientsProblemTitle" xml:space="preserve">
+    <value>Client problem</value>
+  </data>
+  <data name="ClientsCapabilities" xml:space="preserve">
+    <value>Capabilities: {0}</value>
+  </data>
+  <data name="ClientsNoCapabilities" xml:space="preserve">
+    <value>none</value>
+  </data>
+  <data name="ClientsCapabilitySeparator" xml:space="preserve">
+    <value>, </value>
+  </data>
+  <data name="ClientsConnected" xml:space="preserve">
+    <value>Connected now</value>
+  </data>
+  <data name="ClientsNotConnected" xml:space="preserve">
+    <value>Not connected</value>
+  </data>
+  <data name="ClientsRevoke" xml:space="preserve">
+    <value>Revoke</value>
+  </data>
+  <data name="ClientsRevokeTitle" xml:space="preserve">
+    <value>Revoke “{0}”?</value>
+  </data>
+  <data name="ClientsRevokeBody" xml:space="preserve">
+    <value>“{0}” will lose access and must pair again with a new code before it can connect.</value>
+  </data>
+  <data name="ClientsRevokeConnected" xml:space="preserve">
+    <value>Its live Session will end now.</value>
+  </data>
+  <data name="ClientsRevokeConfirm" xml:space="preserve">
+    <value>Revoke</value>
+  </data>
+  <data name="ClientsRevokeCancel" xml:space="preserve">
+    <value>Cancel</value>
+  </data>
+  <data name="CapabilityMouse" xml:space="preserve">
+    <value>pointer</value>
+  </data>
+  <data name="CapabilityKeyboard" xml:space="preserve">
+    <value>keyboard</value>
+  </data>
+  <data name="CapabilityMedia" xml:space="preserve">
+    <value>media</value>
+  </data>
+  <data name="NoticePairingNotFound" xml:space="preserve">
+    <value>That phone is no longer paired. The list has already been updated.</value>
+  </data>
+
+  <data name="TakeoverConsentTitle" xml:space="preserve">
+    <value>Takeover request</value>
+  </data>
+  <data name="TakeoverConsentBody" xml:space="preserve">
+    <value>“{0}” wants to take over this Host from “{1}”.</value>
+  </data>
+  <data name="TakeoverConsentRemote" xml:space="preserve">
+    <value>Request from {0}</value>
+  </data>
+  <data name="TakeoverConsentHint" xml:space="preserve">
+    <value>Allow ends the current Session with a stated reason and admits the requester. Deny leaves the current Session untouched and tells the phone why.</value>
+  </data>
+  <data name="TakeoverAllow" xml:space="preserve">
+    <value>Allow takeover</value>
+  </data>
+  <data name="TakeoverDeny" xml:space="preserve">
+    <value>Deny</value>
+  </data>
+  <data name="TakeoverProblemTitle" xml:space="preserve">
+    <value>Takeover problem</value>
+  </data>
+  <data name="NoticeTakeoverNotWaiting" xml:space="preserve">
+    <value>That takeover request is no longer waiting. It may have expired or been answered already.</value>
+  </data>
+
+  <data name="SettingsTitle.Text" xml:space="preserve">
+    <value>Settings</value>
+  </data>
+  <data name="SettingsSubtitle.Text" xml:space="preserve">
+    <value>The Host applies every change and shows the value it accepted. Changes are saved automatically.</value>
+  </data>
+  <data name="SettingsPortLabel.Text" xml:space="preserve">
+    <value>Listener port</value>
+  </data>
+  <data name="SettingsPortLive" xml:space="preserve">
+    <value>Live listener: port {0}</value>
+  </data>
+  <data name="SettingsPortRestartRequired.Text" xml:space="preserve">
+    <value>A changed port takes effect after you restart the Host.</value>
+  </data>
+  <data name="SettingsPortOverride.Text" xml:space="preserve">
+    <value>This Host was started with --port, so the saved port applies to future starts only and is not written to the config.</value>
+  </data>
+  <data name="SettingsPortOverrideValue" xml:space="preserve">
+    <value>This run uses --port {0}; the saved port applies to future starts only and is not written to the config.</value>
+  </data>
+  <data name="SettingsSensitivityLabel.Text" xml:space="preserve">
+    <value>Pointer sensitivity</value>
+  </data>
+  <data name="SettingsSensitivityValue" xml:space="preserve">
+    <value>Sensitivity: {0:0.00}</value>
+  </data>
+  <data name="SettingsLayoutLabel.Text" xml:space="preserve">
+    <value>Host keyboard layout</value>
+  </data>
+  <data name="SettingsAutostartLabel.Text" xml:space="preserve">
+    <value>Start with the login session</value>
+  </data>
+  <data name="SettingsAutostartSwitch.Header" xml:space="preserve">
+    <value>Start Wandpad at login</value>
+  </data>
+  <data name="SettingsAutostartSwitch.OnContent" xml:space="preserve">
+    <value>On</value>
+  </data>
+  <data name="SettingsAutostartSwitch.OffContent" xml:space="preserve">
+    <value>Off</value>
+  </data>
+  <data name="SettingsAutostartHint" xml:space="preserve">
+    <value>Starts minimized at login; takes effect on the next login.</value>
+  </data>
+  <data name="SettingsAutostartApplying" xml:space="preserve">
+    <value>Applying the login entry…</value>
+  </data>
+  <data name="SettingsAutostartBar.Title" xml:space="preserve">
+    <value>Autostart was not changed</value>
+  </data>
+  <data name="SettingsAutostartFailed" xml:space="preserve">
+    <value>Could not change autostart: {0}</value>
+  </data>
+  <data name="SettingsErrorBar.Title" xml:space="preserve">
+    <value>Setting not saved</value>
+  </data>
+  <data name="SettingsStartMinimizedLabel.Text" xml:space="preserve">
+    <value>Window at login</value>
+  </data>
+  <data name="SettingsStartMinimizedSwitch.Header" xml:space="preserve">
+    <value>Start minimized</value>
+  </data>
+  <data name="SettingsStartMinimizedSwitch.OnContent" xml:space="preserve">
+    <value>On</value>
+  </data>
+  <data name="SettingsStartMinimizedSwitch.OffContent" xml:space="preserve">
+    <value>Off</value>
+  </data>
+  <data name="SettingsStartMinimizedHint.Text" xml:space="preserve">
+    <value>Start-minimized takes effect on the next launch.</value>
+  </data>
+  <data name="SettingsFooter.Text" xml:space="preserve">
+    <value>The Host owns config.toml. This window only sends field-level changes.</value>
+  </data>
+  <data name="StatusListenerRestartRequired.Text" xml:space="preserve">
+    <value>The saved port is different; restart the Host to use it.</value>
+  </data>
+  <data name="FullTextActionRestore" xml:space="preserve">
+    <value>Restore full text</value>
+  </data>
+
+  <data name="AboutTitle" xml:space="preserve">
+    <value>About Wandpad</value>
+  </data>
+  <data name="AboutDescription" xml:space="preserve">
+    <value>Wandpad turns a phone into a wireless pad, keyboard and media remote for this computer.</value>
+  </data>
+  <data name="AboutWindowVersion" xml:space="preserve">
+    <value>Host window version: {0}</value>
+  </data>
+  <data name="AboutHostVersion" xml:space="preserve">
+    <value>Host version: {0}</value>
+  </data>
+  <data name="AboutHostNotConnected" xml:space="preserve">
+    <value>Host version: not connected</value>
+  </data>
+  <data name="AboutClose" xml:space="preserve">
+    <value>Close</value>
+  </data>
+</root>

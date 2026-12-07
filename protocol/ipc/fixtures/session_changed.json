@@ -1,0 +1,11 @@
+{
+  "proto": 1,
+  "kind": "session_changed",
+  "revision": 9,
+  "session": {
+    "count": 0,
+    "summary": "no active Session",
+    "activeClient": null,
+    "activePairingId": null
+  }
+}

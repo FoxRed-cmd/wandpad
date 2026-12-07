@@ -1,0 +1,13 @@
+{
+  "proto": 1,
+  "kind": "session_event",
+  "revision": 10,
+  "event": "started",
+  "clientName": "Phone A",
+  "session": {
+    "count": 1,
+    "summary": "1 active Session",
+    "activeClient": "Phone A",
+    "activePairingId": "pair-1"
+  }
+}

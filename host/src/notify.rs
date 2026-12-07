@@ -7,9 +7,11 @@
 //! window writes. A visible window is its own notification; nothing is shown
 //! then, so an open window never gets a duplicate popup.
 //!
-//! [`SessionEvent::TakeoverRequested`] is the exception: the publisher emits it
-//! only when the window was hidden or minimized, so it always notifies. That is
-//! what brings the user back to the Allow/Deny banner.
+//! [`SessionEvent::TakeoverRequested`] is published only when the window was
+//! hidden or minimized. Visibility is re-checked here at send time, because a
+//! window can become visible between that publish and the blocking toast call;
+//! then the raised window already carries the Allow/Deny dialog and a second
+//! popup would be noise.
 //!
 //! The platform call is blocking (D-Bus on Linux, WinRT toast on Windows), so
 //! it runs on `spawn_blocking`, never on the listener's task.
@@ -37,10 +39,11 @@ pub struct Notice {
 }
 
 /// What to notify for an event, or `None` while the window is visible.
+///
+/// The caller passes the visibility it read immediately before sending, so a
+/// takeover request whose window was raised in the meantime is suppressed.
 pub fn notice_for(event: &SessionEvent, window_visible: bool) -> Option<Notice> {
-    // A pending takeover prompt is only published while the window is hidden,
-    // and the user must see it to answer; never suppress it again here.
-    if window_visible && !matches!(event, SessionEvent::TakeoverRequested { .. }) {
+    if window_visible {
         return None;
     }
     match event {
@@ -60,6 +63,8 @@ pub fn notice_for(event: &SessionEvent, window_visible: bool) -> Option<Notice> 
             title: "Wandpad takeover requested",
             body: format!("{client_name} wants to take over; open Wandpad to allow or deny"),
         }),
+        // Endings are state the window shows, not a notification.
+        SessionEvent::Ended { .. } => None,
     }
 }
 
@@ -192,14 +197,14 @@ mod tests {
     }
 
     #[test]
-    fn a_takeover_request_always_reaches_the_user() {
+    fn a_hidden_window_announces_a_takeover_request() {
         let notice = notice_for(
             &SessionEvent::TakeoverRequested {
                 client_name: "Phone B".to_owned(),
             },
-            true,
+            false,
         )
-        .expect("the prompt must not be suppressed");
+        .expect("the prompt must reach a hidden window");
 
         assert!(
             notice.title.contains("takeover requested"),
@@ -207,6 +212,24 @@ mod tests {
             notice.title
         );
         assert!(notice.body.contains("Phone B"), "{}", notice.body);
+    }
+
+    #[test]
+    fn a_takeover_request_is_not_toasted_once_the_window_is_visible() {
+        // The core publishes the request only while hidden and then raises the
+        // window. A window that reported visible before the toast is sent is
+        // already showing the Allow/Deny dialog; the send-time re-check must
+        // suppress the duplicate popup.
+        assert!(
+            notice_for(
+                &SessionEvent::TakeoverRequested {
+                    client_name: "Phone B".to_owned(),
+                },
+                true,
+            )
+            .is_none(),
+            "a visible window is its own notification"
+        );
     }
 
     #[cfg(target_os = "linux")]

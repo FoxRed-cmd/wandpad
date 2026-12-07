@@ -1,0 +1,13 @@
+{
+  "proto": 1,
+  "kind": "set_ack",
+  "field": "port",
+  "value": 18000,
+  "config": {
+    "port": 18000,
+    "sensitivity": 1.0,
+    "hostLayout": "us",
+    "autostart": false,
+    "startMinimized": false
+  }
+}

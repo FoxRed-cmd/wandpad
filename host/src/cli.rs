@@ -1,24 +1,29 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 
+use crate::autostart::AutostartHandle;
 use crate::config::{self, Config};
 use crate::identity::HostIdentity;
 use crate::input::{BackendChoice, BackendKind, Capabilities, InputBackend, TextInjector, choose};
+use crate::live::HostHandles;
 use crate::net::Server;
 use crate::pairing::{self, HostAdvertisement, PAIRINGS_FILE, PairingManager};
 use crate::session::SessionConfig;
+use crate::settings::ConfigHandle;
 use crate::setup;
 use crate::single_instance::{
     self, Control, InstanceLock, IpcServer, REQUEST_DISCONNECT, REQUEST_PAIR, REQUEST_SHOW,
-    REQUEST_STATUS,
+    REQUEST_STATUS, RequestOutcome,
 };
 use crate::status::StatusHandle;
 use crate::text::{TextController, TokenStore};
+#[cfg(target_os = "linux")]
 use crate::ui;
+use crate::window::{self, ProcessLauncher, WindowManager};
 
 /// Wireless pad, keyboard and media remote for a computer.
 #[derive(Debug, Parser)]
@@ -40,6 +45,11 @@ pub struct Cli {
     /// Input backend: auto picks the platform backend or the fake one.
     #[arg(long, value_enum, default_value_t = BackendChoice::Auto)]
     pub input: BackendChoice,
+
+    /// Internal: this core was started by a Host window that is already
+    /// connecting, so an existing Host must not open another window.
+    #[arg(long, hide = true)]
+    pub from_window: bool,
 
     #[command(subcommand)]
     pub command: Option<Command>,
@@ -79,7 +89,7 @@ pub fn run() -> ExitCode {
         Some(Command::Disconnect) => disconnect(),
         Some(Command::Pair) => pair(),
         Some(Command::Setup { dry_run, remove }) => setup::run(dry_run, remove),
-        None => host(cli.port, cli.input, cli.minimized),
+        None => host(cli.port, cli.input, cli.minimized, cli.from_window),
     }
 }
 
@@ -93,35 +103,30 @@ fn status() -> ExitCode {
 
 /// Print exactly what the running Host answered.
 ///
-/// A fixed CLI request cannot normally produce `unknown request`, but matching
-/// the reply instead of assuming success keeps an older or newer Host from
-/// making this command lie.
-fn report_reply(reply: std::io::Result<String>) -> ExitCode {
-    match reply {
-        Ok(line) if line.starts_with("unknown request") => {
-            println!("{line}");
-            ExitCode::FAILURE
-        }
-        Ok(line) => {
-            println!("{line}");
-            ExitCode::SUCCESS
-        }
-        Err(_) => {
-            println!("not running");
-            ExitCode::FAILURE
-        }
-    }
+/// A typed protocol refusal (handshake mismatch, forbidden peer, bad request)
+/// is a failed command, not a successful one with a chatty reply. An unknown
+/// spelling is also a failure. Only a real reply exits zero; a missing Host
+/// keeps the existing `not running` wording and non-zero exit.
+fn report_reply(reply: std::io::Result<RequestOutcome>) -> ExitCode {
+    let (line, code) = match reply {
+        Ok(RequestOutcome::Reply(line)) => (line, ExitCode::SUCCESS),
+        Ok(RequestOutcome::Refused { message, .. }) => (message, ExitCode::FAILURE),
+        Ok(RequestOutcome::Unknown(line)) => (line, ExitCode::FAILURE),
+        Err(_) => ("not running".to_owned(), ExitCode::FAILURE),
+    };
+    println!("{line}");
+    code
 }
 
 fn disconnect() -> ExitCode {
-    report_reply(single_instance::request(
+    report_reply(single_instance::request_outcome(
         &single_instance::socket_name(),
         REQUEST_DISCONNECT,
     ))
 }
 
 fn pair() -> ExitCode {
-    report_reply(single_instance::request(
+    report_reply(single_instance::request_outcome(
         &single_instance::socket_name(),
         REQUEST_PAIR,
     ))
@@ -133,7 +138,12 @@ fn start_hidden(config: &Config, minimized_flag: bool) -> bool {
 }
 
 /// Start the Host, or ask the one that already owns this user's lock to show.
-fn host(port_override: Option<u16>, input: BackendChoice, minimized: bool) -> ExitCode {
+fn host(
+    port_override: Option<u16>,
+    input: BackendChoice,
+    minimized: bool,
+    from_window: bool,
+) -> ExitCode {
     let config_dir = match config::config_dir() {
         Ok(directory) => directory,
         Err(error) => {
@@ -155,11 +165,17 @@ fn host(port_override: Option<u16>, input: BackendChoice, minimized: bool) -> Ex
     println!("wandpad: input backend: {}", describe(selection.kind));
 
     let control = Control::new();
-    let _lock = match claim_instance() {
+    let _lock = match claim_instance(from_window) {
         Ok(Some(lock)) => lock,
         Ok(None) => {
-            // `claim_instance` already sent the show request.
-            println!("wandpad: already running; showing the window");
+            // `claim_instance` already sent the show request unless a window
+            // started this core; in that case the window is already connecting
+            // and another window would be a duplicate.
+            if from_window {
+                println!("wandpad: already running");
+            } else {
+                println!("wandpad: already running; showing the window");
+            }
             return ExitCode::SUCCESS;
         }
         Err(error) => {
@@ -182,7 +198,8 @@ fn host(port_override: Option<u16>, input: BackendChoice, minimized: bool) -> Ex
         fingerprint: identity.fingerprint().colon_hex(),
         name: "wandpad".to_owned(),
     };
-    let pairing = match PairingManager::load(config_dir.join(PAIRINGS_FILE), advertisement) {
+    let pairing = match PairingManager::load(config_dir.join(PAIRINGS_FILE), advertisement.clone())
+    {
         Ok(pairing) => Arc::new(pairing),
         Err(error) => {
             eprintln!("wandpad: {error}");
@@ -191,9 +208,21 @@ fn host(port_override: Option<u16>, input: BackendChoice, minimized: bool) -> Ex
     };
     let status = StatusHandle::new(port);
     let hidden = start_hidden(&config, minimized);
-    // The window has not drawn yet; this is the truth until its first pass.
-    status.set_window_visible(!hidden);
-    reconcile_autostart(config.autostart);
+    // Linux has the in-process egui window, so its startup visibility is the
+    // truth until the first UI pass. Every other platform runs the core
+    // headless: there is no window to count as visible, and the notifier must
+    // keep reaching the user.
+    status.set_window_visible(cfg!(target_os = "linux") && !hidden);
+    // The core owns both the settings file and the real autostart entry from
+    // here on. The window only sends field-level `set` commands.
+    let config_handle = ConfigHandle::new(
+        config.clone(),
+        Some(config_dir.join("config.toml")),
+        warning.clone(),
+        port_override,
+    );
+    let autostart_handle = AutostartHandle::system();
+    autostart_handle.apply(config.autostart);
 
     let runtime = match build_runtime() {
         Ok(runtime) => runtime,
@@ -233,10 +262,31 @@ fn host(port_override: Option<u16>, input: BackendChoice, minimized: bool) -> Ex
             return ExitCode::FAILURE;
         }
     };
-    let server = server.with_control(Arc::clone(&control));
+    let window = window_manager(status.clone(), Arc::clone(&control));
+    let server = server.with_window(window.clone());
+    // `--port 0` only learns its real port at bind; the QR and the manual path
+    // must advertise the port a phone can actually reach, never 0.
+    if address.port() != advertisement.port {
+        pairing.configure(pairing::HostAdvertisement {
+            port: address.port(),
+            ..advertisement
+        });
+    }
     let disconnects = server.disconnect_handle();
     let arbiter = server.arbiter();
-    let ipc = match start_ipc(&status, Arc::clone(&control), disconnects.clone()) {
+    let handles = HostHandles::with_core(
+        status.clone(),
+        Arc::clone(&control),
+        disconnects.clone(),
+        Arc::clone(&pairing),
+        Arc::clone(&arbiter),
+        config_handle.clone(),
+        autostart_handle.clone(),
+        Some(text.clone()),
+        backend_capabilities,
+    )
+    .with_window(window.clone());
+    let ipc = match start_ipc(&handles) {
         Ok(ipc) => ipc,
         Err(error) => {
             eprintln!("wandpad: could not start the single-instance channel: {error}");
@@ -248,7 +298,19 @@ fn host(port_override: Option<u16>, input: BackendChoice, minimized: bool) -> Ex
     crate::notify::spawn(runtime.handle(), &status);
     // The tray degrades to nothing on a desktop without a StatusNotifier host;
     // the window and CLI remain.
-    crate::tray::spawn(Arc::clone(&control), disconnects.clone(), status.clone());
+    crate::tray::spawn(
+        Arc::clone(&control),
+        disconnects.clone(),
+        status.clone(),
+        window.clone(),
+    );
+    // Only a normal user launch shows the window. `--minimized` (the login
+    // autostart) and the start-minimized setting leave the core and tray with
+    // no window process at all.
+    #[cfg(not(target_os = "linux"))]
+    if window::opens_window_on_launch(hidden) {
+        window.request_show(true);
+    }
     let shutdown = serve_listener(&runtime, server);
 
     println!(
@@ -259,6 +321,7 @@ fn host(port_override: Option<u16>, input: BackendChoice, minimized: bool) -> Ex
         eprintln!("wandpad: {warning}. Using defaults where needed.");
     }
 
+    #[cfg(target_os = "linux")]
     let window = ui::run(ui::Startup {
         config,
         config_path: config_dir.join("config.toml"),
@@ -274,9 +337,24 @@ fn host(port_override: Option<u16>, input: BackendChoice, minimized: bool) -> Ex
         start_visible: !hidden,
     });
 
+    #[cfg(not(target_os = "linux"))]
+    let window: std::io::Result<()> = {
+        // There is no in-process window on this platform: the Host window is a
+        // separate WinUI process. The core, tray, listener, notifier and
+        // channel stay alive until the tray or the window's Quit asks to stop.
+        // A condition variable means this is a real sleep, not a poll. The
+        // startup handles that the Linux `ui::run` moves are already owned by
+        // `server`, `ipc`, `tray` and `handles`, so nothing needs a dummy drop.
+        control.wait_for_quit();
+        Ok(())
+    };
+
     let _ = shutdown.send(());
+    // Quit is the settle point for any drag still in the debounce window.
+    config_handle.flush();
     runtime.shutdown_timeout(Duration::from_millis(500));
     drop(ipc);
+    config_handle.shutdown();
 
     match window {
         Ok(()) => ExitCode::SUCCESS,
@@ -392,14 +470,24 @@ fn describe(kind: BackendKind) -> &'static str {
 }
 
 /// Take the one Host lock for this user, or ask the current owner to show.
-fn claim_instance() -> std::io::Result<Option<InstanceLock>> {
+///
+/// A core started by a window passes `from_window`: the window is already the
+/// one connecting, so the existing Host must not be asked to open another.
+fn claim_instance(from_window: bool) -> std::io::Result<Option<InstanceLock>> {
     let Some(lock) = single_instance::acquire_instance_lock()? else {
         // The channel is best effort: another process may still be starting
         // its IPC server, but the lock already proves it owns the Host role.
-        let _ = single_instance::request(&single_instance::socket_name(), REQUEST_SHOW);
+        if shows_the_running_host(from_window) {
+            let _ = single_instance::request(&single_instance::socket_name(), REQUEST_SHOW);
+        }
         return Ok(None);
     };
     Ok(Some(lock))
+}
+
+/// Whether losing the single-instance race should ask the winner to show.
+fn shows_the_running_host(from_window: bool) -> bool {
+    !from_window
 }
 
 fn load_config(path: &Path) -> (Config, Option<String>) {
@@ -409,44 +497,37 @@ fn load_config(path: &Path) -> (Config, Option<String>) {
     }
 }
 
-/// The executable an autostart entry points at, as chosen by
-/// [`crate::autostart::executable`] (the AppImage artifact when set).
-fn autostart_executable() -> PathBuf {
-    crate::autostart::executable()
-}
-
-/// Apply a persisted `autostart` setting off the startup path.
-///
-/// A pre-#17 config can say `autostart = true` while no unit or Run key exists,
-/// because installation used to happen only when the checkbox changed. This
-/// idempotently brings the real entry in line without blocking the window.
-fn reconcile_autostart(enabled: bool) {
-    let executable = autostart_executable();
-    let _ = std::thread::Builder::new()
-        .name("wandpad-autostart-reconcile".to_owned())
-        .spawn(move || {
-            if let Err(error) = crate::autostart::set_enabled(enabled, &executable) {
-                eprintln!("wandpad: could not reconcile autostart: {error}");
-            }
-        });
-}
-
 /// The port this run binds, without mutating the persisted config.
 fn effective_port(config: &Config, port_override: Option<u16>) -> u16 {
     port_override.unwrap_or(config.port)
 }
 
-fn start_ipc(
-    status: &StatusHandle,
-    control: Arc<Control>,
-    disconnects: crate::net::DisconnectHandle,
-) -> std::io::Result<IpcServer> {
-    IpcServer::start_with_disconnect(
-        &single_instance::socket_name(),
-        status.clone(),
-        control,
-        disconnects,
-    )
+fn start_ipc(handles: &HostHandles) -> std::io::Result<IpcServer> {
+    IpcServer::start(&single_instance::socket_name(), handles.clone())
+}
+
+/// The window manager for this platform.
+///
+/// On Windows the core starts the sibling WinUI executable; Linux keeps its
+/// in-process egui window, woken through [`Control`], so no process is
+/// launched. A missing window executable is a warning, not a core failure: the
+/// tray, the CLI and the phone Session keep working.
+fn window_manager(status: StatusHandle, control: Arc<Control>) -> WindowManager {
+    #[cfg(windows)]
+    {
+        match ProcessLauncher::for_current_core() {
+            Ok(launcher) => WindowManager::new(status, control, Some(Arc::new(launcher))),
+            Err(error) => {
+                eprintln!("wandpad: could not locate the Host window: {error}");
+                WindowManager::headless(status, control)
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = ProcessLauncher::for_current_core;
+        WindowManager::headless(status, control)
+    }
 }
 
 fn build_runtime() -> std::io::Result<tokio::runtime::Runtime> {
@@ -533,12 +614,57 @@ mod tests {
     }
 
     #[test]
+    fn only_a_real_reply_exits_zero() {
+        assert_eq!(
+            report_reply(Ok(RequestOutcome::Reply("disconnected".to_owned()))),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            report_reply(Ok(RequestOutcome::Refused {
+                code: crate::ipc_protocol::ErrorCode::ProtocolMismatch,
+                message: "protocol version 9 is not supported".to_owned(),
+            })),
+            ExitCode::FAILURE,
+            "a typed refusal must not look like success"
+        );
+        assert_eq!(
+            report_reply(Ok(RequestOutcome::Refused {
+                code: crate::ipc_protocol::ErrorCode::Forbidden,
+                message: "the peer user is not available".to_owned(),
+            })),
+            ExitCode::FAILURE
+        );
+        assert_eq!(
+            report_reply(Ok(RequestOutcome::Unknown(
+                "unknown request: bogus".to_owned()
+            ))),
+            ExitCode::FAILURE
+        );
+        assert_eq!(
+            report_reply(Err(std::io::Error::from(
+                std::io::ErrorKind::ConnectionRefused
+            ))),
+            ExitCode::FAILURE
+        );
+    }
+
+    #[test]
     fn disconnect_and_pair_are_subcommands() {
         let cli = Cli::try_parse_from(["wandpad", "disconnect"]).expect("disconnect parses");
         assert!(matches!(cli.command, Some(Command::Disconnect)));
 
         let cli = Cli::try_parse_from(["wandpad", "pair"]).expect("pair parses");
         assert!(matches!(cli.command, Some(Command::Pair)));
+    }
+
+    #[test]
+    fn a_window_started_core_does_not_ask_for_a_second_window() {
+        assert!(shows_the_running_host(false));
+        assert!(!shows_the_running_host(true));
+
+        let cli = Cli::try_parse_from(["wandpad", "--minimized", "--from-window"])
+            .expect("the internal flag parses");
+        assert!(cli.minimized && cli.from_window);
     }
 
     #[test]

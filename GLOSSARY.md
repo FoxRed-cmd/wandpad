@@ -5,12 +5,28 @@ Wandpad turns an Android phone into a wireless **Pad**, keyboard and media remot
 ## Language
 
 **Host**:
-The server process running on a controlled computer.
-_Avoid_: Server, device, desktop
+The server side running on a controlled computer: the headless **Host core** plus, on Windows, the optional WinUI 3 **Host window** (Linux keeps the interim egui window). Both run as the same OS user and are one product; the window is not the Host.
+_Avoid_: Server, device, desktop, daemon
 
 **Client**:
 The Android app used to control a **Host**.
 _Avoid_: Remote, phone, device
+
+**Host core**:
+The headless **Host** process. It owns the listener, the single-instance lock, the tray, notifications and the lifetime of the **Host window**: it starts the window when one is asked for and focuses an existing one.
+_Avoid_: Server, daemon, backend
+
+**Host window**:
+The optional window where the person at the **Host** sees its state and answers the two consent questions: allowing a **Pairing** and allowing a **Takeover**. On Windows it is a self-contained WinUI 3 process (`window\Wandpad.HostWindow.exe`); on Linux it is the interim egui window. It is not the **Host**: closing it never stops the Host, which keeps listening and keeps the live **Session**, and a crashed window costs no control.
+_Avoid_: Host, GUI, control panel, tray, frontend
+
+**Bridge**:
+The **Host window**'s one connection to the **Host** core's local channel. It performs the version handshake, subscribes to the **Snapshot** and **Deltas**, and sends the window's Disconnect and Quit commands. It is not a proxy for the phone protocol.
+_Avoid_: Client (reserved for the Android app), API, socket
+
+**Snapshot** / **Delta**:
+A complete projection of **Host** state sent when a window subscribes or resyncs, and a revisioned replacement of one section sent afterwards. The window replaces its whole state on a **Snapshot** and drops a **Delta** that is not newer.
+_Avoid_: State dump, event, update
 
 **Pairing**:
 The persisted trust relationship between one **Client** and one **Host**: the identities both sides remember, the granted **Capabilities**, and a display name. Created once and reused by every **Session**.

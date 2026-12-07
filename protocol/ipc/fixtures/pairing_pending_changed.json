@@ -1,0 +1,10 @@
+{
+  "proto": 1,
+  "kind": "pairing_pending_changed",
+  "revision": 14,
+  "pending": {
+    "id": "request-1",
+    "clientName": "Phone B",
+    "remote": "192.168.1.11"
+  }
+}

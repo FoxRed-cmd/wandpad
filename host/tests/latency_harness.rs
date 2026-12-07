@@ -68,6 +68,18 @@ async fn a_scripted_burst_is_measured_from_queue_to_backend_return() {
             .await
             .expect("send move");
         sleep(Duration::from_millis(1)).await;
+
+        // A 1 ms cadence is not guaranteed on every desktop: Windows rounds
+        // each sleep up, so this burst can take longer than the Host's 4 s
+        // silence timeout. Keep the Session alive the way a real Client does.
+        if index % 100 == 99 {
+            socket
+                .send(WsMessage::Text(
+                    format!(r#"{{"t":"ping","id":{index},"ts":0}}"#).into(),
+                ))
+                .await
+                .expect("send keepalive ping");
+        }
     }
     for frame in [
         r#"{"t":"button","b":"left","down":true}"#,
@@ -81,7 +93,16 @@ async fn a_scripted_burst_is_measured_from_queue_to_backend_return() {
     }
 
     timeout(Duration::from_secs(5), async {
-        while backend.commands().len() < MOVES / 2 {
+        loop {
+            let commands = backend.commands();
+            // Wait for the trailing scroll as well as the burst: sending `bye`
+            // while it is still queued would drop it before injection.
+            let scrolled = commands.iter().any(|command| {
+                matches!(command, Command::Scroll { dy, .. } if (*dy - 2.0).abs() < f64::EPSILON)
+            });
+            if commands.len() >= MOVES / 2 && scrolled {
+                break;
+            }
             sleep(Duration::from_millis(5)).await;
         }
     })

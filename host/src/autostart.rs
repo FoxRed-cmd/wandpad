@@ -19,6 +19,9 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use tokio::sync::broadcast;
 
 /// The systemd user unit name.
 pub const UNIT_NAME: &str = "wandpad.service";
@@ -289,6 +292,171 @@ pub fn set_enabled(enabled: bool, executable: &Path) -> Result<(), String> {
     {
         let _ = (enabled, executable);
         Err("autostart is not supported on this platform".to_owned())
+    }
+}
+
+/// The phase the background autostart application is in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutostartPhase {
+    /// Nothing has been applied yet in this run.
+    Idle,
+    /// A background system change is running.
+    Applying,
+    /// The last change reached the system.
+    Settled,
+    /// The last change failed; `message` explains why.
+    Failed,
+}
+
+/// One immutable autostart view for the local channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutostartState {
+    /// The remembered choice (also persisted in the config).
+    pub enabled: bool,
+    /// Where the background change is.
+    pub phase: AutostartPhase,
+    /// The failure text, when `phase` is [`AutostartPhase::Failed`].
+    pub message: Option<String>,
+}
+
+/// A background autostart change a subscriber may push without polling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutostartEvent {
+    /// The change started.
+    Applying { enabled: bool },
+    /// The change reached the system.
+    Settled { enabled: bool },
+    /// The change failed.
+    Failed { enabled: bool, message: String },
+}
+
+pub type Applier = dyn Fn(bool) -> Result<(), String> + Send + Sync;
+
+/// The previous value and the callback that restores it after a failure.
+type Rollback = (bool, Arc<dyn Fn(bool) + Send + Sync>);
+
+struct AutostartShared {
+    state: Mutex<AutostartState>,
+    changes: broadcast::Sender<AutostartEvent>,
+    applier: Arc<Applier>,
+}
+
+/// The core's background owner of the real autostart entry.
+///
+/// The window must never call [`set_enabled`] itself: `executable()` points at
+/// the core process, not the window. The handle applies in the background and
+/// publishes progress, success and failure so the snapshot is never a guess.
+#[derive(Clone)]
+pub struct AutostartHandle {
+    shared: Arc<AutostartShared>,
+}
+
+impl AutostartHandle {
+    /// A handle that uses `applier` to make the real change.
+    pub fn new(applier: Arc<Applier>) -> Self {
+        let (changes, _) = broadcast::channel(16);
+        Self {
+            shared: Arc::new(AutostartShared {
+                state: Mutex::new(AutostartState {
+                    enabled: false,
+                    phase: AutostartPhase::Idle,
+                    message: None,
+                }),
+                changes,
+                applier,
+            }),
+        }
+    }
+
+    /// A handle that changes the real per-user entry for this process.
+    pub fn system() -> Self {
+        Self::new(Arc::new(|enabled| {
+            let executable = executable();
+            set_enabled(enabled, &executable)
+        }))
+    }
+
+    /// A handle that records nothing; used by the legacy CLI wrapper and tests.
+    pub fn noop() -> Self {
+        Self::new(Arc::new(|_| Ok(())))
+    }
+
+    /// The current remembered choice and progress.
+    pub fn state(&self) -> AutostartState {
+        self.shared
+            .state
+            .lock()
+            .expect("autostart state lock")
+            .clone()
+    }
+
+    /// Observe progress, success and failure.
+    pub fn subscribe_changes(&self) -> broadcast::Receiver<AutostartEvent> {
+        self.shared.changes.subscribe()
+    }
+
+    /// Apply `enabled` in the background and publish every phase change.
+    pub fn apply(&self, enabled: bool) {
+        self.apply_inner(enabled, None);
+    }
+
+    /// Apply a window-initiated change. On failure the remembered value reverts
+    /// to `previous` before `rollback` runs, so the switch never shows a login
+    /// entry that could not be written.
+    pub fn apply_with_rollback(
+        &self,
+        enabled: bool,
+        previous: bool,
+        rollback: Arc<dyn Fn(bool) + Send + Sync>,
+    ) {
+        self.apply_inner(enabled, Some((previous, rollback)));
+    }
+
+    fn apply_inner(&self, enabled: bool, rollback: Option<Rollback>) {
+        {
+            let mut state = self.shared.state.lock().expect("autostart state lock");
+            state.enabled = enabled;
+            state.phase = AutostartPhase::Applying;
+            state.message = None;
+        }
+        let _ = self
+            .shared
+            .changes
+            .send(AutostartEvent::Applying { enabled });
+
+        let shared = Arc::clone(&self.shared);
+        let _ = std::thread::Builder::new()
+            .name("wandpad-autostart-apply".to_owned())
+            .spawn(move || {
+                let outcome = (shared.applier)(enabled);
+                let event = match outcome {
+                    Ok(()) => {
+                        let mut state = shared.state.lock().expect("autostart state lock");
+                        state.enabled = enabled;
+                        state.phase = AutostartPhase::Settled;
+                        state.message = None;
+                        AutostartEvent::Settled { enabled }
+                    }
+                    Err(message) => {
+                        let reverted = rollback.as_ref().map(|(previous, _)| *previous);
+                        let shown = reverted.unwrap_or(enabled);
+                        {
+                            let mut state = shared.state.lock().expect("autostart state lock");
+                            state.enabled = shown;
+                            state.phase = AutostartPhase::Failed;
+                            state.message = Some(message.clone());
+                        }
+                        if let Some((previous, rollback)) = rollback.as_ref() {
+                            rollback(*previous);
+                        }
+                        AutostartEvent::Failed {
+                            enabled: shown,
+                            message,
+                        }
+                    }
+                };
+                let _ = shared.changes.send(event);
+            });
     }
 }
 

@@ -1,0 +1,77 @@
+{
+  "proto": 1,
+  "kind": "snapshot",
+  "revision": 7,
+  "state": {
+    "version": "0.1.0",
+    "listener": {
+      "port": 17321,
+      "listening": true,
+      "configuredPort": 17321,
+      "portSource": "config",
+      "restartRequired": false,
+      "overridePort": null
+    },
+    "fingerprint": "AA:BB:CC",
+    "advertisement": {
+      "host": "192.168.1.10",
+      "port": 17321
+    },
+    "session": {
+      "count": 1,
+      "summary": "1 active Session",
+      "activeClient": "Phone A",
+      "activePairingId": "pair-1"
+    },
+    "text": {
+      "state": "granted",
+      "label": "granted",
+      "notice": null,
+      "textFull": true,
+      "canRestore": false
+    },
+    "pairings": [
+      {
+        "id": "pair-1",
+        "name": "Phone A",
+        "capabilities": ["mouse", "keyboard"],
+        "connected": true
+      }
+    ],
+    "pairingOffer": {
+      "uri": "wandpad://pair?host=192.168.1.10&port=17321&fp=AABB&token=0123456789abcdef&name=wandpad",
+      "code": "123456",
+      "codeDisplay": "123 456",
+      "host": "192.168.1.10",
+      "port": 17321,
+      "expiresInSecs": 118,
+      "expiresAtUnixMs": 1765000000000
+    },
+    "pairingPending": {
+      "id": "request-1",
+      "clientName": "Phone B",
+      "remote": "192.168.1.11"
+    },
+    "takeoverPending": {
+      "id": "takeover-1",
+      "requester": "Phone B",
+      "activeClient": "Phone A",
+      "remote": "192.168.1.11",
+      "expiresInSecs": 29,
+      "expiresAtUnixMs": 1765000030000
+    },
+    "autostart": {
+      "enabled": true,
+      "state": "settled",
+      "message": null
+    },
+    "config": {
+      "port": 17321,
+      "sensitivity": 1.0,
+      "hostLayout": "us",
+      "autostart": true,
+      "startMinimized": false
+    },
+    "configWarning": null
+  }
+}

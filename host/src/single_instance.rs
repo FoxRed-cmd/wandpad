@@ -1,4 +1,4 @@
-//! Single instance and the tiny command channel shared with `wandpad status`.
+//! Single-instance lock, per-user channel name and the shared [`Control`].
 //!
 //! Exclusivity is owned by an OS-level lock file held for the process
 //! lifetime. A second `wandpad` cannot take the lock, so it connects to the
@@ -7,27 +7,23 @@
 //! can be created with an unlimited number of instances.
 //!
 //! The local socket name is scoped to the OS user, so two users on one machine
-//! have separate channels and cannot send each other `show`/`status`.
-//!
-//! `wandpad status` uses the same channel, so it works without any HTTP or web
-//! surface. Requests are served on short-lived worker threads with read/write
-//! timeouts, so a client that connects and sends nothing cannot block the
-//! accept loop or shutdown.
+//! have separate channels and cannot send each other `show`/`status`. The
+//! channel's versioned JSON-lines protocol, peer check and dispatch live in
+//! [`crate::ipc`]; [`IpcServer`] is the compatibility wrapper the CLI tests
+//! use. `wandpad status` uses the same channel, so it works without any HTTP or
+//! web surface. Each connection runs on its own worker thread, so a client that
+//! connects and sends nothing cannot block the accept loop or shutdown.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
 
 use fs4::{FileExt, TryLockError};
-use interprocess::local_socket::{
-    GenericNamespaced, ListenerNonblockingMode, ListenerOptions, Stream, prelude::*,
-};
 
 use crate::config::config_dir;
+use crate::ipc::{self, ClientError};
 use crate::status::StatusHandle;
 
 /// Prefix of the local socket name; the OS user identity is appended.
@@ -38,9 +34,6 @@ const SOCKET_PREFIX: &str = "wandpad-host-v1";
 /// supported production setting: the lock file, not the socket name, is the
 /// single-instance authority.
 pub const TEST_SOCKET_NAME_ENV: &str = "WANDPAD_INSTANCE_NAME";
-/// How long a peer may take to send a request or read the reply.
-const IPC_TIMEOUT: Duration = Duration::from_millis(250);
-
 /// Requests understood by the running Host.
 pub const REQUEST_SHOW: &str = "show";
 /// Asks for the one-line Host state.
@@ -103,6 +96,8 @@ pub struct Control {
     pair_requested: AtomicBool,
     quit_requested: AtomicBool,
     waker: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    quit_wait_lock: Mutex<()>,
+    quit_condvar: Condvar,
 }
 
 impl Control {
@@ -137,12 +132,27 @@ impl Control {
     /// Ask the process to quit fully (tray Quit, or a future CLI).
     pub fn request_quit(&self) {
         self.quit_requested.store(true, Ordering::SeqCst);
+        self.quit_condvar.notify_all();
         self.wake();
     }
 
     /// Take one pending quit request, if any.
     pub fn take_quit_request(&self) -> bool {
         self.quit_requested.swap(false, Ordering::SeqCst)
+    }
+
+    /// Block until a quit request arrives, then consume it.
+    ///
+    /// Used by a headless core (Windows today) where no window event loop
+    /// consumes [`Control::take_quit_request`]. The condition variable means
+    /// this is a real sleep, not a poll. A request that arrives before this
+    /// call is not lost.
+    pub fn wait_for_quit(&self) {
+        let mut guard = self.quit_wait_lock.lock().expect("control quit lock");
+        while !self.quit_requested.load(Ordering::SeqCst) {
+            guard = self.quit_condvar.wait(guard).expect("control quit condvar");
+        }
+        self.quit_requested.store(false, Ordering::SeqCst);
     }
 
     /// Let the window register how to schedule a repaint.
@@ -204,12 +214,23 @@ fn acquire_lock_at(path: &Path) -> io::Result<Option<InstanceLock>> {
 }
 
 /// The listening side of the single-instance channel.
+///
+/// This is the compatibility wrapper the existing CLI tests use. The transport,
+/// framing and protocol live in [`crate::ipc`]; this type only supplies the
+/// live core handles.
 pub struct IpcServer {
-    stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
+    _server: ipc::Server,
 }
 
 impl IpcServer {
+    /// Start the channel with the live core handles, including the snapshot
+    /// feed the Host window subscribes to.
+    pub fn start(name: &str, handles: ipc::HostHandles) -> io::Result<Self> {
+        Ok(Self {
+            _server: ipc::Server::start(name, handles)?,
+        })
+    }
+
     /// Start the channel with a handle to the live Sessions, so
     /// `wandpad disconnect` ends them through the same path as the footer.
     pub fn start_with_disconnect(
@@ -218,118 +239,60 @@ impl IpcServer {
         control: Arc<Control>,
         disconnects: crate::net::DisconnectHandle,
     ) -> io::Result<Self> {
-        let socket_name = name.to_ns_name::<GenericNamespaced>()?;
-        let listener = ListenerOptions::new()
-            .name(socket_name)
-            .nonblocking(ListenerNonblockingMode::Accept)
-            .create_sync()?;
-
-        let stop = Arc::new(AtomicBool::new(false));
-        let thread_stop = Arc::clone(&stop);
-        let thread = thread::Builder::new()
-            .name("wandpad-ipc".to_owned())
-            .spawn(move || {
-                while !thread_stop.load(Ordering::SeqCst) {
-                    match listener.accept() {
-                        Ok(stream) => {
-                            // A client is served on its own short-lived thread,
-                            // so a silent one cannot stall other requests.
-                            let status = status.clone();
-                            let control = Arc::clone(&control);
-                            let disconnects = disconnects.clone();
-                            let _ = thread::Builder::new()
-                                .name("wandpad-ipc-client".to_owned())
-                                .spawn(move || {
-                                    serve_connection(stream, &status, &control, &disconnects);
-                                });
-                        }
-                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(20));
-                        }
-                        Err(_) => thread::sleep(Duration::from_millis(50)),
-                    }
-                }
-            })?;
-
-        Ok(Self {
-            stop,
-            thread: Some(thread),
-        })
+        let handles = ipc::HostHandles::new(status, control, disconnects);
+        Self::start(name, handles)
     }
 }
 
-impl Drop for IpcServer {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(thread) = self.thread.take() {
-            // The accept loop is nonblocking and only ever sleeps for 20 ms,
-            // so this join is bounded. Clients run on detached workers.
-            let _ = thread.join();
-        }
-    }
-}
-
-fn serve_connection(
-    mut stream: Stream,
-    status: &StatusHandle,
-    control: &Control,
-    disconnects: &crate::net::DisconnectHandle,
-) {
-    let _ = stream.set_recv_timeout(Some(IPC_TIMEOUT));
-    let _ = stream.set_send_timeout(Some(IPC_TIMEOUT));
-
-    let mut line = String::new();
-    {
-        let mut reader = BufReader::new(&mut stream);
-        match reader.read_line(&mut line) {
-            Ok(0) | Err(_) => return,
-            Ok(_) => {}
-        }
-    }
-
-    let response = match line.trim() {
-        REQUEST_SHOW => {
-            control.request_show();
-            "ok".to_owned()
-        }
-        REQUEST_STATUS => status.summary(),
-        REQUEST_PAIR => {
-            control.request_pair();
-            "opening the Pair page".to_owned()
-        }
-        REQUEST_DISCONNECT => {
-            // An idle Host must not claim a Session was ended.
-            if status.is_active() {
-                disconnects.disconnect_all();
-                "disconnected".to_owned()
-            } else {
-                "no active Session".to_owned()
-            }
-        }
-        other => format!("unknown request: {other}"),
-    };
-
-    let _ = stream.write_all(response.as_bytes());
-    let _ = stream.write_all(b"\n");
-    let _ = stream.flush();
-}
-
-/// Send one request to a running Host.
+/// What one legacy request produced.
 ///
-/// An error means no Host is listening on the name (or the channel failed).
-pub fn request(name: &str, message: &str) -> io::Result<String> {
-    let socket_name = name.to_ns_name::<GenericNamespaced>()?;
-    let mut stream = Stream::connect(socket_name)?;
-    stream.set_send_timeout(Some(IPC_TIMEOUT))?;
-    stream.set_recv_timeout(Some(IPC_TIMEOUT))?;
-    stream.write_all(message.as_bytes())?;
-    stream.write_all(b"\n")?;
-    stream.flush()?;
+/// The CLI needs the difference between a successful reply, a typed refusal
+/// and an unknown spelling to choose its exit code; [`request`] keeps the
+/// older string-only shape for callers and tests that do not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RequestOutcome {
+    /// The Host ran the command and this is its reply.
+    Reply(String),
+    /// The Host refused with a typed protocol error; `message` is displayable.
+    Refused {
+        /// The stable machine-readable code.
+        code: ipc::ErrorCode,
+        /// The core's English sentence.
+        message: String,
+    },
+    /// The spelling is not a command.
+    Unknown(String),
+}
 
-    let mut response = String::new();
-    let mut reader = BufReader::new(stream);
-    reader.read_line(&mut response)?;
-    Ok(response.trim_end().to_owned())
+/// Send one legacy plain-text request and keep the outcome typed.
+///
+/// An I/O error means no Host is listening on the name.
+pub fn request_outcome(name: &str, message: &str) -> io::Result<RequestOutcome> {
+    let Some(command) = ipc::Command::from_legacy(message) else {
+        return Ok(RequestOutcome::Unknown(format!(
+            "unknown request: {message}"
+        )));
+    };
+    match ipc::request(name, command) {
+        Ok(text) => Ok(RequestOutcome::Reply(text)),
+        Err(ClientError::Io(error)) => Err(error),
+        Err(ClientError::Refused { code, message }) => {
+            Ok(RequestOutcome::Refused { code, message })
+        }
+    }
+}
+
+/// Send one legacy plain-text request to a running Host.
+///
+/// Kept for the existing tests and compatibility wrapper. Unknown spellings
+/// keep their old `unknown request: ...` answer; a typed protocol refusal is
+/// returned as its displayable message. New CLI code should use
+/// [`request_outcome`] so a refusal can fail the command.
+pub fn request(name: &str, message: &str) -> io::Result<String> {
+    match request_outcome(name, message)? {
+        RequestOutcome::Reply(text) | RequestOutcome::Unknown(text) => Ok(text),
+        RequestOutcome::Refused { message, .. } => Ok(message),
+    }
 }
 
 #[cfg(test)]
@@ -337,7 +300,10 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::thread;
     use std::time::{Duration, Instant};
+
+    use interprocess::local_socket::{GenericNamespaced, Stream, prelude::*};
 
     use super::*;
 
@@ -481,6 +447,43 @@ mod tests {
         );
 
         drop(server);
+    }
+
+    #[test]
+    fn a_quit_request_before_the_headless_wait_is_not_lost() {
+        let control = Control::new();
+        control.request_quit();
+
+        let started = Instant::now();
+        control.wait_for_quit();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "a pending quit must return immediately"
+        );
+        assert!(
+            !control.take_quit_request(),
+            "waiting consumes the pending quit"
+        );
+    }
+
+    #[test]
+    fn a_headless_wait_wakes_when_the_tray_asks_to_quit() {
+        let control = Control::new();
+        let waiter = Arc::clone(&control);
+        let (started, started_rx) = std::sync::mpsc::channel();
+        let (done, done_rx) = std::sync::mpsc::channel();
+        let thread = thread::spawn(move || {
+            started.send(()).expect("signal the wait");
+            waiter.wait_for_quit();
+            done.send(()).expect("signal the wake");
+        });
+
+        started_rx.recv().expect("the waiter starts");
+        control.request_quit();
+        done_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("a quit request wakes the headless core");
+        thread.join().expect("the waiter finishes");
     }
 
     #[test]

@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>Wandpad.HostWindow.Core</RootNamespace>
+    <AssemblyName>Wandpad.HostWindow.Core</AssemblyName>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <!-- This library is deliberately UI-free: it must never reference WinUI,
+         the Windows App SDK or XAML, so its tests run without a window. -->
+    <IsAotCompatible>false</IsAotCompatible>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- MIT, zero-dependency, pure managed: we take the module outlines and
+         draw them as WinUI vectors; the library never touches an image. -->
+    <PackageReference Include="Net.Codecrete.QrCodeGenerator" Version="3.2.1" />
+  </ItemGroup>
+</Project>

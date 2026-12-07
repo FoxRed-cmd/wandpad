@@ -9,36 +9,40 @@ Wandpad turns an Android phone into a wireless **Pad**, keyboard and media remot
 
 Audience: open-source project for enthusiasts, published on GitHub. No stores in v1.
 
-Primary scenario: the couch. Media control, cursor, scroll, typing a title into a search box, a few desktop shortcuts. Explicit non-goals for v1: gaming latency, drawing tablets, multi-monitor absolute positioning, screen sharing, file transfer, clipboard sync, iOS/web client, input at the login greeter, headless Host.
+Primary scenario: the couch. Media control, cursor, scroll, typing a title into a search box, a few desktop shortcuts. Explicit non-goals for v1: gaming latency, drawing tablets, multi-monitor absolute positioning, screen sharing, file transfer, clipboard sync, iOS/web client, input at the login greeter, a Host on a machine with no desktop session at all.
 
 ## 2. Stack
 
 | Layer | Choice |
 | --- | --- |
-| Host | Rust, tokio, axum WebSocket, rustls, rcgen, egui/eframe 0.38, ashpd (RemoteDesktop portal), wl-clipboard-rs, tray where available |
+| Host core | Rust, tokio, axum WebSocket, rustls, rcgen, ashpd (RemoteDesktop portal), wl-clipboard-rs, tray where available |
+| Host window | Windows: C#/.NET + WinUI 3 (Windows App SDK), published self-contained; Linux: interim egui/eframe 0.38, GTK4/libadwaita planned (ADR-0007) |
 | Client | Kotlin 2.x, Jetpack Compose + Material 3, minSdk 26, targetSdk 36 |
-| Transport | TLS 1.3 WebSocket, JSON text frames; UDP deferred |
+| Transport | TLS 1.3 WebSocket, JSON text frames; UDP deferred. Host core ↔ Host window and CLI: one user-scoped local channel, JSON lines (ADR-0006) |
 | Discovery | QR from the Host window, manual IP, saved Hosts; mDNS deferred |
 | Client deps | OkHttp, kotlinx.serialization, DataStore, Android Keystore, CameraX + ZXing (no Play Services) |
 | License | MIT; no GPL/AGPL code, ideas only |
 
 ## 3. Architecture
 
-Host is a single user-session process: GUI, network and input injection together. Closing the window hides it; quitting stops the Host. The Client is a normal Android app plus a `connectedDevice` foreground service that keeps the Session alive for quick resume.
+Host is two things. The **Host core** is a headless user-session process: the WebSocket listener, Pairings, Sessions, the Input backend, the full-text grant, config, the tray, notifications, autostart and the single-instance lock. The **Host window** is an optional process that projects core state and relays consent; it never owns state. Both run as the same OS user, and the core runs with no window at all (ADR-0006). Closing the window exits the window process, not the Host; quitting stops the core.
 
 ```
-Android Client                         Host (Rust)
-┌───────────────┐   TLS 1.3 + WS    ┌─────────────────────────┐
-│ Compose UI    │◄─────────────────►│ net (axum/rustls)       │
-│ Pad │ Keyboard│   JSON Commands   │ pairing + capabilities  │
-│ Hosts         │                   │ session / takeover      │
-│ Foreground svc│                   │ input backend           │
-└───────────────┘                   │  Windows │ X11 │ uinput │
-                                    │ egui window + tray      │
-                                    └─────────────────────────┘
+Android Client                  Host core (Rust, no UI)             Host window
+┌───────────────┐ TLS 1.3 + WS ┌──────────────────────────┐ local   ┌────────────────┐
+│ Compose UI    │◄────────────►│ net (axum/rustls)        │ channel │ WinUI 3 (C#),  │
+│ Pad │ Keyboard│ JSON Commands│ pairing + capabilities   │◄───────►│ Windows        │
+│ Hosts         │              │ session / takeover       │ JSON    │ egui, Linux    │
+│ Foreground svc│              │ input backend            │ lines   │ (interim)      │
+└───────────────┘              │ config │ tray │ toasts  │         └────────────────┘
+                               └──────────────────────────┘
 ```
 
-Host modules: `net`, `pairing`, `proto`, `input` (trait + `windows`, `x11`, `uinput`, `fake`), `text` (portal keysyms, wlroots clipboard, xkb fallback), `ui`, `config`, `cli`. One binary; the `fake` backend is for tests and for running the Host without injection.
+The channel is one per user: a named pipe on Windows, a unix socket on Linux. It carries the window and the CLI alike, so one ACL covers everything that may read state or ask for consent. On connect the window gets a full snapshot and then deltas; settings are field-level `set` commands; the core is the only writer. If the window finds no core it starts `wandpad.exe` with `--minimized --from-window` (so a racing second core does not ask for another window) and explains itself when that fails.
+
+The installer keeps the core at the install root and the self-contained window publish in `window\`. Resolution works both ways without configuration: the core looks for a flat `Wandpad.HostWindow.exe` beside itself first (a development publish) and then for `window\Wandpad.HostWindow.exe` (the installed layout); the window looks for `wandpad.exe` beside itself and then one directory up. A live window reports `window_visible`, and the core starts a window that is not running with `--page status|pair|clients|settings` and, for a takeover raise, `--no-focus`. Closing the window exits only that process; the tray's Open, a second launch and `wandpad pair` reuse a connected window or start one.
+
+Host modules: `net`, `pairing`, `proto`, `input` (trait + `windows`, `x11`, `uinput`, `fake`), `text` (portal keysyms, wlroots clipboard, xkb fallback), `ipc` (the local channel and its dispatch), `config`, `cli`, and `ui` (the interim egui frontend, compiled on Linux only); `windows/ui` is the C# WinUI frontend. The `fake` backend is for tests and for running the Host without injection.
 
 ## 4. Identity, pairing, security
 
@@ -136,17 +140,19 @@ Session lifecycle: foreground service with `foregroundServiceType="connectedDevi
 
 ## 8. Host UX
 
-egui window: status (port, active Session, full-text grant state), Pair (QR, code, countdown, Allow/Deny), Paired Clients (name, capabilities, remove), Settings (port, sensitivity, Host layout, full-text grant state and the Restore/Grant button, autostart, start minimized), Disconnect, About. A banner explains when full text is unavailable or the portal grant was lost.
+Host window (WinUI 3 on Windows; egui on Linux until the GTK4 frontend lands): a `NavigationView` with **Status** (port, listener, Host identity fingerprint, Session, full-text state), **Pair** (QR, six-digit code, countdown, Allow/Deny), **Clients** (name, capabilities, Revoke) and **Settings** (port, sensitivity, Host layout, full-text state with the one Restore/Grant action, autostart, start minimized), plus Disconnect in the footer and About in a `ContentDialog`. The fingerprint is selectable and copyable. The window is a projection of core state over the local channel, so it shows what the core accepted rather than what it hoped: a settings edit is a `set` command and the displayed value comes back from the core. On Windows 11 22H2+ the window uses Mica; Windows 10 and Windows 11 builds without Mica get a solid `ApplicationPageBackgroundThemeBrush` background instead. The QR is vector geometry drawn from the core's pairing URI, so it stays crisp when the window is resized or the monitor scaling changes.
 
-Tray (Windows, KDE, XFCE, Ubuntu GNOME with AppIndicator, wlroots bars): Open, Disconnect, Quit; icon reflects an active Session. On GNOME without a tray, the window is the only surface; closing it keeps the Host running and `wandpad` reopens it via a single-instance socket.
+Consent is modal because it is a security decision: an incoming Pairing and a takeover request use a `ContentDialog` with Allow/Deny, above every page. One dialog lane serves pairing consent, takeover consent, the Clients Revoke confirmation and About, so a second request waits behind the open dialog instead of stacking another modal in the same XamlRoot. A takeover request raises the window without taking focus (`window_show` with `focus: false` for a connected window, `--no-focus` when the core starts one) and is announced by a toast only when no visible window reported `window_visible`. Full-text limitations are an `InfoBar` on every page whose only action is the Restore/Grant button. Only Revoke asks for confirmation; Disconnect, Quit and closing the window do not — they are the kill switch and the way out.
 
-Notifications: Session started / reconnected / taken over while the window is hidden, and a takeover request (which also raises the window so Allow/Deny is visible). CLI: `wandpad`, `wandpad status`, `wandpad disconnect`, `wandpad pair`, `wandpad setup`, `wandpad --version`. `status` prints `not running` and exits zero; `disconnect`/`pair` print the Host's own reply and exit zero, or print `not running` and exit non-zero when no Host is running (start Wandpad first). An idle `disconnect` prints `no active Session`, never a false success.
+Tray (Windows, KDE, XFCE, Ubuntu GNOME with AppIndicator, wlroots bars): Open, Disconnect, Quit; the icon reflects an active Session; Open shows and focuses a connected window and starts the window process when it is not running. The tray and the toasts live in the core, so they survive a closed or crashed window. On GNOME without a tray, the window is the only surface; closing it keeps the Host running and `wandpad` reopens it through the local channel. A second launch of `wandpad` asks the running core to show the window; a login launch (`--minimized`) starts the core and tray only, with no window process.
+
+Notifications: Session started / reconnected / taken over while no window is visible, and a takeover request. CLI: `wandpad`, `wandpad status`, `wandpad disconnect`, `wandpad pair`, `wandpad setup`, `wandpad --version`. `status` prints `not running` and exits zero; `disconnect`/`pair` print the Host's own reply and exit zero, or print `not running` and exit non-zero when no Host is running (start Wandpad first). An idle `disconnect` prints `no active Session`, never a false success.
 
 ## 9. Packaging and support matrix
 
 | Platform | Artifact |
 | --- | --- |
-| Windows 10/11 | NSIS per-user installer in `%LOCALAPPDATA%`, HKCU autostart, no code signing (SmartScreen warning), firewall via the standard Windows prompt |
+| Windows 10/11 | NSIS per-user installer in `%LOCALAPPDATA%\Programs\Wandpad` holding the core at the install root plus the self-contained WinUI 3 window in `window\` (**217.0 MB** installed payload, **54.3 MB** installer measured after #32; no prerequisites, no administrator rights, no network at install time), HKCU autostart, no code signing (SmartScreen warning), firewall via the standard Windows prompt |
 | Ubuntu/Debian | `.deb`; `wandpad setup` for group/udev; systemd `--user` unit |
 | Fedora | `.rpm`; same setup; COPR later if wanted |
 | Arch | AUR `wandpad-git` (VCS, publishable now) and a release `wandpad` template whose checksum is filled in after the tag |
@@ -158,15 +164,19 @@ No auto-update: a version check and a link. No Flatpak/Snap (uinput). Support: W
 ## 10. Repo, CI, release
 
 ```
-host/        Rust crate: src/{net,pairing,proto,input,text,ui,config,cli}
+host/        Rust core: listener, Pairings, Sessions, input, text, local channel,
+             tray, CLI; the interim egui window is Linux-only
+windows/ui/  C# WinUI 3 Host window, UI-free library and xUnit view-model tests
 client/      Android Gradle project
-protocol/    fixtures (JSON) used by both sides' tests
-packaging/   NSIS installer; nfpm.yaml, AUR recipes, AppImage builder and removal hooks
-docs/        spec.md, adr/, protocol notes as they grow
+protocol/    fixtures (JSON): fixtures/ for the wire, ipc/ for the local channel
+packaging/   per-user NSIS installer (core + window payload); nfpm, AUR, AppImage
+docs/        spec, ADR, Windows/Linux notes, release notes
 GLOSSARY.md  LICENSE-MIT  README.md
 ```
 
-CI: `cargo fmt --check`, clippy `-D warnings`, tests on Linux and Windows; `./gradlew assembleDebug test lint` with JDK 21; protocol fixtures validated on both sides. Release workflow builds Linux (glibc baseline) and Windows binaries, `.deb`, `.rpm`, the Linux tarball, AppImage, NSIS and the APK; AUR recipes are built by users. Host and Client share one `vX.Y.Z` tag; wire protocol stays `proto: 1`.
+`cargo build --release -p wandpad` builds a working core without the .NET SDK; the window is built and tested separately (`dotnet build`/`dotnet test` under `windows/ui/`) and published self-contained with `windows/ui/scripts/publish.ps1`. The installer puts the core at the install root and the publish in `window\`. The core resolves a flat `Wandpad.HostWindow.exe` beside itself first and then `window\Wandpad.HostWindow.exe`; the window resolves `wandpad.exe` beside itself and then one directory up. Both fall back to a named expected path so a failure is actionable.
+
+CI: `cargo fmt --check`, clippy `-D warnings`, tests on Linux and Windows with no UI toolkit; `dotnet build -warnaserror` plus ViewModel tests for `windows/ui` on every PR, with the real window, DPI and dialogs checked by hand; a Windows installer job builds the publish and gates the NSIS artifact; `./gradlew assembleDebug test lint` with JDK 21; protocol and local-channel fixtures validated on both sides. Release workflow builds Linux (glibc baseline) and Windows binaries, `dotnet publish` into the `window\` payload, `.deb`, `.rpm`, the Linux tarball, AppImage, NSIS and the APK; AUR recipes are built by users. Host and Client share one `vX.Y.Z` tag; wire protocol stays `proto: 1`.
 
 ## 11. Milestones
 
@@ -175,15 +185,71 @@ CI: `cargo fmt --check`, clippy `-D warnings`, tests on Linux and Windows; `./gr
 - **M2 — Linux Wayland.** uinput backends, `wandpad setup`, lock-screen test, portal keysym text on GNOME/KDE, wlroots clipboard text, xkbcommon fallback, tray, autostart, packaging (.deb/.rpm/AUR/AppImage/NSIS).
 - **M3 — Polish.** Full gesture set, inertia, palm rejection, sensitivity calibration, takeover, kill switch, notifications, RU/EN, error states, full test matrix.
 - **M4 — Optional.** libei/EIS backend (no udev), mDNS, UDP, clipboard Capability, precise volume.
+- **Host window.** WinUI 3 on C# over the IPC core (ADR-0006, ADR-0007): NavigationView/ContentDialog/InfoBar redesign, self-contained packaging, Windows 10 solid background and Windows 11 Mica, `.resw` strings; Linux keeps egui until the GTK4/libadwaita frontend.
 
 ## 12. Test plan
 
+Automated, run on every pull request:
+
 - Rust unit tests: protocol fixtures, HMAC auth, config, backpressure, xkbcommon fallback mapping, keysym conversion.
+- Rust integration: Host with the `fake` backend plus a Rust WS client harness; scripted sessions (move, click, drag, text, disconnect mid-hold) assert released keys/buttons; the local channel is driven from a window's side against a real core.
+- IPC contract: every `protocol/ipc` fixture is parsed from both sides and the index covers every message kind.
 - Kotlin unit tests: gesture math, serialization against the same fixtures, pairing store.
-- Integration: Host with the `fake` backend plus a Rust WS client harness; scripted sessions (move, click, drag, text, disconnect mid-hold) assert released keys/buttons.
-- Manual matrix: Windows 10/11 (UIPI, firewall, autostart), Ubuntu GNOME Wayland, Fedora GNOME Wayland, KDE Plasma Wayland, Sway, X11; portal grant, deny and restore-after-reboot; lock screen; Wi-Fi power save; reconnect; two-Client takeover; mixed RU/EN/emoji text via portal, clipboard and the native X11/Windows paths.
-- Latency: pointer-to-photon is out of reach; measure command-to-inject p50/p95 and end-to-end touch-to-visible-move by feel plus logs. Target p95 < 30 ms on Wi-Fi.
+- Windows Host window: UI-free ViewModel and bridge tests over the same IPC fixtures, plus `dotnet build -warnaserror`; no XAML is instantiated.
+- Packaging: `packaging/windows/Test-Packaging.ps1` checks the NSIS rules and the self-contained publish, and 7-Zips the built installer to prove both executables and the .NET runtime are inside.
 - Security: wrong fingerprint, expired token, replayed auth, capability violation, kill switch.
+
+Manual, **pending** until someone records the observed result: the Windows checklist below and the desktop matrix that follows. No row here is covered by the automated suite, and no row is evidence until it has been run.
+
+### Manual checklist: Windows Host window and installer
+
+Use clean Windows 10 22H2 and Windows 11 VMs (or a clean local Windows 11
+machine where noted). Run the installer as a standard user, not an
+administrator. For each row, write down what you observed, not just "pass".
+
+**Install, first run and firewall**
+
+- [ ] **Clean install without elevation, offline.** On a clean VM with the network disabled, run `Wandpad-<version>-setup.exe` as a standard user. Observe: no UAC prompt, no prerequisite or runtime download, install completes, and **Start Wandpad now** opens the window.
+- [ ] **Windows 10 22H2 fallback.** On clean Windows 10, open the window. Observe: it opens, has no Mica, uses a solid system-coloured background, and every page is legible in light and dark.
+- [ ] **Windows 11 Mica.** On Windows 11 22H2+ with Mica-capable hardware, open the window. Observe: the Mica backdrop is visible behind the content; with `WANDPAD_HOSTWINDOW_PROBE` set, `systemBackdrop` names `MicaBackdrop`.
+- [ ] **First-run firewall.** With the firewall at its default, start the Host and open the Client once. Observe: Windows Security Alert names `wandpad.exe`, allowing **Private networks** lets the Client connect, and denying leaves the Host listening but unreachable.
+- [ ] **First-run antivirus scan.** Immediately after install, observe Defender's scan of the new executables: it finishes without a detection or a quarantine, and the window still starts afterwards.
+
+**Window behaviour**
+
+- [ ] **Dark/light switch while open.** With the window open on each page, change Windows **Personalisation → Colours → Choose your mode**. Observe: title bar, page background, text and controls switch live without a restart; no page keeps the old palette.
+- [ ] **Accent change while open.** Change the Windows accent colour while the window is open. Observe: selection, focus rectangles and the `NavigationView` indicator use the new accent without a restart.
+- [ ] **150% scaling.** Set the display to 150%, restart the window. Observe: text is not clipped, labels and buttons fit their pages, the QR is sharp and still scannable, and the window opens at its intended logical size.
+- [ ] **200% scaling.** Repeat at 200%. Observe: the same, with no overlapping or cut-off controls and a scannable QR.
+- [ ] **Two monitors with different scaling.** Drag the open window from a 100% monitor to a 150% (or 200%) monitor. Observe: the window reflows once, text and QR stay sharp, content is not clipped, and focus/dialogs stay usable without restarting.
+- [ ] **Size and position across launches.** Move and resize the window, maximize it, then close and reopen it. Observe: it returns to the same physical bounds and maximized state, and `%LOCALAPPDATA%\Wandpad\window-placement.json` holds those values. Disconnect the saved monitor or corrupt the file: the next launch opens on a remaining display instead of off-screen, and a corrupt file falls back to the centred default.
+- [ ] **Keyboard-only navigation.** With the mouse untouched, use Tab/Shift+Tab, arrow keys, Space and Enter. Observe: every page and footer action is reachable, the focus indicator is always visible, dialogs trap focus and return it, and no action needs a pointer.
+- [ ] **Narrator on Status.** Turn on Narrator and open **Status**. Observe: it announces the page name, listener port and state, fingerprint, current Session and full-text state; **Copy fingerprint** has a name; tabbing reads each value in a useful order.
+
+**Pairing, Session and takeover (real phone)**
+
+- [ ] **Scan the QR.** On the phone, pair by scanning the code shown on **Pair**. Observe: the six-digit code on the phone matches the Host, the phone name appears in the Host's Allow/Deny dialog, and Allow starts a Session.
+- [ ] **Deny a Pairing.** Request a Pairing again and press **Deny**. Observe: the phone shows the refusal reason, nothing is stored, and a fresh offer works.
+- [ ] **Control from the phone.** In that Session, observe pointer, click, scroll, typing, media keys and Pad gestures on the real desktop.
+- [ ] **Elevated target (UIPI).** Open Notepad **as administrator** and control it from a normal-integrity Host. Observe: the pointer moves over it but clicks and keys do not reach it; restart the Host as administrator and observe both work. This is the documented UIPI limitation, not a regression.
+- [ ] **Takeover with the window closed.** Close the window, keep a Session live, then request a takeover from a second paired phone. Observe: a window process starts (or the connected window is raised) **without taking focus** from the foreground app, a takeover toast appears, and the dialog names the requester and the current client; Deny leaves the old Session working, Allow replaces it with the documented reason.
+- [ ] **Takeover with the window visible.** Repeat with the window open and visible. Observe: the dialog appears without an extra toast, and the current page is not lost.
+- [ ] **Close the window during a Session.** Close the window, then use the phone. Observe: the phone Session keeps working, `wandpad.exe` and the tray remain, and **Open** brings the window back with live state.
+- [ ] **Disconnect.** Press **Disconnect** in the footer while a phone is active. Observe: it acts immediately with no confirmation, the phone is told the Session ended, and Reconnect works afterwards.
+- [ ] **Quit.** Choose **Quit**. Observe: the window closes, the tray icon disappears, `wandpad status` prints `not running`, and the phone cannot reconnect until the Host starts again.
+- [ ] **Tray Open, second launch and `wandpad pair`.** With the window closed, try each. Observe: **Open** shows and focuses one window; a second `wandpad.exe` launches no second core and shows the existing window; `wandpad pair` opens the window on the **Pair** page.
+
+**Autostart, uninstall and upgrade**
+
+- [ ] **Login autostart starts hidden.** Sign out and back in (or run the exact HKCU Run value). Observe: the tray appears and the listener is up (`wandpad status` says running), but Task Manager shows no `Wandpad.HostWindow.exe` until a window is asked for.
+- [ ] **Uninstall keeps Pairings (default).** Uninstall and leave `%APPDATA%\Wandpad` when asked. Observe: `wandpad.exe`, `window\`, the shortcuts and the Run value are gone; `%APPDATA%\Wandpad` still holds `config.toml`, `pairings.toml` and the certificate. Reinstall and observe the phone reconnects without pairing again.
+- [ ] **Uninstall wipes when asked.** Repeat and answer **Yes**. Observe: `%APPDATA%\Wandpad` is removed, the next install generates a new identity, and the old phone must pair again.
+- [ ] **Silent upgrade over an older version.** Install an older release, pair a phone and change a setting; run the newer `setup.exe /S`. Observe: exit code 0, the Run value and shortcuts point at the same directory, `config.toml`/`pairings.toml`/certificate are unchanged, `window\` contains only the new publish, and the phone reconnects without pairing.
+
+**Existing desktop matrix (unchanged, still manual where stated)**
+
+- Manual matrix: Ubuntu GNOME Wayland, Fedora GNOME Wayland, KDE Plasma Wayland, Sway, X11; portal grant, deny and restore-after-reboot; lock screen; Wi-Fi power save; reconnect; two-Client takeover; mixed RU/EN/emoji text via portal, clipboard and the native X11/Windows paths.
+- Latency: pointer-to-photon is out of reach; measure command-to-inject p50/p95 and end-to-end touch-to-visible-move by feel plus logs. Target p95 < 30 ms on Wi-Fi.
 
 ## 13. Known limitations (v1)
 
