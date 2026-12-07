@@ -17,6 +17,13 @@ captures/
 *.keystore
 keystore.properties
 
+# .NET / Windows Host window
+**/bin/
+**/obj/
+windows/ui/artifacts/
+*.user
+.vs/
+
 # Local working files
 .scratch/
 .env
