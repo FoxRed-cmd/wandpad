@@ -154,6 +154,41 @@ public sealed class HostBridgeTests
     }
 
     [Fact]
+    public async Task Window_show_and_navigate_commands_reach_the_window()
+    {
+        await using var harness = BridgeHarness.Start();
+        await harness.ConnectAndSnapshotAsync();
+
+        harness.Transport.Push(Fixtures.Read("window_show.json"));
+        await Wait.UntilAsync(() => harness.Window.Shows.Count == 1);
+        Assert.True(harness.Window.Shows[0]);
+
+        // The takeover seam: raise without stealing focus.
+        harness.Transport.Push("""{"proto":1,"kind":"window_show","focus":false}""");
+        await Wait.UntilAsync(() => harness.Window.Shows.Count == 2);
+        Assert.False(harness.Window.Shows[1]);
+
+        harness.Transport.Push(Fixtures.Read("window_navigate.json"));
+        await Wait.UntilAsync(() => harness.Window.Navigations.Count == 1);
+        Assert.Equal("pair", harness.Window.Navigations[0]);
+    }
+
+    [Fact]
+    public async Task Window_visibility_is_written_as_a_protocol_line()
+    {
+        await using var harness = BridgeHarness.Start();
+        await harness.ConnectAndSnapshotAsync();
+
+        await harness.Bridge.ReportVisibilityAsync(true);
+
+        var line = Assert.Single(
+            harness.Transport.Written,
+            line => KindOf(line) == "window_visible");
+        using var document = System.Text.Json.JsonDocument.Parse(line);
+        Assert.True(document.RootElement.GetProperty("visible").GetBoolean());
+    }
+
+    [Fact]
     public async Task Disconnect_is_sent_immediately_as_a_protocol_line()
     {
         await using var harness = BridgeHarness.Start();

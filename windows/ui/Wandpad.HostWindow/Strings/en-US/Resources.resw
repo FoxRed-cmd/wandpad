@@ -137,6 +137,27 @@
   <data name="ConnectionClose" xml:space="preserve">
     <value>Close window</value>
   </data>
+  <data name="ConnectionStartHost" xml:space="preserve">
+    <value>Start Host</value>
+  </data>
+  <data name="ConnectionHostConnectingTitle" xml:space="preserve">
+    <value>Connecting to the Host</value>
+  </data>
+  <data name="ConnectionHostConnectingMessage" xml:space="preserve">
+    <value>Looking for the running Wandpad Host.</value>
+  </data>
+  <data name="ConnectionHostStartingTitle" xml:space="preserve">
+    <value>Starting the Host</value>
+  </data>
+  <data name="ConnectionHostStartingMessage" xml:space="preserve">
+    <value>Starting Wandpad from {0}</value>
+  </data>
+  <data name="ConnectionStartFailedTitle" xml:space="preserve">
+    <value>Could not start the Host</value>
+  </data>
+  <data name="ConnectionStartFailedMessage" xml:space="preserve">
+    <value>Wandpad could not start the Host at {0}. {1}</value>
+  </data>
 
   <data name="TextStateUnavailable" xml:space="preserve">
     <value>Not available</value>

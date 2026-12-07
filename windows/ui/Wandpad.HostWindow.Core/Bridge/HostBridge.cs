@@ -5,6 +5,22 @@ using Wandpad.HostWindow.Core.ViewModels;
 
 namespace Wandpad.HostWindow.Core.Bridge;
 
+/// <summary>What ended one bridge run.</summary>
+public enum HostRunResult
+{
+    /// <summary>The pipe was missing or could not be reached.</summary>
+    NotAvailable,
+
+    /// <summary>The connection opened and then the Host went away.</summary>
+    Ended,
+
+    /// <summary>The Host refused the handshake or a message.</summary>
+    Refused,
+
+    /// <summary>The caller cancelled the run.</summary>
+    Cancelled,
+}
+
 /// <summary>
 /// Owns one connection to the Host core: the version handshake, the live
 /// subscription, revision filtering and the commands the window can send.
@@ -19,16 +35,21 @@ public sealed class HostBridge : IAsyncDisposable
 
     private readonly IHostTransport _transport;
     private readonly IHostStateSink _sink;
+    private readonly IWindowCommandSink? _window;
     private readonly HostState _state = new();
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     private TaskCompletionSource<bool>? _commandReply;
     private HostConnectionStatus _connection = HostConnectionStatus.Connecting;
     private int _started;
 
-    public HostBridge(IHostTransport transport, IHostStateSink sink)
+    public HostBridge(
+        IHostTransport transport,
+        IHostStateSink sink,
+        IWindowCommandSink? window = null)
     {
         _transport = transport;
         _sink = sink;
+        _window = window;
     }
 
     /// <summary>The latest connection state.</summary>
@@ -41,7 +62,7 @@ public sealed class HostBridge : IAsyncDisposable
     /// Connect, handshake, subscribe and read deltas until the stream ends or
     /// the token is cancelled. Never throws for an expected disconnect.
     /// </summary>
-    public async Task RunAsync(CancellationToken cancellationToken = default)
+    public async Task<HostRunResult> RunAsync(CancellationToken cancellationToken = default)
     {
         if (Interlocked.Exchange(ref _started, 1) == 1)
         {
@@ -56,13 +77,15 @@ public sealed class HostBridge : IAsyncDisposable
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            return;
+            return HostRunResult.Cancelled;
         }
         catch (Exception error) when (IsConnectionFailure(error))
         {
+            // The startup state machine decides whether to launch the core;
+            // the bridge only reports that this attempt found nothing.
             Publish(HostConnectionStatus.NotRunning());
             await DisposeQuietlyAsync().ConfigureAwait(false);
-            return;
+            return HostRunResult.NotAvailable;
         }
 
         try
@@ -72,26 +95,26 @@ public sealed class HostBridge : IAsyncDisposable
             if (greeting is null)
             {
                 Publish(HostConnectionStatus.Stopped());
-                return;
+                return HostRunResult.Ended;
             }
 
             switch (greeting)
             {
                 case ErrorMessage error:
                     Publish(HostConnectionStatus.Refused(error.Code, error.Message));
-                    return;
+                    return HostRunResult.Refused;
                 case HelloOkMessage hello when hello.Proto != ProtocolVersion.Current:
                     Publish(HostConnectionStatus.Refused(
                         "protocol_mismatch",
                         $"the Host speaks protocol {hello.Proto}; this window speaks {ProtocolVersion.Current}"));
-                    return;
+                    return HostRunResult.Refused;
                 case HelloOkMessage:
                     break;
                 default:
                     Publish(HostConnectionStatus.Refused(
                         "bad_request",
                         "the Host sent an unexpected handshake reply"));
-                    return;
+                    return HostRunResult.Refused;
             }
 
             Publish(HostConnectionStatus.Connected);
@@ -104,20 +127,36 @@ public sealed class HostBridge : IAsyncDisposable
                 if (message is null)
                 {
                     Publish(HostConnectionStatus.Stopped());
-                    return;
+                    return HostRunResult.Ended;
                 }
 
                 if (message is ErrorMessage error)
                 {
-                    Publish(error.Message.Contains("shutting down", StringComparison.OrdinalIgnoreCase)
-                        ? HostConnectionStatus.Stopped()
-                        : HostConnectionStatus.Refused(error.Code, error.Message));
-                    return;
+                    if (error.Message.Contains("shutting down", StringComparison.OrdinalIgnoreCase))
+                    {
+                        Publish(HostConnectionStatus.Stopped());
+                        return HostRunResult.Ended;
+                    }
+                    Publish(HostConnectionStatus.Refused(error.Code, error.Message));
+                    return HostRunResult.Refused;
                 }
 
                 if (message is ReplyMessage)
                 {
                     _commandReply?.TrySetResult(true);
+                    continue;
+                }
+
+                // Window commands are addressed to this process, not state.
+                if (message is WindowShowMessage show)
+                {
+                    _window?.Show(show.Focus);
+                    continue;
+                }
+
+                if (message is WindowNavigateMessage navigate)
+                {
+                    _window?.Navigate(navigate.Page);
                     continue;
                 }
 
@@ -134,17 +173,22 @@ public sealed class HostBridge : IAsyncDisposable
                     _sink.ApplyState(_state.Clone());
                 }
             }
+
+            return HostRunResult.Cancelled;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
+            return HostRunResult.Cancelled;
         }
         catch (Exception error) when (IsConnectionFailure(error))
         {
             Publish(HostConnectionStatus.Stopped());
+            return HostRunResult.Ended;
         }
         catch (FormatException error)
         {
             Publish(HostConnectionStatus.Refused("bad_request", error.Message));
+            return HostRunResult.Refused;
         }
         finally
         {
@@ -165,6 +209,27 @@ public sealed class HostBridge : IAsyncDisposable
         catch (Exception error) when (IsConnectionFailure(error))
         {
             return false;
+        }
+    }
+
+    /// <summary>
+    /// Tell the core whether this window is shown and not minimized, so the
+    /// notifier and the takeover prompt know whether a toast is the only way
+    /// to reach the person at the Host. Best effort.
+    /// </summary>
+    public async Task ReportVisibilityAsync(
+        bool visible,
+        CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            await SendAsync(ClientMessages.WindowVisible(visible), cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (Exception error) when (IsConnectionFailure(error))
+        {
+            // A window that is closing cannot report; the core clears the flag
+            // when the pipe closes.
         }
     }
 

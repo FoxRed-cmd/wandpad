@@ -8,7 +8,9 @@ rights (ADR-0007).
 Ticket #27 made this a real window: it opens on a live Status page fed by the
 Host core over the local channel, and the footer carries Disconnect, About and
 Quit. The window is a projection: it keeps no authoritative state and writes no
-config.
+config. Ticket #28 made the core the owner of the window's lifetime: the tray,
+a second launch and `wandpad pair` start or focus the window, and a window
+opened on its own starts the core.
 
 ## Layout
 
@@ -67,10 +69,18 @@ The tests cover the bridge and view models, not rendering:
 - a stale delta is dropped after a snapshot, and a delta before the snapshot is
   ignored (a `config_error` can legally arrive there);
 - an accepted `set_ack` replaces an optimistic settings edit;
-- a closed pipe produces the "Host has stopped" state, and a missing pipe the
-  "Host not running" state;
+- a closed pipe produces the "Host has stopped" state; a missing pipe makes
+  the startup machine launch the sibling core and retry with bounded backoff;
+- a core that cannot start produces a failure naming the expected executable
+  path, a core that exits during startup produces the same, and cancelling the
+  retry loop leaves the last truthful state;
+- `window_show` and `window_navigate` reach the window command sink without
+  being mistaken for state, and `window_visible` is written as a protocol line;
 - `disconnect` and `quit` are written as protocol lines; Quit waits for the
   Host's reply and gives up cleanly when there is none.
+
+The startup tests use a scripted transport, a fake core launcher and a fake
+clock, so they never wait on a real pipe or a real process.
 
 ## Publish
 
@@ -106,8 +116,11 @@ pwsh -File windows/ui/scripts/run-published.ps1
 ```
 
 Or start `windows/ui/artifacts/publish/win-x64/Wandpad.HostWindow.exe` directly.
-The window connects to the running Host core; start `wandpad.exe` first (or let
-a later ticket start it on demand).
+It connects to the running Host core; when none is running it starts the
+sibling `wandpad.exe` (with `--minimized`, so the core does not also open a
+window) and retries the channel for up to ten seconds. On failure the Status
+page names the executable path it expected and offers Start Host and Close.
+Set `WANDPAD_CORE_EXE` to point a development window at a core elsewhere.
 
 ## The local channel
 
@@ -126,9 +139,14 @@ The bridge mirrors the Rust core's rules exactly:
 - `disconnect` is sent immediately and has no confirmation. `quit` is sent,
   waited on for up to two seconds, then the window closes whether or not the
   reply arrived.
-- A missing pipe is the "Host not running" state; a pipe that closes while the
-  window is open is "Host has stopped"; either offers Close and leaves the
-  window process running. Reconnecting and relaunching the core are #28.
+- A missing pipe is not shown as a dead end: the window starts the core and
+  retries. A pipe that closes while the window is open is "Host has stopped";
+  it offers Start Host and Close and hides every stale value. A core that
+  cannot be started shows "Could not start the Host" with the expected path.
+- Window commands are `window_show` (`focus`) and `window_navigate` (`page`);
+  the window reports `window_visible` so the core's notification and takeover
+  decisions are truthful. `window_show` with `focus: false` is the #30 seam for
+  raising the window without stealing focus.
 
 ## Strings
 
@@ -253,10 +271,10 @@ Get-Content "$env:TEMP\wandpad-probe.json"
 
 ## What later tickets inherit
 
-- **#28** owns starting the core when the window finds none, relaunching it
-  after it stops, and the reconnect/backoff loop. The bridge already reports
-  `host_not_running`, `host_stopped` and a refused handshake as displayable
-  states, and `Quit` already waits briefly for the reply.
+- **#30** uses `window_show` with `focus: false` for a takeover raise that does
+  not steal focus. The core already accepts the flag and the window already
+  calls `ShowWindow(SW_SHOWNOACTIVATE)` for it; the consent dialog is what is
+  missing.
 - **#29 / #30** add the Pairing and Takeover consent dialogs. The snapshot
   already carries `pairingPending` and `takeoverPending`, and the view models
   expose them, so the dialogs bind to data rather than polling.
