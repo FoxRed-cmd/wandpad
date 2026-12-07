@@ -1,0 +1,7 @@
+{
+  "proto": 1,
+  "kind": "config_error",
+  "field": "port",
+  "code": "config_write_failed",
+  "message": "could not write the Host config: access denied"
+}

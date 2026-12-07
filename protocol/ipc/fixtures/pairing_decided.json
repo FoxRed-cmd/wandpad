@@ -1,0 +1,9 @@
+{
+  "proto": 1,
+  "kind": "pairing_decided",
+  "revision": 15,
+  "id": "request-1",
+  "clientName": "Phone B",
+  "approved": true,
+  "reason": null
+}

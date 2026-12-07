@@ -1,0 +1,10 @@
+{
+  "proto": 1,
+  "kind": "autostart_changed",
+  "revision": 18,
+  "autostart": {
+    "enabled": false,
+    "state": "failed",
+    "message": "could not write the HKCU Run value: access denied"
+  }
+}

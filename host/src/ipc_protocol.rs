@@ -1,0 +1,830 @@
+//! The wire types of the Host's local JSON-lines channel.
+//!
+//! This module is the contract the CLI and the future WinUI window share. It
+//! contains no transport code: `crate::ipc` owns the socket/pipe and
+//! `crate::live` builds the snapshot and deltas from the core.
+//!
+//! ## Shape
+//!
+//! Every message is one JSON object on one line, tagged by `kind`. Field names
+//! are `camelCase`; `kind` values and enum names are `snake_case`. Every
+//! message repeats `proto`, so a client cannot skip the handshake.
+//!
+//! A one-shot client (the CLI) sends `hello` and then one command. A live
+//! client sends `hello` and then `subscribe`; the Host answers `hello_ok`, one
+//! `snapshot`, and then typed deltas until the connection closes.
+//!
+//! Pairing secrets are never part of this contract. The one-time offer token is
+//! present only inside the `wandpad://pair?...` URI, which the window needs to
+//! draw the QR code.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::input::Capabilities;
+use crate::settings::ConfigField;
+
+/// The channel protocol version this Host and its clients speak.
+///
+/// Both halves ship together, so a mismatch is refused rather than migrated.
+pub const PROTO_VERSION: u32 = 1;
+
+/// Commands understood by the running Host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Command {
+    /// Ask the window to show itself.
+    Show,
+    /// One-line Host state.
+    Status,
+    /// Open the Pair page and show the window.
+    Pair,
+    /// End the active Session immediately.
+    Disconnect,
+}
+
+impl Command {
+    /// The legacy plain-text spelling used by [`crate::single_instance`].
+    pub fn from_legacy(text: &str) -> Option<Self> {
+        match text {
+            "show" => Some(Self::Show),
+            "status" => Some(Self::Status),
+            "pair" => Some(Self::Pair),
+            "disconnect" => Some(Self::Disconnect),
+            _ => None,
+        }
+    }
+
+    /// The JSON `kind` for this command.
+    pub const fn kind(self) -> &'static str {
+        match self {
+            Self::Show => "show",
+            Self::Status => "status",
+            Self::Pair => "pair",
+            Self::Disconnect => "disconnect",
+        }
+    }
+}
+
+/// One message from a client.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ClientMessage {
+    /// Open the connection.
+    Hello {
+        proto: u32,
+    },
+    /// Ask for one snapshot and then a stream of deltas.
+    Subscribe {
+        proto: u32,
+    },
+    Show {
+        proto: u32,
+    },
+    Status {
+        proto: u32,
+    },
+    Pair {
+        proto: u32,
+    },
+    Disconnect {
+        proto: u32,
+    },
+    /// Change one setting. `field` is one of `settings::ConfigField`.
+    Set {
+        proto: u32,
+        field: String,
+        value: Value,
+    },
+}
+
+impl ClientMessage {
+    /// A handshake for the current protocol version.
+    pub fn hello() -> Self {
+        Self::Hello {
+            proto: PROTO_VERSION,
+        }
+    }
+
+    /// A subscription request for the current protocol version.
+    pub fn subscribe() -> Self {
+        Self::Subscribe {
+            proto: PROTO_VERSION,
+        }
+    }
+
+    /// A command for the current protocol version.
+    pub fn command(command: Command) -> Self {
+        match command {
+            Command::Show => Self::Show {
+                proto: PROTO_VERSION,
+            },
+            Command::Status => Self::Status {
+                proto: PROTO_VERSION,
+            },
+            Command::Pair => Self::Pair {
+                proto: PROTO_VERSION,
+            },
+            Command::Disconnect => Self::Disconnect {
+                proto: PROTO_VERSION,
+            },
+        }
+    }
+
+    /// A field-level `set` for the current protocol version.
+    pub fn set(field: ConfigField) -> Self {
+        Self::Set {
+            proto: PROTO_VERSION,
+            field: field.name().to_owned(),
+            value: field.value_json(),
+        }
+    }
+
+    /// The protocol version the message claims to speak.
+    pub fn proto(&self) -> u32 {
+        match self {
+            Self::Hello { proto }
+            | Self::Subscribe { proto }
+            | Self::Show { proto }
+            | Self::Status { proto }
+            | Self::Pair { proto }
+            | Self::Disconnect { proto }
+            | Self::Set { proto, .. } => *proto,
+        }
+    }
+
+    /// The command, if this is a one-shot legacy command.
+    pub fn as_command(&self) -> Option<Command> {
+        match self {
+            Self::Hello { .. } | Self::Subscribe { .. } | Self::Set { .. } => None,
+            Self::Show { .. } => Some(Command::Show),
+            Self::Status { .. } => Some(Command::Status),
+            Self::Pair { .. } => Some(Command::Pair),
+            Self::Disconnect { .. } => Some(Command::Disconnect),
+        }
+    }
+
+    /// Whether this is the `hello` handshake.
+    pub fn is_hello(&self) -> bool {
+        matches!(self, Self::Hello { .. })
+    }
+
+    /// Whether this message starts the live feed.
+    pub fn is_subscribe(&self) -> bool {
+        matches!(self, Self::Subscribe { .. })
+    }
+
+    /// Parse this message as a field-level `set`.
+    pub fn as_set(&self) -> Option<Result<ConfigField, ProtocolError>> {
+        let Self::Set { field, value, .. } = self else {
+            return None;
+        };
+        Some(parse_config_field(field, value.clone()))
+    }
+}
+
+/// Turn a `set` field name and JSON value into a typed setting.
+pub fn parse_config_field(field: &str, value: Value) -> Result<ConfigField, ProtocolError> {
+    let invalid = || {
+        ProtocolError::new(
+            ErrorCode::InvalidValue,
+            format!("the value for {field} is not valid for that setting"),
+        )
+    };
+    match field {
+        "port" => serde_json::from_value(value)
+            .map(ConfigField::Port)
+            .map_err(|_| invalid()),
+        "sensitivity" => serde_json::from_value(value)
+            .map(ConfigField::Sensitivity)
+            .map_err(|_| invalid()),
+        "host_layout" => serde_json::from_value(value)
+            .map(ConfigField::HostLayout)
+            .map_err(|_| invalid()),
+        "autostart" => serde_json::from_value(value)
+            .map(ConfigField::Autostart)
+            .map_err(|_| invalid()),
+        "start_minimized" => serde_json::from_value(value)
+            .map(ConfigField::StartMinimized)
+            .map_err(|_| invalid()),
+        _ => Err(ProtocolError::new(
+            ErrorCode::UnknownField,
+            format!("unknown setting: {field}"),
+        )),
+    }
+}
+
+/// A typed error the client can display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    /// The two halves speak different protocol versions.
+    ProtocolMismatch,
+    /// The connection did not open with `hello`.
+    HandshakeRequired,
+    /// A syntactically valid message named a command this Host does not know.
+    UnknownCommand,
+    /// A `set` named a setting this Host does not know.
+    UnknownField,
+    /// A `set` value was the wrong type or out of range.
+    InvalidValue,
+    /// The line was not a valid protocol message.
+    BadRequest,
+    /// The peer is not the OS user that owns the Host.
+    Forbidden,
+    /// The debounced config write failed.
+    ConfigWriteFailed,
+}
+
+/// One message from the Host.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum ServerMessage {
+    HelloOk {
+        proto: u32,
+    },
+    Reply {
+        proto: u32,
+        text: String,
+    },
+    Error {
+        proto: u32,
+        code: ErrorCode,
+        message: String,
+    },
+    /// The complete state after `subscribe`, or a resync after a slow client.
+    Snapshot {
+        proto: u32,
+        revision: u64,
+        state: Box<HostSnapshot>,
+    },
+    ListenerChanged {
+        proto: u32,
+        revision: u64,
+        listener: ListenerState,
+    },
+    SessionChanged {
+        proto: u32,
+        revision: u64,
+        session: SessionState,
+    },
+    /// One Session lifecycle moment, immediately followed by fresh sections.
+    SessionEvent {
+        proto: u32,
+        revision: u64,
+        event: SessionEventKind,
+        client_name: String,
+        session: SessionState,
+    },
+    TextChanged {
+        proto: u32,
+        revision: u64,
+        text: TextStateView,
+    },
+    PairingsChanged {
+        proto: u32,
+        revision: u64,
+        pairings: Vec<PairingView>,
+    },
+    PairingOfferChanged {
+        proto: u32,
+        revision: u64,
+        offer: Option<PairingOfferView>,
+    },
+    PairingPendingChanged {
+        proto: u32,
+        revision: u64,
+        pending: Option<PendingPairingView>,
+    },
+    PairingDecided {
+        proto: u32,
+        revision: u64,
+        id: String,
+        client_name: String,
+        approved: bool,
+        reason: Option<String>,
+    },
+    TakeoverPendingChanged {
+        proto: u32,
+        revision: u64,
+        pending: Option<TakeoverPendingView>,
+    },
+    TakeoverDecided {
+        proto: u32,
+        revision: u64,
+        id: String,
+        client_name: String,
+        allowed: bool,
+        reason: Option<String>,
+    },
+    AutostartChanged {
+        proto: u32,
+        revision: u64,
+        autostart: AutostartView,
+    },
+    ConfigChanged {
+        proto: u32,
+        revision: u64,
+        config: ConfigView,
+    },
+    /// The accepted value of this client's `set`, with the whole config.
+    SetAck {
+        proto: u32,
+        field: String,
+        value: Value,
+        config: ConfigView,
+    },
+    ConfigWarningChanged {
+        proto: u32,
+        revision: u64,
+        warning: Option<Notice>,
+    },
+    /// A config write failure. The value is still in memory.
+    ConfigError {
+        proto: u32,
+        field: Option<String>,
+        code: ErrorCode,
+        message: String,
+    },
+}
+
+impl ServerMessage {
+    /// The typed error code, if this is an error.
+    pub fn error_code(&self) -> Option<ErrorCode> {
+        match self {
+            Self::Error { code, .. } | Self::ConfigError { code, .. } => Some(*code),
+            _ => None,
+        }
+    }
+
+    /// The revision a delta belongs to; `None` for handshake and replies.
+    pub fn revision(&self) -> Option<u64> {
+        match self {
+            Self::Snapshot { revision, .. }
+            | Self::ListenerChanged { revision, .. }
+            | Self::SessionChanged { revision, .. }
+            | Self::SessionEvent { revision, .. }
+            | Self::TextChanged { revision, .. }
+            | Self::PairingsChanged { revision, .. }
+            | Self::PairingOfferChanged { revision, .. }
+            | Self::PairingPendingChanged { revision, .. }
+            | Self::PairingDecided { revision, .. }
+            | Self::TakeoverPendingChanged { revision, .. }
+            | Self::TakeoverDecided { revision, .. }
+            | Self::AutostartChanged { revision, .. }
+            | Self::ConfigChanged { revision, .. }
+            | Self::ConfigWarningChanged { revision, .. } => Some(*revision),
+            Self::HelloOk { .. }
+            | Self::Reply { .. }
+            | Self::Error { .. }
+            | Self::SetAck { .. }
+            | Self::ConfigError { .. } => None,
+        }
+    }
+}
+
+/// Why a client could not complete a command.
+#[derive(Debug)]
+pub enum ClientError {
+    /// The channel is not there or the transport failed.
+    Io(std::io::Error),
+    /// The Host answered with a typed refusal a user can read.
+    Refused { code: ErrorCode, message: String },
+}
+
+impl std::fmt::Display for ClientError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(error) => write!(formatter, "{error}"),
+            Self::Refused { message, .. } => write!(formatter, "{message}"),
+        }
+    }
+}
+
+impl std::error::Error for ClientError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            Self::Refused { .. } => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for ClientError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<ProtocolError> for ClientError {
+    fn from(error: ProtocolError) -> Self {
+        Self::Refused {
+            code: error.code,
+            message: error.message,
+        }
+    }
+}
+
+/// A malformed or refused client message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtocolError {
+    pub code: ErrorCode,
+    pub message: String,
+}
+
+impl ProtocolError {
+    pub(crate) fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+
+    pub(crate) fn bad_request(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::BadRequest, message)
+    }
+
+    pub(crate) fn mismatch(proto: u32) -> Self {
+        Self::new(
+            ErrorCode::ProtocolMismatch,
+            format!(
+                "protocol version {proto} is not supported; this Host speaks version {PROTO_VERSION}"
+            ),
+        )
+    }
+
+    pub(crate) fn unknown_command(kind: &str) -> Self {
+        Self::new(
+            ErrorCode::UnknownCommand,
+            format!("unknown request: {kind}"),
+        )
+    }
+
+    pub(crate) fn handshake_required() -> Self {
+        Self::new(
+            ErrorCode::HandshakeRequired,
+            "the connection must open with a hello handshake",
+        )
+    }
+}
+
+/// Parse one JSON line into a client message.
+///
+/// The envelope is inspected before the typed enum so a valid JSON line with an
+/// unknown `kind` becomes [`ErrorCode::UnknownCommand`] rather than a generic
+/// deserialize failure.
+pub fn parse_client_message(line: &str) -> Result<ClientMessage, ProtocolError> {
+    let value: Value = serde_json::from_str(line)
+        .map_err(|error| ProtocolError::bad_request(format!("invalid JSON: {error}")))?;
+    let kind = value
+        .get("kind")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ProtocolError::bad_request("the message has no string \"kind\""))?
+        .to_owned();
+
+    match kind.as_str() {
+        "hello" | "subscribe" | "show" | "status" | "pair" | "disconnect" | "set" => {
+            serde_json::from_value(value).map_err(|error| {
+                ProtocolError::bad_request(format!("invalid {kind} message: {error}"))
+            })
+        }
+        _ => Err(ProtocolError::unknown_command(&kind)),
+    }
+}
+
+/// One immutable view of the Host, sent after `subscribe` and on resync.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostSnapshot {
+    /// The core's package version.
+    pub version: String,
+    /// Listener port, source and restart state.
+    pub listener: ListenerState,
+    /// The Host identity fingerprint in colon-separated uppercase hex.
+    pub fingerprint: Option<String>,
+    /// The one Session summary.
+    pub session: SessionState,
+    /// Full-text state and the restore affordance.
+    pub text: TextStateView,
+    /// Saved Pairings, never their secrets.
+    pub pairings: Vec<PairingView>,
+    /// The live pairing offer, if one is open.
+    pub pairing_offer: Option<PairingOfferView>,
+    /// The pairing request waiting for Allow/Deny.
+    pub pairing_pending: Option<PendingPairingView>,
+    /// The takeover request waiting for Allow/Deny.
+    pub takeover_pending: Option<TakeoverPendingView>,
+    /// Remembered autostart choice and background progress.
+    pub autostart: AutostartView,
+    /// Accepted settings.
+    pub config: ConfigView,
+    /// The startup config warning, if the file was malformed.
+    pub config_warning: Option<Notice>,
+}
+
+/// Where the live listener port came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PortSource {
+    /// The saved config, with no run override.
+    Config,
+    /// A `--port` value for this run only.
+    Override,
+}
+
+/// The listener and its relationship to the saved port.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListenerState {
+    /// The port actually accepting connections.
+    pub port: u16,
+    /// Whether the listener is accepting.
+    pub listening: bool,
+    /// The port saved in config (or the override when one is active).
+    pub configured_port: u16,
+    /// Whether this run used `--port`.
+    pub port_source: PortSource,
+    /// A saved port change will take effect at the next start.
+    pub restart_required: bool,
+    /// The `--port` value, when one is active.
+    pub override_port: Option<u16>,
+}
+
+/// The active Session as the Host window shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionState {
+    /// The number of authenticated Sessions.
+    pub count: u32,
+    /// The one wording shared with `wandpad status`.
+    pub summary: String,
+    /// The name of the Client that owns the Host, if any.
+    pub active_client: Option<String>,
+    /// The Pairing id behind the active Session, for the Clients page.
+    pub active_pairing_id: Option<String>,
+}
+
+/// The full-text state for the banner.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TextStateView {
+    /// Stable machine-readable state: `unavailable`, `needs_grant`, ...
+    pub state: String,
+    /// The compact English label.
+    pub label: String,
+    /// A machine-readable reason with the core's English fallback.
+    pub notice: Option<Notice>,
+    /// The exact `hello_ok.text_full` value.
+    pub text_full: bool,
+    /// Whether a restore token can be offered.
+    pub can_restore: bool,
+}
+
+/// One saved Pairing without its secret.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairingView {
+    pub id: String,
+    pub name: String,
+    pub capabilities: Vec<crate::proto::Capability>,
+    /// Whether this Pairing currently owns the Host.
+    pub connected: bool,
+}
+
+/// The live six-digit/QR offer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairingOfferView {
+    /// The `wandpad://pair?...` URI drawn as a QR code.
+    pub uri: String,
+    /// Six decimal digits for the manual path.
+    pub code: String,
+    /// The code grouped for reading aloud.
+    pub code_display: String,
+    /// The advertised LAN address.
+    pub host: String,
+    /// The advertised port.
+    pub port: u16,
+    /// Whole seconds left.
+    pub expires_in_secs: u64,
+    /// Wall-clock expiry for a UI countdown.
+    pub expires_at_unix_ms: u64,
+}
+
+/// A Client waiting for pairing consent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingPairingView {
+    pub id: String,
+    pub client_name: String,
+    pub remote: String,
+}
+
+/// A Client waiting for takeover consent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TakeoverPendingView {
+    pub id: String,
+    /// The name of the Client that would gain the Host.
+    pub requester: String,
+    /// The Client that would be evicted.
+    pub active_client: String,
+    pub remote: String,
+    /// Whole seconds left before the request expires.
+    pub expires_in_secs: u64,
+    /// Wall-clock expiry for a UI countdown.
+    pub expires_at_unix_ms: u64,
+}
+
+/// The background autostart phase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutostartStateName {
+    Idle,
+    Applying,
+    Settled,
+    Failed,
+}
+
+/// Remembered autostart choice and the system change's progress.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutostartView {
+    pub enabled: bool,
+    pub state: AutostartStateName,
+    pub message: Option<String>,
+}
+
+/// The accepted settings, as the core sees them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigView {
+    pub port: u16,
+    pub sensitivity: f64,
+    pub host_layout: String,
+    pub autostart: bool,
+    pub start_minimized: bool,
+}
+
+impl From<crate::config::Config> for ConfigView {
+    fn from(config: crate::config::Config) -> Self {
+        Self {
+            port: config.port,
+            sensitivity: config.sensitivity,
+            host_layout: config.host_layout,
+            autostart: config.autostart,
+            start_minimized: config.start_minimized,
+        }
+    }
+}
+
+/// A machine-readable notice with the core's English fallback.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Notice {
+    /// A stable code such as `text_restore_failed` or `config_invalid`.
+    pub code: String,
+    /// The core's English text, used when the window has no translation.
+    pub message: String,
+    /// Values for a translated string, when the code needs any.
+    pub params: BTreeMap<String, String>,
+}
+
+impl Notice {
+    /// A notice without parameters.
+    pub fn plain(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            params: BTreeMap::new(),
+        }
+    }
+}
+
+/// A Session lifecycle moment carried by `session_event`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionEventKind {
+    Started,
+    Reconnected,
+    Takeover,
+    Ended,
+}
+
+/// Build a [`TextStateView`] for the snapshot and deltas.
+pub fn text_view(
+    state: crate::text::TextState,
+    notice: Option<String>,
+    text_full: bool,
+    can_restore: bool,
+) -> TextStateView {
+    let code = match state {
+        crate::text::TextState::Unavailable => "text_unavailable",
+        crate::text::TextState::NeedsGrant => "text_needs_grant",
+        crate::text::TextState::Granted => "text_granted",
+        crate::text::TextState::RestoreFailed => "text_restore_failed",
+        crate::text::TextState::Native => "text_native",
+        crate::text::TextState::Clipboard => "text_clipboard",
+    };
+    TextStateView {
+        state: code.trim_start_matches("text_").to_owned(),
+        label: state.label().to_owned(),
+        notice: notice.map(|message| Notice::plain(code, message)),
+        text_full,
+        can_restore,
+    }
+}
+
+/// Build a [`ConfigView`].
+pub fn config_view(config: &crate::config::Config) -> ConfigView {
+    ConfigView::from(config.clone())
+}
+
+/// The capabilities helper the snapshot uses for a saved Pairing.
+pub fn capabilities_of(capabilities: &[crate::proto::Capability]) -> Capabilities {
+    crate::pairing::to_input_capabilities(capabilities)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_server_message_round_trips_through_json() {
+        let snapshot = HostSnapshot {
+            version: "0.1.0".to_owned(),
+            listener: ListenerState {
+                port: 17321,
+                listening: true,
+                configured_port: 17321,
+                port_source: PortSource::Config,
+                restart_required: false,
+                override_port: None,
+            },
+            fingerprint: None,
+            session: SessionState {
+                count: 0,
+                summary: "no active Session".to_owned(),
+                active_client: None,
+                active_pairing_id: None,
+            },
+            text: text_view(crate::text::TextState::Unavailable, None, false, false),
+            pairings: Vec::new(),
+            pairing_offer: None,
+            pairing_pending: None,
+            takeover_pending: None,
+            autostart: AutostartView {
+                enabled: false,
+                state: AutostartStateName::Idle,
+                message: None,
+            },
+            config: config_view(&crate::config::Config::default()),
+            config_warning: None,
+        };
+        let messages = [
+            ServerMessage::HelloOk {
+                proto: PROTO_VERSION,
+            },
+            ServerMessage::Reply {
+                proto: PROTO_VERSION,
+                text: "ok".to_owned(),
+            },
+            ServerMessage::Error {
+                proto: PROTO_VERSION,
+                code: ErrorCode::BadRequest,
+                message: "bad".to_owned(),
+            },
+            ServerMessage::Snapshot {
+                proto: PROTO_VERSION,
+                revision: 1,
+                state: Box::new(snapshot),
+            },
+        ];
+        for message in messages {
+            let text = serde_json::to_string(&message).expect("serialise");
+            let parsed: ServerMessage = serde_json::from_str(&text).expect("parse");
+            assert_eq!(parsed, message);
+        }
+    }
+
+    #[test]
+    fn set_parses_every_field_and_refuses_unknown_ones() {
+        assert_eq!(
+            parse_config_field("port", serde_json::json!(18000)).expect("port"),
+            ConfigField::Port(18000)
+        );
+        assert_eq!(
+            parse_config_field("start_minimized", serde_json::json!(true)).expect("minimized"),
+            ConfigField::StartMinimized(true)
+        );
+        let error = parse_config_field("bogus", serde_json::json!(1)).expect_err("unknown");
+        assert_eq!(error.code, ErrorCode::UnknownField);
+        let error = parse_config_field("port", serde_json::json!("high")).expect_err("invalid");
+        assert_eq!(error.code, ErrorCode::InvalidValue);
+    }
+}

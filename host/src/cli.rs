@@ -1,16 +1,19 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 
+use crate::autostart::AutostartHandle;
 use crate::config::{self, Config};
 use crate::identity::HostIdentity;
 use crate::input::{BackendChoice, BackendKind, Capabilities, InputBackend, TextInjector, choose};
+use crate::live::HostHandles;
 use crate::net::Server;
 use crate::pairing::{self, HostAdvertisement, PAIRINGS_FILE, PairingManager};
 use crate::session::SessionConfig;
+use crate::settings::ConfigHandle;
 use crate::setup;
 use crate::single_instance::{
     self, Control, InstanceLock, IpcServer, REQUEST_DISCONNECT, REQUEST_PAIR, REQUEST_SHOW,
@@ -197,7 +200,16 @@ fn host(port_override: Option<u16>, input: BackendChoice, minimized: bool) -> Ex
     // headless: there is no window to count as visible, and the notifier must
     // keep reaching the user.
     status.set_window_visible(cfg!(target_os = "linux") && !hidden);
-    reconcile_autostart(config.autostart);
+    // The core owns both the settings file and the real autostart entry from
+    // here on. The window only sends field-level `set` commands.
+    let config_handle = ConfigHandle::new(
+        config.clone(),
+        Some(config_dir.join("config.toml")),
+        warning.clone(),
+        port_override,
+    );
+    let autostart_handle = AutostartHandle::system();
+    autostart_handle.apply(config.autostart);
 
     let runtime = match build_runtime() {
         Ok(runtime) => runtime,
@@ -240,7 +252,17 @@ fn host(port_override: Option<u16>, input: BackendChoice, minimized: bool) -> Ex
     let server = server.with_control(Arc::clone(&control));
     let disconnects = server.disconnect_handle();
     let arbiter = server.arbiter();
-    let ipc = match start_ipc(&status, Arc::clone(&control), disconnects.clone()) {
+    let handles = HostHandles::with_core(
+        status.clone(),
+        Arc::clone(&control),
+        disconnects.clone(),
+        Arc::clone(&pairing),
+        Arc::clone(&arbiter),
+        config_handle.clone(),
+        autostart_handle.clone(),
+        Some(text.clone()),
+    );
+    let ipc = match start_ipc(&handles) {
         Ok(ipc) => ipc,
         Err(error) => {
             eprintln!("wandpad: could not start the single-instance channel: {error}");
@@ -302,8 +324,11 @@ fn host(port_override: Option<u16>, input: BackendChoice, minimized: bool) -> Ex
     };
 
     let _ = shutdown.send(());
+    // Quit is the settle point for any drag still in the debounce window.
+    config_handle.flush();
     runtime.shutdown_timeout(Duration::from_millis(500));
     drop(ipc);
+    config_handle.shutdown();
 
     match window {
         Ok(()) => ExitCode::SUCCESS,
@@ -436,44 +461,13 @@ fn load_config(path: &Path) -> (Config, Option<String>) {
     }
 }
 
-/// The executable an autostart entry points at, as chosen by
-/// [`crate::autostart::executable`] (the AppImage artifact when set).
-fn autostart_executable() -> PathBuf {
-    crate::autostart::executable()
-}
-
-/// Apply a persisted `autostart` setting off the startup path.
-///
-/// A pre-#17 config can say `autostart = true` while no unit or Run key exists,
-/// because installation used to happen only when the checkbox changed. This
-/// idempotently brings the real entry in line without blocking the window.
-fn reconcile_autostart(enabled: bool) {
-    let executable = autostart_executable();
-    let _ = std::thread::Builder::new()
-        .name("wandpad-autostart-reconcile".to_owned())
-        .spawn(move || {
-            if let Err(error) = crate::autostart::set_enabled(enabled, &executable) {
-                eprintln!("wandpad: could not reconcile autostart: {error}");
-            }
-        });
-}
-
 /// The port this run binds, without mutating the persisted config.
 fn effective_port(config: &Config, port_override: Option<u16>) -> u16 {
     port_override.unwrap_or(config.port)
 }
 
-fn start_ipc(
-    status: &StatusHandle,
-    control: Arc<Control>,
-    disconnects: crate::net::DisconnectHandle,
-) -> std::io::Result<IpcServer> {
-    IpcServer::start_with_disconnect(
-        &single_instance::socket_name(),
-        status.clone(),
-        control,
-        disconnects,
-    )
+fn start_ipc(handles: &HostHandles) -> std::io::Result<IpcServer> {
+    IpcServer::start(&single_instance::socket_name(), handles.clone())
 }
 
 fn build_runtime() -> std::io::Result<tokio::runtime::Runtime> {

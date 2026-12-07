@@ -1,0 +1,33 @@
+{
+  "protocol": 1,
+  "clientMessages": [
+    "hello",
+    "subscribe",
+    "set",
+    "show",
+    "status",
+    "pair",
+    "disconnect"
+  ],
+  "serverMessages": [
+    "hello_ok",
+    "reply",
+    "error",
+    "snapshot",
+    "listener_changed",
+    "session_changed",
+    "session_event",
+    "text_changed",
+    "pairings_changed",
+    "pairing_offer_changed",
+    "pairing_pending_changed",
+    "pairing_decided",
+    "takeover_pending_changed",
+    "takeover_decided",
+    "autostart_changed",
+    "config_changed",
+    "set_ack",
+    "config_warning_changed",
+    "config_error"
+  ]
+}

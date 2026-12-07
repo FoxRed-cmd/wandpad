@@ -1,0 +1,12 @@
+{
+  "proto": 1,
+  "kind": "config_changed",
+  "revision": 19,
+  "config": {
+    "port": 18000,
+    "sensitivity": 1.25,
+    "hostLayout": "ru",
+    "autostart": false,
+    "startMinimized": true
+  }
+}

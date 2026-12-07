@@ -1,0 +1,16 @@
+{
+  "proto": 1,
+  "kind": "text_changed",
+  "revision": 11,
+  "text": {
+    "state": "restore_failed",
+    "label": "restore failed",
+    "notice": {
+      "code": "text_restore_failed",
+      "message": "the restore token expired",
+      "params": {}
+    },
+    "textFull": false,
+    "canRestore": true
+  }
+}

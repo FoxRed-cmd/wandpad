@@ -1,0 +1,13 @@
+{
+  "proto": 1,
+  "kind": "listener_changed",
+  "revision": 8,
+  "listener": {
+    "port": 17321,
+    "listening": true,
+    "configuredPort": 18000,
+    "portSource": "config",
+    "restartRequired": true,
+    "overridePort": null
+  }
+}
