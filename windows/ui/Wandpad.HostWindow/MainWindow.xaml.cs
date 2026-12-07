@@ -53,6 +53,12 @@ public sealed partial class MainWindow : Window, IWindowCommandSink
         };
         App.Status.PropertyChanged += (_, args) =>
         {
+            if (args.PropertyName == nameof(StatusViewModel.IsConnectionProblem)
+                && App.Status.IsConnectionProblem)
+            {
+                // A Host that stopped under another page must still say so.
+                NavigateTo(WindowPage.Status);
+            }
             if (args.PropertyName == nameof(StatusViewModel.IsConnected))
             {
                 ReportVisibility();
