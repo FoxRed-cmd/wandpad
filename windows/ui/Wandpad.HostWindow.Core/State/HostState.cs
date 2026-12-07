@@ -64,6 +64,8 @@ public sealed class HostState
 
     public string? Fingerprint { get; private set; }
 
+    public AdvertisementView? Advertisement { get; private set; }
+
     public SessionState? Session { get; private set; }
 
     public TextStateView? Text { get; private set; }
@@ -152,6 +154,7 @@ public sealed class HostState
                     changed.Id,
                     changed.ClientName,
                     changed.Approved,
+                    changed.ReasonCode,
                     changed.Reason);
                 if (PairingPending?.Id == changed.Id)
                 {
@@ -217,6 +220,7 @@ public sealed class HostState
         Version = snapshot.Version;
         Listener = snapshot.Listener;
         Fingerprint = snapshot.Fingerprint;
+        Advertisement = snapshot.Advertisement;
         Session = snapshot.Session;
         Text = snapshot.Text;
         Pairings = snapshot.Pairings;

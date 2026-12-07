@@ -206,6 +206,71 @@ public sealed class HostBridgeTests
             "a missing Host must produce a stopped state, not a hang");
     }
 
+    [Fact]
+    public async Task Pairing_commands_are_protocol_lines_and_their_reply_resolves_them()
+    {
+        await using var harness = BridgeHarness.Start();
+        await harness.ConnectAndSnapshotAsync();
+
+        var start = harness.Bridge.StartPairingAsync();
+        await Wait.UntilAsync(() => harness.Transport.Written.Any(
+            line => KindOf(line) == "pairing_start"));
+        harness.Transport.Push("""{"proto":1,"kind":"reply","text":"pairing offer created"}""");
+        Assert.True((await start).Ok);
+
+        var cancel = harness.Bridge.CancelPairingAsync();
+        await Wait.UntilAsync(() => harness.Transport.Written.Any(
+            line => KindOf(line) == "pairing_cancel"));
+        harness.Transport.Push("""{"proto":1,"kind":"reply","text":"pairing offer cancelled"}""");
+        Assert.True((await cancel).Ok);
+
+        var approve = harness.Bridge.ApprovePairingAsync("request-1");
+        await Wait.UntilAsync(() => harness.Transport.Written.Any(
+            line => KindOf(line) == "pairing_approve"));
+        var approveLine = harness.Transport.Written.First(line => KindOf(line) == "pairing_approve");
+        Assert.Contains("\"id\":\"request-1\"", approveLine);
+        harness.Transport.Push("""{"proto":1,"kind":"reply","text":"pairing approved"}""");
+        Assert.True((await approve).Ok);
+
+        var deny = harness.Bridge.DenyPairingAsync("request-1", "denied_by_user");
+        await Wait.UntilAsync(() => harness.Transport.Written.Any(
+            line => KindOf(line) == "pairing_deny"));
+        var denyLine = harness.Transport.Written.First(line => KindOf(line) == "pairing_deny");
+        Assert.Contains("\"id\":\"request-1\"", denyLine);
+        Assert.Contains("\"reason\":\"denied_by_user\"", denyLine);
+        harness.Transport.Push("""{"proto":1,"kind":"reply","text":"pairing denied"}""");
+        Assert.True((await deny).Ok);
+    }
+
+    [Fact]
+    public async Task A_pairing_refusal_is_a_result_and_keeps_the_connection()
+    {
+        await using var harness = BridgeHarness.Start();
+        await harness.ConnectAndSnapshotAsync();
+
+        var approve = harness.Bridge.ApprovePairingAsync("gone");
+        await Wait.UntilAsync(() => harness.Transport.Written.Any(
+            line => KindOf(line) == "pairing_approve"));
+        harness.Transport.Push(
+            """
+            {"proto":1,"kind":"error","code":"pairing_not_waiting",
+             "message":"the pairing request is no longer waiting"}
+            """);
+
+        var result = await approve;
+        Assert.False(result.Ok);
+        Assert.Equal("pairing_not_waiting", result.Code);
+        Assert.Equal("the pairing request is no longer waiting", result.Message);
+        Assert.True(harness.Status.IsConnected, "a refusal is not a protocol failure");
+
+        // The channel still carries the next command.
+        var cancel = harness.Bridge.CancelPairingAsync();
+        await Wait.UntilAsync(() => harness.Transport.Written.Any(
+            line => KindOf(line) == "pairing_cancel"));
+        harness.Transport.Push("""{"proto":1,"kind":"reply","text":"pairing offer cancelled"}""");
+        Assert.True((await cancel).Ok);
+    }
+
     private static string KindOf(string line)
     {
         using var document = System.Text.Json.JsonDocument.Parse(line);

@@ -58,4 +58,31 @@ public static class ResourceKeys
         "host_stopped" => "ConnectionHostStoppedMessage",
         _ => null,
     };
+
+    /// <summary>A pairing command or offer failure from the core's stable code.</summary>
+    public static string? PairingError(string? code) => code switch
+    {
+        "pairing_offer_expired" => "NoticePairingOfferExpired",
+        "pairing_not_waiting" => "NoticePairingNotWaiting",
+        "pairing_store_failed" => "NoticePairingStoreFailed",
+        "pairing_failed" => "NoticePairingFailed",
+        _ => null,
+    };
+
+    /// <summary>
+    /// The wording for why a pairing request ended. Approval and denial are
+    /// not errors, so their resources name the phone rather than a problem.
+    /// </summary>
+    public static string? PairingReason(string? code) => code switch
+    {
+        "approved" => "PairingApprovedNotice",
+        "denied_by_user" => "PairingDeniedNotice",
+        "cancelled" => "NoticePairingCancelled",
+        "expired" => "NoticePairingExpired",
+        "superseded" => "NoticePairingSuperseded",
+        "store_failed" => "NoticePairingStoreFailed",
+        "client_left" => "NoticePairingClientLeft",
+        "denied" => "NoticePairingDenied",
+        _ => null,
+    };
 }

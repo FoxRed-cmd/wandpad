@@ -13,15 +13,19 @@ namespace Wandpad.HostWindow.Core.Bridge;
 /// It hands a complete <see cref="HostState"/> to an <see cref="IHostStateSink"/>
 /// after every change, so the view models never see JSON.
 /// </summary>
-public sealed class HostBridge : IAsyncDisposable
+public sealed class HostBridge : IAsyncDisposable, IPairingCommands
 {
     private static readonly TimeSpan DefaultQuitTimeout = TimeSpan.FromSeconds(2);
+
+    private static readonly TimeSpan DefaultCommandTimeout = TimeSpan.FromSeconds(2);
 
     private readonly IHostTransport _transport;
     private readonly IHostStateSink _sink;
     private readonly HostState _state = new();
     private readonly SemaphoreSlim _writeLock = new(1, 1);
-    private TaskCompletionSource<bool>? _commandReply;
+    private readonly SemaphoreSlim _commandLock = new(1, 1);
+    private readonly object _commandGate = new();
+    private TaskCompletionSource<CommandResult>? _pendingCommand;
     private HostConnectionStatus _connection = HostConnectionStatus.Connecting;
     private int _started;
 
@@ -109,6 +113,12 @@ public sealed class HostBridge : IAsyncDisposable
 
                 if (message is ErrorMessage error)
                 {
+                    // A typed error belongs to the command this window just
+                    // sent; the connection stays open for the next decision.
+                    if (ResolveCommand(CommandResult.Refused(error.Code, error.Message)))
+                    {
+                        continue;
+                    }
                     Publish(error.Message.Contains("shutting down", StringComparison.OrdinalIgnoreCase)
                         ? HostConnectionStatus.Stopped()
                         : HostConnectionStatus.Refused(error.Code, error.Message));
@@ -117,7 +127,7 @@ public sealed class HostBridge : IAsyncDisposable
 
                 if (message is ReplyMessage)
                 {
-                    _commandReply?.TrySetResult(true);
+                    ResolveCommand(CommandResult.Success);
                     continue;
                 }
 
@@ -148,7 +158,7 @@ public sealed class HostBridge : IAsyncDisposable
         }
         finally
         {
-            _commandReply?.TrySetResult(false);
+            ResolveCommand(CommandResult.Stopped());
             await DisposeQuietlyAsync().ConfigureAwait(false);
         }
     }
@@ -168,6 +178,33 @@ public sealed class HostBridge : IAsyncDisposable
         }
     }
 
+    /// <summary>Create (or replace) the one-time pairing offer.</summary>
+    public Task<CommandResult> StartPairingAsync(CancellationToken cancellationToken = default) =>
+        SendCommandAsync(ClientMessages.PairingStart(), DefaultCommandTimeout, cancellationToken);
+
+    /// <summary>Cancel the live pairing offer and deny a waiting request.</summary>
+    public Task<CommandResult> CancelPairingAsync(CancellationToken cancellationToken = default) =>
+        SendCommandAsync(ClientMessages.PairingCancel(), DefaultCommandTimeout, cancellationToken);
+
+    /// <summary>Approve one pending pairing request.</summary>
+    public Task<CommandResult> ApprovePairingAsync(
+        string id,
+        CancellationToken cancellationToken = default) =>
+        SendCommandAsync(
+            ClientMessages.PairingApprove(id),
+            DefaultCommandTimeout,
+            cancellationToken);
+
+    /// <summary>Deny one pending pairing request with a stable reason code.</summary>
+    public Task<CommandResult> DenyPairingAsync(
+        string id,
+        string? reason = "denied_by_user",
+        CancellationToken cancellationToken = default) =>
+        SendCommandAsync(
+            ClientMessages.PairingDeny(id, reason),
+            DefaultCommandTimeout,
+            cancellationToken);
+
     /// <summary>
     /// Ask the core to stop and wait briefly for its reply. The caller closes
     /// the window whether or not the reply arrived, because the core may exit
@@ -177,43 +214,81 @@ public sealed class HostBridge : IAsyncDisposable
         TimeSpan? timeout = null,
         CancellationToken cancellationToken = default)
     {
-        var reply = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        _commandReply = reply;
-        try
-        {
-            await SendAsync(ClientMessages.Command("quit"), cancellationToken).ConfigureAwait(false);
-        }
-        catch (Exception error) when (IsConnectionFailure(error))
-        {
-            if (ReferenceEquals(_commandReply, reply))
-            {
-                _commandReply = null;
-            }
-            return false;
-        }
-
-        using var timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeoutSource.CancelAfter(timeout ?? DefaultQuitTimeout);
-        try
-        {
-            return await reply.Task.WaitAsync(timeoutSource.Token).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-            return false;
-        }
-        finally
-        {
-            if (ReferenceEquals(_commandReply, reply))
-            {
-                _commandReply = null;
-            }
-        }
+        var result = await SendCommandAsync(
+                ClientMessages.Command("quit"),
+                timeout ?? DefaultQuitTimeout,
+                cancellationToken)
+            .ConfigureAwait(false);
+        return result.Ok;
     }
 
     public async ValueTask DisposeAsync()
     {
         await DisposeQuietlyAsync().ConfigureAwait(false);
+    }
+
+    private async Task<CommandResult> SendCommandAsync(
+        string line,
+        TimeSpan timeout,
+        CancellationToken cancellationToken)
+    {
+        await _commandLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        var completion = new TaskCompletionSource<CommandResult>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        lock (_commandGate)
+        {
+            _pendingCommand = completion;
+        }
+
+        try
+        {
+            try
+            {
+                await SendAsync(line, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception error) when (IsConnectionFailure(error))
+            {
+                return CommandResult.Stopped();
+            }
+
+            using var timeoutSource =
+                CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeoutSource.CancelAfter(timeout);
+            try
+            {
+                return await completion.Task.WaitAsync(timeoutSource.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return CommandResult.Stopped();
+            }
+        }
+        finally
+        {
+            lock (_commandGate)
+            {
+                if (ReferenceEquals(_pendingCommand, completion))
+                {
+                    _pendingCommand = null;
+                }
+            }
+            _commandLock.Release();
+        }
+    }
+
+    /// <summary>
+    /// Resolve the command currently waiting for a reply. Returns <c>false</c>
+    /// when no command is waiting, so an unsolicited error keeps its fatal
+    /// meaning.
+    /// </summary>
+    private bool ResolveCommand(CommandResult result)
+    {
+        TaskCompletionSource<CommandResult>? pending;
+        lock (_commandGate)
+        {
+            pending = _pendingCommand;
+        }
+        return pending?.TrySetResult(result) ?? false;
     }
 
     private async Task SendAsync(string line, CancellationToken cancellationToken)

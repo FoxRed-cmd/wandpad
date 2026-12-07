@@ -64,6 +64,8 @@ public sealed class FixtureTests
         Assert.Equal(17321, message.State.Listener.Port);
         Assert.True(message.State.Listener.Listening);
         Assert.Equal("AA:BB:CC", message.State.Fingerprint);
+        Assert.Equal("192.168.1.10", message.State.Advertisement.Host);
+        Assert.Equal(17321, message.State.Advertisement.Port);
         Assert.Equal(1, message.State.Session.Count);
         Assert.Equal("Phone A", message.State.Session.ActiveClient);
         Assert.Equal("granted", message.State.Text.State);
@@ -104,6 +106,25 @@ public sealed class FixtureTests
         var error = Assert.Throws<FormatException>(() =>
             ClientMessageParser.Parse("""{"proto":1,"kind":"invented"}"""));
         Assert.Contains("invented", error.Message);
+    }
+
+    [Fact]
+    public void Pairing_client_fixtures_carry_the_fields_the_window_sends()
+    {
+        var start = ClientMessageParser.Parse(Fixtures.Read("pairing_start.json"));
+        Assert.Equal("pairing_start", start.Kind);
+
+        var cancel = ClientMessageParser.Parse(Fixtures.Read("pairing_cancel.json"));
+        Assert.Equal("pairing_cancel", cancel.Kind);
+
+        var approve = ClientMessageParser.Parse(Fixtures.Read("pairing_approve.json"));
+        Assert.Equal("pairing_approve", approve.Kind);
+        Assert.Equal("request-1", approve.Id);
+
+        var deny = ClientMessageParser.Parse(Fixtures.Read("pairing_deny.json"));
+        Assert.Equal("pairing_deny", deny.Kind);
+        Assert.Equal("request-1", deny.Id);
+        Assert.Equal("denied_by_user", deny.Reason);
     }
 
     [Fact]
