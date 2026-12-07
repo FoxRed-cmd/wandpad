@@ -30,6 +30,7 @@ use crate::settings::{ConfigField, ConfigHandle, SetError};
 use crate::single_instance::Control;
 use crate::status::{SessionEvent, StatusHandle};
 use crate::text::TextController;
+use crate::window::WindowManager;
 
 const FEED_CAPACITY: usize = 256;
 
@@ -48,6 +49,7 @@ pub struct HostHandles {
     pub(crate) config: ConfigHandle,
     pub(crate) autostart: AutostartHandle,
     pub(crate) text: Option<TextController>,
+    pub(crate) window: WindowManager,
 }
 
 impl HostHandles {
@@ -85,6 +87,7 @@ impl HostHandles {
         autostart: AutostartHandle,
         text: Option<TextController>,
     ) -> Self {
+        let window = WindowManager::headless(status.clone(), Arc::clone(&control));
         Self {
             status,
             control,
@@ -94,11 +97,23 @@ impl HostHandles {
             config,
             autostart,
             text,
+            window,
         }
+    }
+
+    /// Replace the headless window manager with one that can start a window
+    /// process. `cli::host` uses this on Windows.
+    pub fn with_window(mut self, window: WindowManager) -> Self {
+        self.window = window;
+        self
     }
 
     pub fn status(&self) -> &StatusHandle {
         &self.status
+    }
+
+    pub fn window(&self) -> &WindowManager {
+        &self.window
     }
 
     pub fn control(&self) -> &Arc<Control> {

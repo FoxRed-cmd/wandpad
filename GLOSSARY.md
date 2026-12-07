@@ -12,6 +12,10 @@ _Avoid_: Server, device, desktop
 The Android app used to control a **Host**.
 _Avoid_: Remote, phone, device
 
+**Host core**:
+The headless **Host** process. It owns the listener, the single-instance lock, the tray, notifications and the lifetime of the **Host window**: it starts the window when one is asked for and focuses an existing one.
+_Avoid_: Server, daemon, backend
+
 **Host window**:
 The optional window where the person at the **Host** sees its state and answers the two consent questions: allowing a **Pairing** and allowing a **Takeover**. It is not the **Host**: closing it never stops the Host, which keeps listening and keeps the live **Session**.
 _Avoid_: Host, GUI, control panel, tray, frontend
