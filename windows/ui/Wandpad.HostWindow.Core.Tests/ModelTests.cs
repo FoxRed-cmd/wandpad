@@ -388,7 +388,8 @@ public sealed class WindowFocusArgumentTests
     }
 }
 
-public sealed class HostPipeNameTests{
+public sealed class HostPipeNameTests
+{
     [Theory]
     [InlineData("Kirill", "kirill")]
     [InlineData("Kirill.Blinov", "kirill_blinov")]

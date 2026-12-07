@@ -350,7 +350,7 @@
   <data name="ClientsSubtitle.Text" xml:space="preserve">
     <value>Every phone this Host trusts. The list follows the Host's live Session state.</value>
   </data>
-  <data name="ClientsEmpty" xml:space="preserve">
+  <data name="ClientsEmpty.Text" xml:space="preserve">
     <value>No phones are paired yet. Pair one from the Pair page.</value>
   </data>
   <data name="ClientsFooter.Text" xml:space="preserve">
