@@ -51,6 +51,7 @@ pub use crate::ipc_protocol::*;
 pub use crate::live::HostHandles;
 use crate::live::LiveFeed;
 use crate::settings::ConfigField;
+use crate::window::WindowLease;
 
 /// How long a peer may take to send a line or read a reply.
 const IPC_TIMEOUT: Duration = Duration::from_millis(250);
@@ -83,12 +84,14 @@ fn set_timeouts(stream: &Stream) -> io::Result<()> {
 pub fn dispatch(command: Command, handles: &HostHandles) -> ServerMessage {
     let text = match command {
         Command::Show => {
-            handles.control().request_show();
+            // The manager wakes an in-process window (Linux) and otherwise
+            // focuses a connected window or starts one.
+            handles.window().request_show(true);
             "ok".to_owned()
         }
         Command::Status => handles.status().summary(),
         Command::Pair => {
-            handles.control().request_pair();
+            handles.window().request_page(WindowPage::Pair);
             "opening the Pair page".to_owned()
         }
         Command::Disconnect => {
@@ -243,6 +246,7 @@ fn serve_connection(stream: Stream, handles: &HostHandles, feed: &Arc<LiveFeed>)
     let live = Arc::new(AtomicBool::new(false));
     let writer_live = Arc::clone(&live);
     let deltas = feed.subscribe();
+    let window_commands = handles.window().subscribe_commands();
     let writer_feed = Arc::clone(feed);
     let writer = thread::Builder::new()
         .name("wandpad-ipc-writer".to_owned())
@@ -251,6 +255,7 @@ fn serve_connection(stream: Stream, handles: &HostHandles, feed: &Arc<LiveFeed>)
                 writer_stream,
                 reply_rx,
                 deltas,
+                window_commands,
                 writer_feed,
                 writer_live,
                 stop_rx,
@@ -260,6 +265,7 @@ fn serve_connection(stream: Stream, handles: &HostHandles, feed: &Arc<LiveFeed>)
     let mut stream = BufReader::new(stream);
     let mut hello_seen = false;
     let mut subscribed = false;
+    let mut window_lease: Option<WindowLease> = None;
 
     loop {
         let mut line = String::new();
@@ -366,6 +372,21 @@ fn serve_connection(stream: Stream, handles: &HostHandles, feed: &Arc<LiveFeed>)
             }
             live.store(true, Ordering::SeqCst);
             subscribed = true;
+            // From here on this connection counts as a window; the lease
+            // clears the visible flag if the process crashes or closes.
+            if window_lease.is_none() {
+                window_lease = Some(handles.window().connect());
+            }
+            continue;
+        }
+
+        if let Some(visible) = message.window_visible() {
+            // A window may report between `connected` and `subscribe`; track
+            // the connection either way so closing it clears the flag.
+            if window_lease.is_none() {
+                window_lease = Some(handles.window().connect());
+            }
+            handles.window().report_visible(visible);
             continue;
         }
 
@@ -393,6 +414,7 @@ fn serve_connection(stream: Stream, handles: &HostHandles, feed: &Arc<LiveFeed>)
         }
     }
 
+    drop(window_lease);
     let _ = stop_writer.send(true);
     drop(replies);
     if let Ok(writer) = writer {
@@ -404,6 +426,7 @@ fn writer_loop(
     mut stream: Stream,
     mut replies: mpsc::Receiver<ServerMessage>,
     mut deltas: broadcast::Receiver<ServerMessage>,
+    mut window_commands: broadcast::Receiver<ServerMessage>,
     feed: Arc<LiveFeed>,
     live: Arc<AtomicBool>,
     mut stop: watch::Receiver<bool>,
@@ -427,6 +450,24 @@ fn writer_loop(
                     }
                     if write_message(&mut stream, &message).is_err() {
                         break;
+                    }
+                }
+                message = window_commands.recv() => {
+                    // Window commands are addressed to live windows only.
+                    // They wait behind the snapshot like every other message.
+                    if !live.load(Ordering::SeqCst) || floor == u64::MAX {
+                        continue;
+                    }
+                    match message {
+                        Ok(message) => {
+                            if write_message(&mut stream, &message).is_err() {
+                                break;
+                            }
+                        }
+                        // A lagging window does not need a replay of old focus
+                        // requests; the next show command is fresh truth.
+                        Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Closed) => {}
                     }
                 }
                 message = deltas.recv() => {
@@ -573,6 +614,15 @@ impl Client {
                 format!("unexpected command reply: {other:?}"),
             ))),
         }
+    }
+
+    /// Report whether the window is shown and not minimized.
+    pub fn report_visible(&mut self, visible: bool) -> Result<(), ClientError> {
+        self.send(&ClientMessage::WindowVisible {
+            proto: PROTO_VERSION,
+            visible,
+        })?;
+        Ok(())
     }
 
     /// Read the next message; used by one-shot tests and the window bridge.

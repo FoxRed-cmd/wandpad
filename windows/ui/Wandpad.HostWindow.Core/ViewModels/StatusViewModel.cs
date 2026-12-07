@@ -62,13 +62,16 @@ public sealed class StatusViewModel : INotifyPropertyChanged, IHostStateSink
         nameof(HasConfigError),
         nameof(Connection),
         nameof(IsConnecting),
+        nameof(IsStartingCore),
         nameof(IsConnected),
         nameof(IsHostStopped),
         nameof(IsConnectionRefused),
+        nameof(IsStartFailed),
         nameof(IsConnectionProblem),
         nameof(OffersClose),
         nameof(ConnectionCode),
         nameof(ConnectionMessage),
+        nameof(CorePath),
     ];
 
     private HostState _state = new();
@@ -142,19 +145,26 @@ public sealed class StatusViewModel : INotifyPropertyChanged, IHostStateSink
 
     public bool IsConnecting => _connection.State == HostConnectionState.Connecting;
 
+    public bool IsStartingCore => _connection.State == HostConnectionState.StartingCore;
+
     public bool IsConnected => _connection.State == HostConnectionState.Connected;
 
     public bool IsHostStopped => _connection.State == HostConnectionState.Stopped;
 
     public bool IsConnectionRefused => _connection.State == HostConnectionState.Refused;
 
-    public bool IsConnectionProblem => IsHostStopped || IsConnectionRefused;
+    public bool IsStartFailed => _connection.State == HostConnectionState.StartFailed;
+
+    public bool IsConnectionProblem =>
+        IsConnecting || IsStartingCore || IsHostStopped || IsConnectionRefused || IsStartFailed;
 
     public bool OffersClose => _connection.OffersClose;
 
     public string? ConnectionCode => _connection.Code;
 
     public string? ConnectionMessage => _connection.Message;
+
+    public string? CorePath => _connection.CorePath;
 
     public void ApplyState(HostState state)
     {
@@ -170,13 +180,16 @@ public sealed class StatusViewModel : INotifyPropertyChanged, IHostStateSink
         _connection = status;
         Raise(nameof(Connection));
         Raise(nameof(IsConnecting));
+        Raise(nameof(IsStartingCore));
         Raise(nameof(IsConnected));
         Raise(nameof(IsHostStopped));
         Raise(nameof(IsConnectionRefused));
+        Raise(nameof(IsStartFailed));
         Raise(nameof(IsConnectionProblem));
         Raise(nameof(OffersClose));
         Raise(nameof(ConnectionCode));
         Raise(nameof(ConnectionMessage));
+        Raise(nameof(CorePath));
     }
 
     private void Raise([CallerMemberName] string? name = null) =>

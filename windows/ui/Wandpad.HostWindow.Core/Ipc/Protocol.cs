@@ -119,6 +119,12 @@ public sealed record ReplyMessage(int Proto, string Text) : HostMessage;
 
 public sealed record ErrorMessage(int Proto, string Code, string Message) : HostMessage;
 
+/// <summary>Show the window; <see cref="Focus"/> is false for a raise that must not steal focus.</summary>
+public sealed record WindowShowMessage(int Proto, bool Focus) : HostMessage;
+
+/// <summary>Bring one page to the front. Sent after <see cref="WindowShowMessage"/>.</summary>
+public sealed record WindowNavigateMessage(int Proto, string Page) : HostMessage;
+
 public sealed record SnapshotMessage(int Proto, long Revision, HostSnapshot State)
     : RevisionedMessage(Revision);
 
@@ -203,6 +209,12 @@ public static class HostMessageParser
                 RequiredInt(root, "proto"),
                 RequiredString(root, "code"),
                 RequiredString(root, "message")),
+            "window_show" => new WindowShowMessage(
+                RequiredInt(root, "proto"),
+                RequiredBool(root, "focus")),
+            "window_navigate" => new WindowNavigateMessage(
+                RequiredInt(root, "proto"),
+                RequiredString(root, "page")),
             "snapshot" => new SnapshotMessage(
                 RequiredInt(root, "proto"),
                 RequiredLong(root, "revision"),
@@ -321,6 +333,7 @@ public static class ClientMessageParser
         "disconnect",
         "text_open",
         "quit",
+        "window_visible",
     ];
 
     /// <summary>Parse one client line, refusing an unknown kind.</summary>
@@ -362,7 +375,15 @@ public static class ClientMessages
     public static string Set(string field, object? value) =>
         JsonSerializer.Serialize(new SetLine(ProtocolVersion.Current, "set", field, value), Options);
 
+    /// <summary>Report whether the window is shown and not minimized.</summary>
+    public static string WindowVisible(bool visible) =>
+        JsonSerializer.Serialize(
+            new WindowVisibleLine(ProtocolVersion.Current, "window_visible", visible),
+            Options);
+
     private sealed record CommandLine(int Proto, string Kind);
 
     private sealed record SetLine(int Proto, string Kind, string Field, object? Value);
+
+    private sealed record WindowVisibleLine(int Proto, string Kind, bool Visible);
 }

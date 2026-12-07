@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Text.Json.Nodes;
 using Wandpad.HostWindow.Core.Bridge;
 using Wandpad.HostWindow.Core.Ipc;
+using Wandpad.HostWindow.Core.State;
 using Wandpad.HostWindow.Core.ViewModels;
 
 namespace Wandpad.HostWindow.Core.Tests;
@@ -38,6 +39,34 @@ internal static class Fixtures
             node?.AsArray().Select(entry => entry!.GetValue<string>()).ToHashSet()
             ?? throw new InvalidOperationException("the index is missing a message list");
         return (Strings(node["clientMessages"]), Strings(node["serverMessages"]));
+    }
+}
+
+/// <summary>Records the core's typed window commands instead of showing a UI.</summary>
+internal sealed class FakeWindowCommands : IWindowCommandSink
+{
+    public List<bool> Shows { get; } = [];
+
+    public List<string> Navigations { get; } = [];
+
+    public void Show(bool focus) => Shows.Add(focus);
+
+    public void Navigate(string page) => Navigations.Add(page);
+}
+
+/// <summary>Records every connection status a startup state machine reports.</summary>
+internal sealed class RecordingSink : IHostStateSink
+{
+    public StatusViewModel Status { get; } = new();
+
+    public List<HostConnectionStatus> Connections { get; } = [];
+
+    public void ApplyState(HostState state) => Status.ApplyState(state);
+
+    public void ApplyConnection(HostConnectionStatus status)
+    {
+        Connections.Add(status);
+        Status.ApplyConnection(status);
     }
 }
 
@@ -89,6 +118,8 @@ internal sealed class BridgeHarness : IAsyncDisposable
 {
     public StatusViewModel Status { get; } = new();
 
+    public FakeWindowCommands Window { get; } = new();
+
     public ScriptedTransport Transport { get; }
 
     public HostBridge Bridge { get; }
@@ -98,7 +129,7 @@ internal sealed class BridgeHarness : IAsyncDisposable
     private BridgeHarness(Exception? connectException)
     {
         Transport = new ScriptedTransport { ConnectException = connectException };
-        Bridge = new HostBridge(Transport, Status);
+        Bridge = new HostBridge(Transport, Status, Window);
         Run = Bridge.RunAsync();
     }
 

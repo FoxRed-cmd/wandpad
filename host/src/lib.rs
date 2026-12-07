@@ -28,6 +28,7 @@ pub mod single_instance;
 pub mod status;
 pub mod text;
 pub mod tray;
+pub mod window;
 
 mod store;
 #[cfg(test)]

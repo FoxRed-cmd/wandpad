@@ -12,6 +12,9 @@ public enum HostConnectionState
     /// <summary>The window is looking for the Host.</summary>
     Connecting,
 
+    /// <summary>The core was launched and the window is waiting for its channel.</summary>
+    StartingCore,
+
     /// <summary>The handshake completed and the feed is live.</summary>
     Connected,
 
@@ -20,16 +23,20 @@ public enum HostConnectionState
 
     /// <summary>The Host refused this window, usually a protocol mismatch.</summary>
     Refused,
+
+    /// <summary>The core executable could not be started or never answered.</summary>
+    StartFailed,
 }
 
 /// <summary>The current connection state and how to describe it.</summary>
 public sealed record HostConnectionStatus(
     HostConnectionState State,
     string? Code = null,
-    string? Message = null)
+    string? Message = null,
+    string? CorePath = null)
 {
     public static readonly HostConnectionStatus Connecting =
-        new(HostConnectionState.Connecting);
+        new(HostConnectionState.Connecting, "host_connecting");
 
     public static readonly HostConnectionStatus Connected =
         new(HostConnectionState.Connected);
@@ -43,8 +50,19 @@ public sealed record HostConnectionStatus(
     public static HostConnectionStatus Refused(string code, string message) =>
         new(HostConnectionState.Refused, code, message);
 
+    /// <summary>The core was started; the window is waiting for its pipe.</summary>
+    public static HostConnectionStatus StartingCore(string corePath) =>
+        new(HostConnectionState.StartingCore, "host_starting", null, corePath);
+
+    /// <summary>The core could not be started, or never opened its channel.</summary>
+    public static HostConnectionStatus StartFailed(string corePath, string message) =>
+        new(HostConnectionState.StartFailed, "host_start_failed", message, corePath);
+
     /// <summary>Whether the window should offer to close itself.</summary>
-    public bool OffersClose => State is HostConnectionState.Stopped or HostConnectionState.Refused;
+    public bool OffersClose => State
+        is HostConnectionState.Stopped
+        or HostConnectionState.Refused
+        or HostConnectionState.StartFailed;
 }
 
 /// <summary>

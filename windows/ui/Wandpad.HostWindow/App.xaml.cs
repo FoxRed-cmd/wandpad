@@ -1,14 +1,15 @@
 using Microsoft.UI.Xaml;
 using Wandpad.HostWindow.Core.Bridge;
 using Wandpad.HostWindow.Core.Ipc;
+using Wandpad.HostWindow.Core.Lifecycle;
 using Wandpad.HostWindow.Core.ViewModels;
 
 namespace Wandpad.HostWindow;
 
 /// <summary>
 /// Application entry point. The window is a separate process from the Host core
-/// (ADR-0006): it owns one bridge, projects core state into view models and
-/// exits without stopping the core.
+/// (ADR-0006): it owns the startup state machine, projects core state into view
+/// models and exits without stopping the core.
 /// </summary>
 public partial class App : Application
 {
@@ -28,8 +29,11 @@ public partial class App : Application
     /// <summary>The settings projection, ready for the Settings page's next step.</summary>
     public SettingsViewModel Settings { get; } = new();
 
-    /// <summary>The one channel connection for this window process.</summary>
-    public HostBridge? Bridge { get; private set; }
+    /// <summary>The startup state machine that connects or starts the core.</summary>
+    public HostStartup? Startup { get; private set; }
+
+    /// <summary>The bridge of the live connection, for pages that send commands.</summary>
+    public HostBridge? Bridge => Startup?.Bridge;
 
     public Window? MainWindow { get; private set; }
 
@@ -38,18 +42,43 @@ public partial class App : Application
         var window = new MainWindow();
         MainWindow = window;
 
+        // A launcher started this window for a reason: `--page pair` from
+        // `wandpad pair`, `--page status` from the tray or a normal launch.
+        window.NavigateTo(WindowPageArgument.Parse(Environment.GetCommandLineArgs()));
+
         var sink = new DispatcherSink(Status, Settings, window.DispatcherQueue);
-        Bridge = new HostBridge(
-            new NamedPipeTransport(HostPipeName.ForCurrentUser()),
+        Startup = new HostStartup(
             sink,
-            sink);
+            stateSink => new HostBridge(
+                new NamedPipeTransport(HostPipeName.ForCurrentUser()),
+                stateSink,
+                window,
+                sink),
+            CoreLauncher.ForWindow(),
+            new SystemStartupClock());
 
         _lifetime = new CancellationTokenSource();
-        _ = RunBridgeAsync(Bridge, _lifetime.Token);
+        _ = RunStartupAsync(Startup, _lifetime.Token);
         window.Closed += (_, _) => _lifetime.Cancel();
 
         window.Activate();
+        window.ReportVisibility();
     }
+
+    /// <summary>Start the core again after it stopped, from the Status page.</summary>
+    public async Task StartHostAsync()
+    {
+        if (Startup is null || _lifetime is null)
+        {
+            return;
+        }
+        await RunStartupAsync(Startup, _lifetime.Token);
+    }
+
+    /// <summary>Tell the core whether this window is actually on screen.</summary>
+    public Task ReportVisibilityAsync(bool visible) =>
+        Startup?.ReportVisibilityAsync(visible, _lifetime?.Token ?? CancellationToken.None)
+            ?? Task.CompletedTask;
 
     private static void OnUnhandledException(
         object sender,
@@ -78,15 +107,16 @@ public partial class App : Application
         }
     }
 
-    private static async Task RunBridgeAsync(HostBridge bridge, CancellationToken token)
+    private static async Task RunStartupAsync(HostStartup startup, CancellationToken token)
     {
         try
         {
-            await bridge.RunAsync(token);
+            await startup.StartAsync(token);
         }
         catch (Exception)
         {
-            // A channel failure is a displayable state, never an app crash.
+            // A channel or process failure is a displayable state, never an app
+            // crash. The state machine publishes StartFailed first.
         }
     }
 }

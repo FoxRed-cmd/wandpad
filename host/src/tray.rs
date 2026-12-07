@@ -18,6 +18,7 @@ use std::sync::Arc;
 use crate::net::DisconnectHandle;
 use crate::single_instance::Control;
 use crate::status::StatusHandle;
+use crate::window::WindowManager;
 
 /// One tray action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,8 +89,16 @@ pub fn icon_rgba(active: bool) -> (u32, u32, Vec<u8>) {
 }
 
 /// Start the platform tray, or silently do nothing when the desktop has none.
-pub fn spawn(control: Arc<Control>, disconnects: DisconnectHandle, status: StatusHandle) {
-    platform::spawn(control, disconnects, status);
+///
+/// Open goes through the window manager so the tray starts a window that is
+/// absent and focuses one that is present (ADR-0006).
+pub fn spawn(
+    control: Arc<Control>,
+    disconnects: DisconnectHandle,
+    status: StatusHandle,
+    window: WindowManager,
+) {
+    platform::spawn(control, disconnects, status, window);
 }
 
 /// Polls the one Session state and reports only changes.
@@ -131,17 +140,27 @@ mod platform {
     use std::time::Duration;
 
     use super::{
-        ActiveWatcher, Control, DisconnectHandle, MENU, StatusHandle, TrayAction, icon_rgba,
-        tooltip,
+        ActiveWatcher, Control, DisconnectHandle, MENU, StatusHandle, TrayAction, WindowManager,
+        icon_rgba, tooltip,
     };
 
-    pub fn spawn(control: Arc<Control>, disconnects: DisconnectHandle, status: StatusHandle) {
+    pub fn spawn(
+        control: Arc<Control>,
+        disconnects: DisconnectHandle,
+        status: StatusHandle,
+        window: WindowManager,
+    ) {
         let _ = std::thread::Builder::new()
             .name("wandpad-tray".to_owned())
-            .spawn(move || run(control, disconnects, status));
+            .spawn(move || run(control, disconnects, status, window));
     }
 
-    fn run(control: Arc<Control>, disconnects: DisconnectHandle, status: StatusHandle) {
+    fn run(
+        control: Arc<Control>,
+        disconnects: DisconnectHandle,
+        status: StatusHandle,
+        window: WindowManager,
+    ) {
         use ksni::blocking::TrayMethods;
 
         let mut watcher = ActiveWatcher::new(&status);
@@ -149,6 +168,7 @@ mod platform {
             control,
             disconnects,
             active: watcher.active(),
+            window,
         };
         // `assume_sni_available` turns a missing org.kde.StatusNotifierWatcher
         // (plain GNOME) into `watcher_offline` instead of an error, and the
@@ -175,6 +195,7 @@ mod platform {
         control: Arc<Control>,
         disconnects: DisconnectHandle,
         active: bool,
+        window: WindowManager,
     }
 
     impl ksni::Tray for KsniTray {
@@ -214,10 +235,10 @@ mod platform {
             MENU.iter()
                 .map(|entry| match entry.action {
                     TrayAction::Open => {
-                        let control = Arc::clone(&self.control);
+                        let window = self.window.clone();
                         StandardItem {
                             label: entry.label.to_owned(),
-                            activate: Box::new(move |_| control.request_show()),
+                            activate: Box::new(move |_| window.request_show(true)),
                             ..Default::default()
                         }
                         .into()
@@ -257,15 +278,28 @@ mod platform {
     use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
     use tray_icon::{Icon, TrayIconBuilder};
 
-    use super::{ActiveWatcher, Control, DisconnectHandle, MENU, StatusHandle, icon_rgba, tooltip};
+    use super::{
+        ActiveWatcher, Control, DisconnectHandle, MENU, StatusHandle, WindowManager, icon_rgba,
+        tooltip,
+    };
 
-    pub fn spawn(control: Arc<Control>, disconnects: DisconnectHandle, status: StatusHandle) {
+    pub fn spawn(
+        control: Arc<Control>,
+        disconnects: DisconnectHandle,
+        status: StatusHandle,
+        window: WindowManager,
+    ) {
         let _ = std::thread::Builder::new()
             .name("wandpad-tray".to_owned())
-            .spawn(move || run(control, disconnects, status));
+            .spawn(move || run(control, disconnects, status, window));
     }
 
-    fn run(control: Arc<Control>, disconnects: DisconnectHandle, status: StatusHandle) {
+    fn run(
+        control: Arc<Control>,
+        disconnects: DisconnectHandle,
+        status: StatusHandle,
+        window: WindowManager,
+    ) {
         let menu = Menu::new();
         let open = MenuItem::new(MENU[0].label, true, None);
         let disconnect = MenuItem::new(MENU[1].label, true, None);
@@ -303,7 +337,7 @@ mod platform {
             pump_messages();
             while let Ok(event) = MenuEvent::receiver().try_recv() {
                 if event.id == open_id {
-                    control.request_show();
+                    window.request_show(true);
                 } else if event.id == disconnect_id {
                     disconnects.disconnect_all();
                 } else if event.id == quit_id {
@@ -351,9 +385,15 @@ mod platform {
 mod platform {
     use std::sync::Arc;
 
-    use super::{Control, DisconnectHandle, StatusHandle};
+    use super::{Control, DisconnectHandle, StatusHandle, WindowManager};
 
-    pub fn spawn(_control: Arc<Control>, _disconnects: DisconnectHandle, _status: StatusHandle) {}
+    pub fn spawn(
+        _control: Arc<Control>,
+        _disconnects: DisconnectHandle,
+        _status: StatusHandle,
+        _window: WindowManager,
+    ) {
+    }
 }
 
 #[cfg(test)]

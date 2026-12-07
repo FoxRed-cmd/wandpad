@@ -9,12 +9,15 @@
     "pair",
     "disconnect",
     "text_open",
-    "quit"
+    "quit",
+    "window_visible"
   ],
   "serverMessages": [
     "hello_ok",
     "reply",
     "error",
+    "window_show",
+    "window_navigate",
     "snapshot",
     "listener_changed",
     "session_changed",
