@@ -12,11 +12,14 @@ import kotlin.math.max
  *  - one finger moves; a short still touch is a left click;
  *  - two-finger tap is a right click;
  *  - two-finger drag scrolls, with a decaying inertial glide after release;
+ *  - three-finger tap is a middle click;
  *  - two fingers moving apart/together pinch: Ctrl held around wheel notches,
  *    only when the Host has a keyboard capability ([pinchEnabled]);
- *  - a second one-finger tap within the double-tap window holds the left
- *    button down from the down event; moving drags, releasing releases. A
- *    stationary second tap is one ordinary down/up click at release;
+ *  - a second one-finger tap within the double-tap window is a double click.
+ *    Releasing it without moving sends the second down/up at release. Moving
+ *    it first nudges the pointer clear of the Host's double-click rectangle
+ *    and only then presses, so a tap-tap-drag drags a window instead of
+ *    maximising it while a plain tap-tap still maximises;
  *  - palms ([PadPoint.touchMajor] over [PadThresholds.palmThresholdDp]) are
  *    rejected, as are gestures that start in the system-back edge strips.
  *
@@ -43,7 +46,9 @@ class PadGesture(
         TwoFingerUndecided,
         Scrolling,
         Pinching,
+        DoubleTapPending,
         DragHeld,
+        ThreeFingerUndecided,
         Inertia,
         IgnoreUntilUp,
     }
@@ -101,8 +106,8 @@ class PadGesture(
     /** The one button a hold gesture would currently be keeping down, if any. */
     private var heldButton: MouseButton? = null
 
-    /** Whether the second tap of a double tap actually dragged. */
-    private var dragMoved = false
+    /** Whether a three-finger candidate moved too far to be a tap. */
+    private var threeFingerMoved = false
 
     /** Whether the pinch has already pressed Ctrl. */
     private var ctrlHeld = false
@@ -150,7 +155,7 @@ class PadGesture(
         val starting = mode == Mode.Idle
 
         if (starting) {
-            if (valid.isEmpty() || palmPresent || valid.size >= 3 || valid.any(::inEdgeZone)) {
+            if (valid.isEmpty() || palmPresent || valid.size > 3 || valid.any(::inEdgeZone)) {
                 // A palm or an edge start must never become a click or scroll.
                 clearLastTap()
                 mode = Mode.IgnoreUntilUp
@@ -160,9 +165,13 @@ class PadGesture(
                 beginTwoFinger(frame, valid)
                 return PadOutput(commands)
             }
+            if (valid.size == 3) {
+                beginThreeFinger(frame, valid)
+                return PadOutput(commands)
+            }
         }
 
-        if (valid.size >= 3) {
+        if (valid.size > 3) {
             abandonActive(commands)
             clearLastTap()
             mode = Mode.IgnoreUntilUp
@@ -172,9 +181,20 @@ class PadGesture(
             return PadOutput(commands)
         }
 
+        if (valid.size == 3) {
+            if (mode != Mode.ThreeFingerUndecided) {
+                // A third finger joins an active gesture: finish whatever it
+                // held and treat the three contacts as a middle-click
+                // candidate.
+                abandonActive(commands)
+                beginThreeFinger(frame, valid)
+            }
+            return PadOutput(commands)
+        }
+
         if (valid.size == 2) {
             when (mode) {
-                Mode.OneFinger -> beginTwoFinger(frame, valid)
+                Mode.OneFinger, Mode.DoubleTapPending -> beginTwoFinger(frame, valid)
 
                 Mode.DragHeld -> {
                     // A second finger interrupts a double-tap drag; never
@@ -197,7 +217,7 @@ class PadGesture(
         }
 
         if (starting) {
-            startOneFinger(frame, valid.single(), commands)
+            startOneFinger(frame, valid.single())
         }
         return PadOutput(commands)
     }
@@ -207,10 +227,13 @@ class PadGesture(
         val commands = mutableListOf<PadCommand>()
         for (frame in frames) {
             when (mode) {
-                Mode.OneFinger, Mode.Moving, Mode.DragHeld -> moveOneFinger(frame, commands)
+                Mode.OneFinger, Mode.Moving, Mode.DoubleTapPending, Mode.DragHeld ->
+                    moveOneFinger(frame, commands)
 
                 Mode.TwoFingerUndecided, Mode.Scrolling, Mode.Pinching ->
                     moveTwoFingers(frame, commands)
+
+                Mode.ThreeFingerUndecided -> moveThreeFingers(frame)
 
                 Mode.Idle, Mode.Inertia, Mode.IgnoreUntilUp -> Unit
             }
@@ -247,17 +270,28 @@ class PadGesture(
             }
 
             Mode.DragHeld -> {
-                // The second tap pressed on down. A stationary hold is a
-                // normal click; a real drag is only a drag.
+                // Reached only after the pending double tap moved, so this is
+                // a real drag and never a click.
                 releaseHeld(commands)
-                if (!dragMoved) {
-                    clickHaptic = true
-                    rememberTap(frame.timeMs)
-                    rememberedTap = true
-                }
+            }
+
+            Mode.DoubleTapPending -> {
+                // Released without moving: this is the delayed second click
+                // of a double click. Sending down and up together keeps the
+                // pair inside the Host's double-click window.
+                clickHaptic = click(MouseButton.LEFT, commands)
+                rememberTap(frame.timeMs)
+                rememberedTap = true
             }
 
             Mode.Moving -> releaseHeld(commands)
+
+            Mode.ThreeFingerUndecided -> {
+                val duration = frame.timeMs - startTimeMs
+                if (!threeFingerMoved && duration <= thresholds.threeFingerTimeoutMs) {
+                    clickHaptic = click(MouseButton.MIDDLE, commands)
+                }
+            }
 
             Mode.TwoFingerUndecided -> {
                 val duration = frame.timeMs - startTimeMs
@@ -355,7 +389,6 @@ class PadGesture(
     private fun startOneFinger(
         frame: PadFrame,
         point: PadPoint,
-        commands: MutableList<PadCommand>,
     ) {
         val x = point.x * scale
         val y = point.y * scale
@@ -375,15 +408,27 @@ class PadGesture(
         pendingY = 0f
 
         if (doubleTap) {
-            // Laptop semantics: the second tap holds the button from its down
-            // event. A release with no movement is one ordinary click; a move
-            // drags without a second press.
-            mode = Mode.DragHeld
-            dragMoved = false
-            pressHeld(MouseButton.LEFT, commands)
+            // Laptop semantics without a second press yet: a release without
+            // movement becomes a double click at the up event, while a move
+            // first pushes the pointer out of the Host's double-click
+            // rectangle and only then presses.
+            mode = Mode.DoubleTapPending
         } else {
             mode = Mode.OneFinger
         }
+    }
+
+    private fun beginThreeFinger(frame: PadFrame, points: List<PadPoint>) {
+        val centroid = centroidDp(points) ?: return
+        mode = Mode.ThreeFingerUndecided
+        startTimeMs = frame.timeMs
+        startX = centroid.x
+        startY = centroid.y
+        lastCentroidX = centroid.x
+        lastCentroidY = centroid.y
+        lastTimeMs = frame.timeMs
+        threeFingerMoved = false
+        clearLastTap()
     }
 
     private fun beginTwoFinger(frame: PadFrame, points: List<PadPoint>) {
@@ -432,17 +477,28 @@ class PadGesture(
         lastY = y
         lastTimeMs = frame.timeMs
 
-        if (mode == Mode.OneFinger) {
+        if (mode == Mode.OneFinger || mode == Mode.DoubleTapPending) {
             pendingX += dx
             pendingY += dy
-            val travel = hypot(pendingX.toDouble(), pendingY.toDouble())
+            val travel = hypot(pendingX.toDouble(), pendingY.toDouble()).toFloat()
             if (travel <= thresholds.tapSlopDp) {
                 return
             }
             val undecidedMs = max(frame.timeMs - startTimeMs, 1L)
             val gain = gainFor(pendingX, pendingY, undecidedMs)
-            mode = Mode.Moving
-            commands += PadCommand.Move(pendingX * gain, pendingY * gain)
+            if (mode == Mode.DoubleTapPending) {
+                // Move before pressing. The first pointer move must clear the
+                // Host's double-click rectangle even at the lowest sensitivity,
+                // otherwise the press would be read as a double click and
+                // maximise the window instead of starting a drag.
+                val escapeGain = max(gain, DOUBLE_CLICK_ESCAPE_DP / travel)
+                mode = Mode.DragHeld
+                commands += PadCommand.Move(pendingX * escapeGain, pendingY * escapeGain)
+                pressHeld(MouseButton.LEFT, commands)
+            } else {
+                mode = Mode.Moving
+                commands += PadCommand.Move(pendingX * gain, pendingY * gain)
+            }
             pendingX = 0f
             pendingY = 0f
             return
@@ -454,11 +510,28 @@ class PadGesture(
         if (dx == 0f && dy == 0f) {
             return
         }
-        if (mode == Mode.DragHeld) {
-            dragMoved = true
-        }
         val gain = gainFor(dx, dy, dt)
         commands += PadCommand.Move(dx * gain, dy * gain)
+    }
+
+    // ----- three fingers -------------------------------------------------
+
+    private fun moveThreeFingers(frame: PadFrame) {
+        val points = frame.points.filterNot(::isPalm)
+        if (points.isEmpty()) {
+            return
+        }
+        val centroid = centroidDp(points) ?: return
+        lastCentroidX = centroid.x
+        lastCentroidY = centroid.y
+        lastTimeMs = frame.timeMs
+        val travel = hypot(
+            (centroid.x - startX).toDouble(),
+            (centroid.y - startY).toDouble(),
+        )
+        if (travel > thresholds.threeFingerSlopDp) {
+            threeFingerMoved = true
+        }
     }
 
     // ----- two fingers --------------------------------------------------
@@ -691,5 +764,15 @@ class PadGesture(
     companion object {
         /** Linux `KEY_LEFTCTRL`; modifiers are ordinary key Commands. */
         const val KEY_LEFTCTRL = 29
+
+        /**
+         * Pointer travel the delayed second tap emits before pressing.
+         *
+         * Windows and X11 both treat a press within a few pixels of the
+         * previous click as a double click. Moving at least twelve units first
+         * keeps the Host from maximising the window when a double tap turns
+         * into a drag. The move is measured on the wire, after sensitivity.
+         */
+        const val DOUBLE_CLICK_ESCAPE_DP = 12f
     }
 }

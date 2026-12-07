@@ -39,11 +39,13 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Keyboard
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.Swipe
 import androidx.compose.material.icons.filled.TouchApp
 import androidx.compose.material.icons.filled.Tune
@@ -53,6 +55,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.IconToggleButton
 import androidx.compose.material3.MaterialTheme
@@ -127,6 +130,11 @@ import dev.wandpad.client.session.SessionEnd
 import dev.wandpad.client.session.SessionService
 import dev.wandpad.client.session.SessionState
 import dev.wandpad.client.session.TakeoverPhase
+import dev.wandpad.client.ui.LocalWandpadAccents
+import dev.wandpad.client.ui.LocalWandpadDark
+import dev.wandpad.client.ui.ThemeMode
+import dev.wandpad.client.ui.ThemeSettings
+import dev.wandpad.client.ui.WandpadTheme
 import dev.wandpad.client.update.Release
 import dev.wandpad.client.update.ReleaseUrl
 import dev.wandpad.client.update.UpdateDecision
@@ -200,7 +208,9 @@ class MainActivity : ComponentActivity() {
                 hosts = runCatching { store.list() }.getOrDefault(emptyList())
                 currentId = runCatching { store.currentId() }.getOrNull()
             }
-            MaterialTheme {
+            val themeSettings = remember { ThemeSettings(applicationContext) }
+            var themeMode by remember { mutableStateOf(themeSettings.load()) }
+            WandpadTheme(mode = themeMode) {
                 Surface(modifier = Modifier.fillMaxSize()) {
                     SessionScreen(
                         binder = binder,
@@ -212,6 +222,10 @@ class MainActivity : ComponentActivity() {
                         onReconnect = ::startSession,
                         onSelectHost = { id -> binder?.switchHost(id) },
                         onForgetHost = { id -> binder?.forgetHost(id) },
+                        onThemeChange = { mode ->
+                            themeMode = mode
+                            themeSettings.save(mode)
+                        },
                     )
                 }
             }
@@ -421,6 +435,7 @@ fun SessionScreen(
     onReconnect: () -> Unit,
     onSelectHost: (String) -> Unit,
     onForgetHost: (String) -> Unit,
+    onThemeChange: (ThemeMode) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val state = if (binder == null) {
@@ -596,6 +611,7 @@ fun SessionScreen(
                 } else {
                     null
                 },
+                onThemeChange = onThemeChange,
             )
         }
         updateNotice?.let { notice ->
@@ -675,6 +691,7 @@ fun SessionScreen(
                             onCommand = { binder?.send(it) },
                             controller = keyboardController,
                             landscape = landscape,
+                            onThemeChange = onThemeChange,
                             modifier = Modifier.fillMaxSize(),
                         )
                     }
@@ -831,6 +848,7 @@ private fun HostsScreen(
     val onBack = actions.onBack
 
     val now = System.currentTimeMillis()
+    val accents = LocalWandpadAccents.current
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -889,12 +907,12 @@ private fun HostsScreen(
                     when {
                         connected -> Text(
                             text = stringResource(R.string.hosts_connected),
-                            color = Color(0xFF3DDC84),
+                            color = accents.success,
                             style = MaterialTheme.typography.bodySmall,
                         )
                         connecting -> Text(
                             text = stringResource(R.string.hosts_connecting),
-                            color = Color(0xFFFFB300),
+                            color = accents.warning,
                             style = MaterialTheme.typography.bodySmall,
                         )
                         host.pairingId == currentId -> Text(
@@ -1092,15 +1110,17 @@ private fun StatusRow(
     state: SessionState,
     onHosts: (() -> Unit)? = null,
     onCancel: (() -> Unit)? = null,
+    onThemeChange: ((ThemeMode) -> Unit)? = null,
     compact: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
+    val accents = LocalWandpadAccents.current
     val color = when (state) {
-        is SessionState.Connected -> Color(0xFF3DDC84)
-        is SessionState.Connecting -> Color(0xFFFFB300)
-        is SessionState.Busy -> Color(0xFFFFB300)
-        is SessionState.ConfirmIdentity -> Color(0xFFFFB300)
-        is SessionState.Disconnected -> Color(0xFFFF5252)
+        is SessionState.Connected -> accents.success
+        is SessionState.Connecting -> accents.warning
+        is SessionState.Busy -> accents.warning
+        is SessionState.ConfirmIdentity -> accents.warning
+        is SessionState.Disconnected -> accents.danger
     }
     val text = when (state) {
         is SessionState.Connected -> {
@@ -1121,6 +1141,8 @@ private fun StatusRow(
         ButtonDefaults.TextButtonContentPadding
     }
 
+    // The connection line itself is the way back to the saved-Hosts screen;
+    // the separate Hosts button is gone.
     Row(
         modifier = modifier
             .fillMaxWidth()
@@ -1131,37 +1153,75 @@ private fun StatusRow(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(if (compact) 6.dp else 8.dp),
     ) {
-        Box(
-            modifier = Modifier
-                .size(if (compact) 8.dp else 10.dp)
-                .clip(CircleShape)
-                .background(color),
-        )
-        Text(
-            text = text,
-            style = if (compact) {
-                MaterialTheme.typography.labelMedium
-            } else {
-                MaterialTheme.typography.bodyMedium
-            },
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
-        )
+        val statusModifier = Modifier
+            .weight(1f)
+            .clip(RoundedCornerShape(10.dp))
+            .then(
+                if (onHosts != null) {
+                    Modifier.clickable(role = Role.Button, onClick = onHosts)
+                } else {
+                    Modifier
+                },
+            )
+            .padding(
+                horizontal = if (compact) 2.dp else 6.dp,
+                vertical = if (compact) 4.dp else 6.dp,
+            )
+        Row(
+            modifier = statusModifier,
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(if (compact) 6.dp else 8.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(if (compact) 8.dp else 10.dp)
+                    .clip(CircleShape)
+                    .background(color),
+            )
+            Text(
+                text = text,
+                style = if (compact) {
+                    MaterialTheme.typography.labelMedium
+                } else {
+                    MaterialTheme.typography.bodyMedium
+                },
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if (onHosts != null) {
+                Icon(
+                    imageVector = Icons.Filled.KeyboardArrowRight,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(if (compact) 16.dp else 18.dp),
+                )
+            }
+        }
+        if (onThemeChange != null) {
+            val dark = LocalWandpadDark.current
+            IconButton(
+                onClick = {
+                    onThemeChange(if (dark) ThemeMode.LIGHT else ThemeMode.DARK)
+                },
+                modifier = Modifier.size(if (compact) 34.dp else 40.dp),
+            ) {
+                Icon(
+                    imageVector = if (dark) Icons.Filled.LightMode else Icons.Filled.DarkMode,
+                    contentDescription = stringResource(
+                        if (dark) R.string.theme_light else R.string.theme_dark,
+                    ),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(if (compact) 18.dp else 20.dp),
+                )
+            }
+        }
         if (onCancel != null) {
             TextButton(
                 onClick = onCancel,
                 contentPadding = buttonContentPadding,
             ) {
                 Text(stringResource(R.string.session_cancel_connection))
-            }
-        }
-        if (onHosts != null) {
-            TextButton(
-                onClick = onHosts,
-                contentPadding = buttonContentPadding,
-            ) {
-                Text(stringResource(R.string.session_hosts_button))
             }
         }
     }
@@ -1201,6 +1261,7 @@ private fun PadScreen(
     onCommand: (PadCommand) -> Unit,
     controller: KeyboardController,
     landscape: Boolean,
+    onThemeChange: (ThemeMode) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     if (landscape) {
@@ -1222,6 +1283,7 @@ private fun PadScreen(
                         state = state,
                         onHosts = onShowHosts,
                         compact = true,
+                        onThemeChange = onThemeChange,
                         modifier = Modifier.fillMaxWidth(),
                     )
                     PadControlsHeader(
@@ -1555,7 +1617,7 @@ private fun Centered(content: @Composable () -> Unit) {
 @Preview(showBackground = true)
 @Composable
 private fun SessionScreenPreview() {
-    MaterialTheme {
+    WandpadTheme(mode = ThemeMode.LIGHT) {
         SessionScreen(
             binder = null,
             hosts = emptyList(),
@@ -1566,6 +1628,7 @@ private fun SessionScreenPreview() {
             onReconnect = {},
             onSelectHost = {},
             onForgetHost = {},
+            onThemeChange = {},
         )
     }
 }

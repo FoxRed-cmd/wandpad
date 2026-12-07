@@ -44,6 +44,24 @@ data class PadThresholds(
     /** A second tap farther than this from the first is a new gesture. */
     val doubleTapSlopDp: Float get() = tapSlopDp * 2f
 
+    /**
+     * Movement that cancels a three-finger tap.
+     *
+     * Three fingertips never settle as still as one, so this is deliberately
+     * more generous than [tapSlopDp] while still far below a three-finger
+     * swipe.
+     */
+    val threeFingerSlopDp: Float get() = tapSlopDp * 2f
+
+    /**
+     * Longest three-finger contact that still counts as a tap.
+     *
+     * Three fingers land and lift less in unison than one, especially with
+     * the far fingers of a thumb-and-fingers grip, so this is twice the
+     * one-finger tap window.
+     */
+    val threeFingerTimeoutMs: Long get() = tapTimeoutMs * 2
+
     companion object {
         /**
          * About 15 mm at 160 dpi. See [palmThresholdDp] for the rationale.

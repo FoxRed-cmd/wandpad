@@ -47,6 +47,8 @@
     <string name="session_busy_requesting">Waiting for the Host to confirm…</string>
     <string name="session_busy_denied">The Host did not allow the takeover.</string>
     <string name="session_hosts_button">Hosts</string>
+    <string name="theme_light">Switch to light theme</string>
+    <string name="theme_dark">Switch to dark theme</string>
     <string name="hosts_title">Saved Hosts</string>
     <string name="hosts_empty">No saved Hosts yet. Pair one below.</string>
     <string name="hosts_add">Add a Host</string>

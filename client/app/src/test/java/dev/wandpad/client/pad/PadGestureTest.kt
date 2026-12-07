@@ -174,30 +174,134 @@ class PadGestureTest {
     }
 
     @Test
-    fun threeFingersAreLeftForTheLaterGestureSlice() {
+    fun tappingThreeFingersClicksMiddleExactlyOnce() {
         val pad = PadGesture()
 
         pad.downOne(0)
         pad.secondFinger(5)
         assertEquals(
             emptyList<PadCommand>(),
-            pad.onDown(frame(10, point(0, 0f, 0f), point(1, 1f, 1f), point(2, 2f, 2f))),
+            pad.onDown(
+                frame(10, point(0, 100f, 100f), point(1, 200f, 100f), point(2, 300f, 100f)),
+            ),
         )
         assertEquals(
             emptyList<PadCommand>(),
             pad.onMove(
                 listOf(
-                    frame(20, point(0, 40f, 40f), point(1, 50f, 50f), point(2, 60f, 60f)),
+                    frame(
+                        20,
+                        point(0, 101f, 100f),
+                        point(1, 201f, 100f),
+                        point(2, 301f, 100f),
+                    ),
+                ),
+            ),
+        )
+
+        assertEquals(
+            click(MouseButton.MIDDLE),
+            pad.pointerUp(
+                120,
+                point(0, 101f, 100f),
+                point(1, 201f, 100f),
+                point(2, 301f, 100f),
+            ),
+        )
+        // The last finger's ACTION_UP must not emit a second click.
+        assertEquals(
+            emptyList<PadCommand>(),
+            pad.finalUp(150, point(0, 101f, 100f)),
+        )
+    }
+
+    @Test
+    fun aSlightlyShakyThreeFingerTapStillClicksMiddle() {
+        val pad = PadGesture()
+
+        pad.onDown(
+            frame(0, point(0, 100f, 100f), point(1, 200f, 100f), point(2, 300f, 100f)),
+        )
+        pad.onMove(
+            listOf(
+                frame(20, point(0, 110f, 110f), point(1, 210f, 110f), point(2, 310f, 110f)),
+            ),
+        )
+
+        assertEquals(
+            click(MouseButton.MIDDLE),
+            pad.pointerUp(
+                120,
+                point(0, 110f, 110f),
+                point(1, 210f, 110f),
+                point(2, 310f, 110f),
+            ),
+        )
+    }
+
+    @Test
+    fun aSlowThreeFingerTapStillClicksMiddle() {
+        val pad = PadGesture()
+
+        pad.onDown(
+            frame(0, point(0, 100f, 100f), point(1, 200f, 100f), point(2, 300f, 100f)),
+        )
+
+        assertEquals(
+            click(MouseButton.MIDDLE),
+            pad.pointerUp(
+                500,
+                point(0, 100f, 100f),
+                point(1, 200f, 100f),
+                point(2, 300f, 100f),
+            ),
+        )
+    }
+
+    @Test
+    fun aThreeFingerGestureThatMovesIsNotAMiddleClick() {
+        val pad = PadGesture()
+
+        pad.onDown(
+            frame(0, point(0, 100f, 100f), point(1, 200f, 100f), point(2, 300f, 100f)),
+        )
+        pad.onMove(
+            listOf(
+                frame(20, point(0, 140f, 140f), point(1, 240f, 140f), point(2, 340f, 140f)),
+            ),
+        )
+
+        assertEquals(
+            emptyList<PadCommand>(),
+            pad.pointerUp(
+                120,
+                point(0, 140f, 140f),
+                point(1, 240f, 140f),
+                point(2, 340f, 140f),
+            ),
+        )
+        assertEquals(emptyList<PadCommand>(), pad.finalUp(150, point(0, 140f, 140f)))
+    }
+
+    @Test
+    fun fourFingersAreIgnored() {
+        val pad = PadGesture()
+
+        assertEquals(
+            emptyList<PadCommand>(),
+            pad.onDown(
+                frame(
+                    0,
+                    point(0, 100f, 100f),
+                    point(1, 200f, 100f),
+                    point(2, 300f, 100f),
+                    point(3, 400f, 100f),
                 ),
             ),
         )
         assertEquals(
             emptyList<PadCommand>(),
-            pad.pointerUp(30, point(0, 40f, 40f), point(1, 50f, 50f), point(2, 60f, 60f)),
-        )
-        assertEquals(
-            emptyList<PadCommand>(),
-            pad.finalUp(40, point(0, 40f, 40f)),
+            pad.finalUp(100, point(0, 100f, 100f)),
         )
     }
 
@@ -254,14 +358,14 @@ class PadGestureTest {
     }
 
     @Test
-    fun tappingAfterAThirdFingerInterruptionClicksLeft() {
+    fun tappingAfterAThirdFingerGestureClicksLeft() {
         val pad = PadGesture()
 
         pad.downOne(0)
         pad.secondFinger(5)
-        pad.onDown(frame(10, point(0, 0f, 0f), point(1, 1f, 1f), point(2, 2f, 2f)))
-        pad.pointerUp(30, point(0, 40f, 40f), point(1, 50f, 50f), point(2, 60f, 60f))
-        pad.finalUp(40, point(0, 40f, 40f))
+        pad.onDown(frame(10, point(0, 100f, 100f), point(1, 200f, 100f), point(2, 300f, 100f)))
+        pad.pointerUp(30, point(0, 100f, 100f), point(1, 200f, 100f), point(2, 300f, 100f))
+        pad.finalUp(40, point(0, 100f, 100f))
 
         assertEquals(click(MouseButton.LEFT), pad.tap(200))
     }

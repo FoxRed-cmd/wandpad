@@ -47,6 +47,8 @@
     <string name="session_busy_requesting">Ждём подтверждения в окне Host…</string>
     <string name="session_busy_denied">Host не разрешил перехват.</string>
     <string name="session_hosts_button">Hosts</string>
+    <string name="theme_light">Переключить на светлую тему</string>
+    <string name="theme_dark">Переключить на тёмную тему</string>
     <string name="hosts_title">Сохранённые Host</string>
     <string name="hosts_empty">Сохранённых Host пока нет. Подключите один ниже.</string>
     <string name="hosts_add">Добавить Host</string>

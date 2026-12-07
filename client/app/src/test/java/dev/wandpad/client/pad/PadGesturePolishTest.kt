@@ -305,12 +305,13 @@ class PadGesturePolishTest {
     }
 
     @Test
-    fun aSecondFingerDuringADoubleTapDragReleasesTheLeftButton() {
+    fun aSecondFingerDuringAnActiveDoubleTapDragReleasesTheLeftButton() {
         val pad = PadGesture()
 
         pad.tap(0)
         pad.downOne(200, x = 101f)
-        val interrupted = pad.secondFinger(220)
+        pad.oneFingerMove(240, x = 130f)
+        val interrupted = pad.secondFinger(260)
 
         assertEquals(
             listOf(PadCommand.Button(MouseButton.LEFT, down = false)),
@@ -321,6 +322,21 @@ class PadGesturePolishTest {
             "no left button may stay held",
             end.buttons().none { it.button == MouseButton.LEFT },
         )
+    }
+
+    @Test
+    fun aSecondFingerDuringAPendingDoubleTapNeverPressesTheLeftButton() {
+        val pad = PadGesture()
+
+        pad.tap(0)
+        pad.downOne(200, x = 101f)
+        val interrupted = pad.secondFinger(220)
+
+        assertTrue(
+            "a pending second tap must not leave a press behind",
+            interrupted.buttons().isEmpty(),
+        )
+        pad.finalUp(300, point(0, 100f, 100f))
     }
 
     @Test
@@ -394,21 +410,34 @@ class PadGesturePolishTest {
     // ----- Double-tap drag ----------------------------------------------
 
     @Test
-    fun aSecondTapPressesOnDownAndDragsWithOnePressAndOneRelease() {
+    fun aDoubleTapDragMovesFirstSoTheHostDoesNotSeeADoubleClick() {
         val pad = PadGesture()
 
         assertEquals(listOf(true, false), pad.tap(0).buttons().map { it.down })
 
         val secondDown = pad.downOne(200, x = 101f)
         assertEquals(
-            "the second tap must hold the button down immediately",
-            listOf(PadCommand.Button(MouseButton.LEFT, down = true)),
-            secondDown.buttons(),
+            "the delayed second tap must not press on down",
+            emptyList<PadCommand>(),
+            secondDown,
         )
 
         pad.oneFingerMove(220, x = 102f)
-        val moves = pad.oneFingerMove(240, x = 130f).moves()
-        assertTrue("the held button drags the pointer", moves.isNotEmpty())
+        val crossed = pad.oneFingerMove(240, x = 130f)
+        val moveIndex = crossed.indexOfFirst { it is PadCommand.Move }
+        val pressIndex = crossed.indexOfFirst {
+            it is PadCommand.Button && it.button == MouseButton.LEFT && it.down
+        }
+        assertTrue("the drag must emit a pointer move", moveIndex >= 0)
+        assertTrue(
+            "the pointer must move away from the first click before pressing",
+            pressIndex > moveIndex,
+        )
+        val move = crossed[moveIndex] as PadCommand.Move
+        assertTrue(
+            "the escape move must clear the Host double-click rectangle, got ${move.dx}",
+            move.dx >= PadGesture.DOUBLE_CLICK_ESCAPE_DP,
+        )
 
         val held = pad.oneFingerMove(260, x = 150f).buttons()
         assertTrue("drag must not press the button again", held.isEmpty())
@@ -424,49 +453,50 @@ class PadGesturePolishTest {
         pad.tap(0)
         val secondDown = pad.downOne(200, x = 101f)
         assertEquals(
-            listOf(PadCommand.Button(MouseButton.LEFT, down = true)),
-            secondDown.buttons(),
+            "the second click waits for the release, not the down",
+            emptyList<PadCommand>(),
+            secondDown,
         )
 
         val commands = pad.finalUp(300, point(0, 101f, 100f))
         assertEquals(
-            listOf(PadCommand.Button(MouseButton.LEFT, down = false)),
+            listOf(
+                PadCommand.Button(MouseButton.LEFT, down = true),
+                PadCommand.Button(MouseButton.LEFT, down = false),
+            ),
             commands.buttons(),
         )
-        assertTrue("double-tap-and-hold is a click, so it haptics", commands.clickHaptic)
+        assertTrue("double-tap-and-release is a click, so it haptics", commands.clickHaptic)
     }
 
     @Test
-    fun aDoubleTapAndHoldKeepsTheButtonDownUntilRelease() {
+    fun aDoubleTapAndHoldWithoutMovementStillClicksAtRelease() {
         val pad = PadGesture()
 
         pad.tap(0)
-        val pressed = pad.downOne(200, x = 101f)
-        assertEquals(
-            listOf(PadCommand.Button(MouseButton.LEFT, down = true)),
-            pressed.buttons(),
-        )
+        assertEquals(emptyList<PadCommand>(), pad.downOne(200, x = 101f))
 
-        // Hold well past the tap timeout: the button must stay down and no
-        // extra click may fire while the finger is still touching.
+        // Hold well past the tap timeout without moving: no press until the
+        // user either moves (a drag) or releases (a double click).
         assertEquals(emptyList<PadCommand>(), pad.oneFingerMove(600, x = 101f))
         val release = pad.finalUp(900, point(0, 101f, 100f))
         assertEquals(
-            listOf(PadCommand.Button(MouseButton.LEFT, down = false)),
+            listOf(
+                PadCommand.Button(MouseButton.LEFT, down = true),
+                PadCommand.Button(MouseButton.LEFT, down = false),
+            ),
             release.buttons(),
         )
     }
 
     @Test
-    fun cancellingADoubleTapDragReleasesTheButtonAndNothingStaysStuck() {
+    fun cancellingAPendingDoubleTapLeavesNothingHeld() {
         val pad = PadGesture()
 
         pad.tap(0)
-        val pressed = pad.downOne(200, x = 101f).buttons()
-        assertEquals(listOf(PadCommand.Button(MouseButton.LEFT, down = true)), pressed)
+        assertEquals(emptyList<PadCommand>(), pad.downOne(200, x = 101f))
 
-        val cancelled = pad.onCancel().buttons()
-        assertEquals(listOf(PadCommand.Button(MouseButton.LEFT, down = false)), cancelled)
+        assertEquals(emptyList<PadCommand>(), pad.onCancel())
         assertEquals(emptyList<PadCommand>(), pad.onCancel())
 
         // A fresh tap must click cleanly with no held button left behind.
@@ -477,6 +507,20 @@ class PadGesturePolishTest {
             ),
             pad.tap(600).buttons(),
         )
+    }
+
+    @Test
+    fun cancellingAnActiveDoubleTapDragReleasesTheButton() {
+        val pad = PadGesture()
+
+        pad.tap(0)
+        pad.downOne(200, x = 101f)
+        val pressed = pad.oneFingerMove(240, x = 130f).buttons()
+        assertEquals(listOf(PadCommand.Button(MouseButton.LEFT, down = true)), pressed)
+
+        val cancelled = pad.onCancel().buttons()
+        assertEquals(listOf(PadCommand.Button(MouseButton.LEFT, down = false)), cancelled)
+        assertEquals(emptyList<PadCommand>(), pad.onCancel())
     }
 
     @Test
