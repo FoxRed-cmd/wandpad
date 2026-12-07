@@ -1,3 +1,4 @@
+using Wandpad.HostWindow.Core.Ipc;
 using Wandpad.HostWindow.Core.State;
 using Xunit;
 
@@ -125,6 +126,35 @@ public sealed class HostBridgeTests
     }
 
     [Fact]
+    public async Task A_host_stopping_error_is_a_typed_stop()
+    {
+        await using var harness = BridgeHarness.Start();
+        await harness.ConnectAndSnapshotAsync();
+
+        harness.Transport.Push(
+            """{"proto":1,"kind":"error","code":"host_stopping","message":"the Host is shutting down"}""");
+
+        await harness.Run;
+
+        Assert.True(harness.Status.IsHostStopped);
+        Assert.Equal("host_stopped", harness.Status.ConnectionCode);
+        Assert.True(harness.Status.OffersClose);
+    }
+
+    [Fact]
+    public async Task Prose_that_mentions_shutting_down_does_not_stop_a_live_feed()
+    {
+        await using var harness = BridgeHarness.Start();
+        await harness.ConnectAndSnapshotAsync();
+
+        harness.Transport.Push(
+            """{"proto":1,"kind":"error","code":"bad_request","message":"the Host is shutting down"}""");
+
+        await Wait.UntilAsync(() => harness.Status.State.CommandError?.Code == "bad_request");
+        Assert.True(harness.Status.IsConnected, "only the typed code may end the feed");
+    }
+
+    [Fact]
     public async Task A_closed_pipe_produces_the_documented_stopped_state()
     {
         await using var harness = BridgeHarness.Start();
@@ -200,6 +230,26 @@ public sealed class HostBridgeTests
         using var document = System.Text.Json.JsonDocument.Parse(line);
         Assert.Equal("sensitivity", document.RootElement.GetProperty("field").GetString());
         Assert.Equal(1.5, document.RootElement.GetProperty("value").GetDouble());
+    }
+
+    [Fact]
+    public async Task Settings_fields_use_the_camel_case_wire_names()
+    {
+        await using var harness = BridgeHarness.Start();
+        await harness.ConnectAndSnapshotAsync();
+
+        Assert.True(await harness.Bridge.SetAsync(ConfigFields.HostLayout, "ru"));
+        Assert.True(await harness.Bridge.SetAsync(ConfigFields.StartMinimized, true));
+
+        var fields = harness.Transport.Written
+            .Where(line => KindOf(line) == "set")
+            .Select(line =>
+            {
+                using var document = System.Text.Json.JsonDocument.Parse(line);
+                return document.RootElement.GetProperty("field").GetString();
+            })
+            .ToList();
+        Assert.Equal(["hostLayout", "startMinimized"], fields);
     }
 
     [Fact]

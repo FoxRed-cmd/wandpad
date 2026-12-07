@@ -567,7 +567,7 @@ async fn run_feed(
     }
     let _ = tx.send(ServerMessage::Error {
         proto: ipc_protocol::PROTO_VERSION,
-        code: ipc_protocol::ErrorCode::BadRequest,
+        code: ipc_protocol::ErrorCode::HostStopping,
         message: "the Host is shutting down".to_owned(),
     });
 }

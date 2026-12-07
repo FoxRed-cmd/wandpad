@@ -24,10 +24,11 @@ pub const SETTLE: Duration = Duration::from_millis(250);
 
 /// One accepted field-level setting change.
 ///
-/// The wire spelling is `{"field":"port","value":18000}`; the serde tag/content
-/// pair keeps the parser and the docs in sync.
+/// The wire spelling is `{"field":"port","value":18000}`; fields are
+/// `camelCase` (`hostLayout`, `startMinimized`) like every other IPC field. The
+/// serde tag/content pair keeps the parser and the docs in sync.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "field", content = "value", rename_all = "snake_case")]
+#[serde(tag = "field", content = "value", rename_all = "camelCase")]
 pub enum ConfigField {
     /// The saved TCP port. A live change needs a restart.
     Port(u16),
@@ -47,9 +48,9 @@ impl ConfigField {
         match self {
             Self::Port(_) => "port",
             Self::Sensitivity(_) => "sensitivity",
-            Self::HostLayout(_) => "host_layout",
+            Self::HostLayout(_) => "hostLayout",
             Self::Autostart(_) => "autostart",
-            Self::StartMinimized(_) => "start_minimized",
+            Self::StartMinimized(_) => "startMinimized",
         }
     }
 
@@ -90,7 +91,7 @@ impl ConfigField {
                         .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') =>
             {
                 Err(SetError::invalid(
-                    "host_layout must be a short lower-case layout name",
+                    "hostLayout must be a short lower-case layout name",
                 ))
             }
             _ => Ok(()),

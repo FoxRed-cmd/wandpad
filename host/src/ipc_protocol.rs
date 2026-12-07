@@ -1,6 +1,6 @@
 //! The wire types of the Host's local JSON-lines channel.
 //!
-//! This module is the contract the CLI and the future WinUI window share. It
+//! This module is the contract the CLI and the WinUI Host window share. It
 //! contains no transport code: `crate::ipc` owns the socket/pipe and
 //! `crate::live` builds the snapshot and deltas from the core.
 //!
@@ -436,13 +436,13 @@ pub fn parse_config_field(field: &str, value: Value) -> Result<ConfigField, Prot
         "sensitivity" => serde_json::from_value(value)
             .map(ConfigField::Sensitivity)
             .map_err(|_| invalid()),
-        "host_layout" => serde_json::from_value(value)
+        "hostLayout" => serde_json::from_value(value)
             .map(ConfigField::HostLayout)
             .map_err(|_| invalid()),
         "autostart" => serde_json::from_value(value)
             .map(ConfigField::Autostart)
             .map_err(|_| invalid()),
-        "start_minimized" => serde_json::from_value(value)
+        "startMinimized" => serde_json::from_value(value)
             .map(ConfigField::StartMinimized)
             .map_err(|_| invalid()),
         _ => Err(ProtocolError::new(
@@ -484,6 +484,9 @@ pub enum ErrorCode {
     PairingNotFound,
     /// The takeover request is no longer waiting (stale, decided or expired).
     TakeoverNotWaiting,
+    /// The Host core is stopping; the feed is over and the window should close
+    /// or offer to start the Host again.
+    HostStopping,
 }
 
 /// One message from the Host.
@@ -1160,19 +1163,58 @@ mod tests {
     }
 
     #[test]
-    fn set_parses_every_field_and_refuses_unknown_ones() {
+    fn set_parses_every_field_in_camel_case_and_refuses_unknown_ones() {
         assert_eq!(
             parse_config_field("port", serde_json::json!(18000)).expect("port"),
             ConfigField::Port(18000)
         );
         assert_eq!(
-            parse_config_field("start_minimized", serde_json::json!(true)).expect("minimized"),
+            parse_config_field("hostLayout", serde_json::json!("ru")).expect("layout"),
+            ConfigField::HostLayout("ru".to_owned())
+        );
+        assert_eq!(
+            parse_config_field("startMinimized", serde_json::json!(true)).expect("minimized"),
             ConfigField::StartMinimized(true)
         );
         let error = parse_config_field("bogus", serde_json::json!(1)).expect_err("unknown");
         assert_eq!(error.code, ErrorCode::UnknownField);
         let error = parse_config_field("port", serde_json::json!("high")).expect_err("invalid");
         assert_eq!(error.code, ErrorCode::InvalidValue);
+        for legacy in ["host_layout", "start_minimized"] {
+            let error = parse_config_field(legacy, serde_json::json!(true)).expect_err("legacy");
+            assert_eq!(error.code, ErrorCode::UnknownField, "{legacy}");
+        }
+    }
+
+    #[test]
+    fn every_config_field_name_matches_its_wire_spelling() {
+        let fields = [
+            ConfigField::Port(18000),
+            ConfigField::Sensitivity(1.5),
+            ConfigField::HostLayout("us".to_owned()),
+            ConfigField::Autostart(true),
+            ConfigField::StartMinimized(true),
+        ];
+        for field in fields {
+            let json = serde_json::to_value(&field).expect("serialise a setting");
+            assert_eq!(
+                json.get("field").and_then(Value::as_str),
+                Some(field.name()),
+                "{field:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn error_codes_stay_snake_case_on_the_wire() {
+        assert_eq!(
+            serde_json::to_value(ErrorCode::HostStopping).expect("serialise"),
+            serde_json::json!("host_stopping")
+        );
+        assert_eq!(
+            serde_json::to_value(ErrorCode::PairingNotWaiting).expect("serialise"),
+            serde_json::json!("pairing_not_waiting")
+        );
     }
 
     #[test]
