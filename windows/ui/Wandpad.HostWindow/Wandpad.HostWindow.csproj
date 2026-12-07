@@ -1,0 +1,55 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows10.0.26100.0</TargetFramework>
+    <TargetPlatformMinVersion>10.0.17763.0</TargetPlatformMinVersion>
+    <RootNamespace>Wandpad.HostWindow</RootNamespace>
+    <AssemblyName>Wandpad.HostWindow</AssemblyName>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>..\..\..\packaging\windows\wandpad.ico</ApplicationIcon>
+
+    <!-- WinUI 3 desktop app, unpackaged and self-contained (ADR-0007). -->
+    <UseWinUI>true</UseWinUI>
+    <WindowsPackageType>None</WindowsPackageType>
+    <!-- The MSIX build tooling is what generates/copies the app PRI and XBF
+         files into a publish folder. It does not add package identity while
+         WindowsPackageType is None, and no AppxManifest is produced. -->
+    <EnableMsixTooling>true</EnableMsixTooling>
+    <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
+    <SelfContained>true</SelfContained>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <Platforms>x64</Platforms>
+    <PlatformTarget>x64</PlatformTarget>
+
+    <!-- XAML and WinUI are unsafe to trim; no Native AOT in this cycle. -->
+    <PublishTrimmed>false</PublishTrimmed>
+    <PublishSingleFile>false</PublishSingleFile>
+    <PublishReadyToRun>true</PublishReadyToRun>
+    <PublishReadyToRunComposite>false</PublishReadyToRunComposite>
+
+    <!-- Only English ships (ADR-0007). This filters .NET satellite assemblies;
+         the Windows App SDK copies its own locale folders regardless (see the
+         size note in windows/ui/README.md). -->
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Content Include="..\..\..\packaging\windows\wandpad.ico" Link="Assets\AppIcon.ico"
+             CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Manifest Include="$(ApplicationManifest)" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Modular Windows App SDK references: WinUI plus the self-contained
+         runtime payload. Avoids the metapackage's AI/ML/Search/Widgets
+         dependencies, which a Host window does not use and which would bloat
+         the installer. Versions must stay in step. -->
+    <PackageReference Include="Microsoft.WindowsAppSDK.WinUI" Version="2.7.0" />
+    <PackageReference Include="Microsoft.WindowsAppSDK.Runtime" Version="2.7.0" />
+    <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.26100.9457" />
+  </ItemGroup>
+</Project>
