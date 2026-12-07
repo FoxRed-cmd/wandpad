@@ -11,9 +11,9 @@ import kotlin.math.roundToInt
  * slower and higher reaches the far edge sooner. It is stored globally until
  * #9 owns per-Host settings.
  *
- * [invertScroll] flips the two-finger drag direction (and its glide) without
- * touching the pinch, so a user who expects the opposite sense of "follow the
- * finger" can have it while zoom stays natural.
+ * [invertScroll] flips both axes of the two-finger drag (and the glide that
+ * follows) without touching the pinch, so a user who expects the opposite
+ * sense of "follow the finger" can have it while zoom stays natural.
  */
 data class PadPreferences(
     val sensitivity: Float = DEFAULT_SENSITIVITY,

@@ -1518,49 +1518,51 @@ private fun PadToggles(
     onPreferencesChange: (PadPreferences) -> Unit,
 ) {
     Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-        PadToggle(
+        PadPreferenceToggle(
             icon = Icons.Filled.Vibration,
             checked = preferences.hapticsEnabled,
-            label = stringResource(
-                if (preferences.hapticsEnabled) {
-                    R.string.pad_haptics_on
-                } else {
-                    R.string.pad_haptics_off
-                },
-            ),
+            onLabel = R.string.pad_haptics_on,
+            offLabel = R.string.pad_haptics_off,
             onCheckedChange = { enabled ->
                 onPreferencesChange(preferences.copy(hapticsEnabled = enabled))
             },
         )
-        PadToggle(
+        PadPreferenceToggle(
             icon = Icons.Filled.Swipe,
             checked = preferences.inertiaEnabled,
-            label = stringResource(
-                if (preferences.inertiaEnabled) {
-                    R.string.pad_inertia_on
-                } else {
-                    R.string.pad_inertia_off
-                },
-            ),
+            onLabel = R.string.pad_inertia_on,
+            offLabel = R.string.pad_inertia_off,
             onCheckedChange = { enabled ->
                 onPreferencesChange(preferences.copy(inertiaEnabled = enabled))
             },
         )
-        PadToggle(
+        PadPreferenceToggle(
             icon = Icons.Filled.SwapVert,
             checked = preferences.invertScroll,
-            label = stringResource(
-                if (preferences.invertScroll) {
-                    R.string.pad_scroll_invert_on
-                } else {
-                    R.string.pad_scroll_invert_off
-                },
-            ),
+            onLabel = R.string.pad_scroll_invert_on,
+            offLabel = R.string.pad_scroll_invert_off,
             onCheckedChange = { enabled ->
                 onPreferencesChange(preferences.copy(invertScroll = enabled))
             },
         )
     }
+}
+
+/** A [PadToggle] whose accessibility label names its own on/off state. */
+@Composable
+private fun PadPreferenceToggle(
+    icon: ImageVector,
+    checked: Boolean,
+    @StringRes onLabel: Int,
+    @StringRes offLabel: Int,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    PadToggle(
+        icon = icon,
+        checked = checked,
+        label = stringResource(if (checked) onLabel else offLabel),
+        onCheckedChange = onCheckedChange,
+    )
 }
 
 /** A 40 dp icon toggle that is filled while on and bare while off. */

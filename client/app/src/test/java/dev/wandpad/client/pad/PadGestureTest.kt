@@ -134,8 +134,7 @@ class PadGestureTest {
 
     @Test
     fun anInvertedPadScrollsAgainstTheFinger() {
-        val pad = PadGesture(inertiaEnabled = false)
-        pad.invertScroll = true
+        val pad = PadGesture(inertiaEnabled = false, invertScroll = true)
 
         pad.downOne(0)
         pad.secondFinger(5)
@@ -149,8 +148,7 @@ class PadGestureTest {
 
     @Test
     fun theInversionDoesNotFlipAPinch() {
-        val pad = PadGesture()
-        pad.invertScroll = true
+        val pad = PadGesture(invertScroll = true)
 
         pad.downOne(0)
         pad.secondFinger(5)
@@ -163,8 +161,7 @@ class PadGestureTest {
 
     @Test
     fun anInvertedPadGlidesAgainstTheFinger() {
-        val pad = PadGesture()
-        pad.invertScroll = true
+        val pad = PadGesture(invertScroll = true)
 
         pad.downOne(0)
         pad.secondFinger(5)

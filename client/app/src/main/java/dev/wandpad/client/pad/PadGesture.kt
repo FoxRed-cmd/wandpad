@@ -36,6 +36,7 @@ class PadGesture(
     private val thresholds: PadThresholds = PadThresholds(),
     density: Float = 1f,
     inertiaEnabled: Boolean = true,
+    invertScroll: Boolean = false,
     pinchEnabled: Boolean = true,
     sensitivity: Float = thresholds.sensitivity,
 ) {
@@ -65,7 +66,7 @@ class PadGesture(
      * The setting flips both drag axes and the glide that follows, but never
      * the pinch: spreading fingers must still zoom in.
      */
-    var invertScroll: Boolean = false
+    var invertScroll: Boolean = invertScroll
 
     /**
      * Whether the Host reports keyboard capability, i.e. a real Ctrl key.
@@ -404,9 +405,7 @@ class PadGesture(
         if (mode != Mode.Inertia) {
             return PadOutput()
         }
-        val commands = inertia.tick(timeMs).map { command ->
-            if (invertScroll) command.copy(dx = -command.dx, dy = -command.dy) else command
-        }
+        val commands = inertia.tick(timeMs)
         if (!inertia.active) {
             mode = Mode.Idle
         }
@@ -619,8 +618,8 @@ class PadGesture(
                 scrollVelocityX = pendingX / dt
                 scrollVelocityY = pendingY / dt
                 commands += scrollCommand(
-                    pendingX / thresholds.notchDp,
-                    pendingY / thresholds.notchDp,
+                    dx = pendingX / thresholds.notchDp,
+                    dy = pendingY / thresholds.notchDp,
                 )
                 pendingX = 0f
                 pendingY = 0f
@@ -636,8 +635,8 @@ class PadGesture(
             scrollVelocityX = dx / dt
             scrollVelocityY = dy / dt
             commands += scrollCommand(
-                dx / thresholds.notchDp,
-                dy / thresholds.notchDp,
+                dx = dx / thresholds.notchDp,
+                dy = dy / thresholds.notchDp,
             )
             return
         }
@@ -681,19 +680,26 @@ class PadGesture(
     /**
      * One drag-scroll Command, flipped when [invertScroll] is on.
      *
-     * Only the two-finger drag and its glide go through here; a pinch builds
-     * its own Command so zooming never depends on the scroll direction.
+     * A pinch builds its own Command so zooming never depends on the scroll
+     * direction; the inertial glide reads the same setting when it starts.
      */
     private fun scrollCommand(
         dx: Float,
         dy: Float,
         finish: Boolean = false,
     ): PadCommand.Scroll {
-        val sign = if (invertScroll) -1f else 1f
+        val sign = scrollSign()
         return PadCommand.Scroll(dx * sign, dy * sign, finish)
     }
 
-    private fun endScroll(timeMs: Long, final: Boolean, commands: MutableList<PadCommand>) {
+    /** The direction multiplier of the current scroll setting. */
+    private fun scrollSign(): Float = if (invertScroll) -1f else 1f
+
+    private fun endScroll(
+        timeMs: Long,
+        final: Boolean,
+        commands: MutableList<PadCommand>,
+    ) {
         val speed = hypot(scrollVelocityX.toDouble(), scrollVelocityY.toDouble()).toFloat()
         if (
             inertiaEnabled &&
@@ -701,7 +707,10 @@ class PadGesture(
             scrollTravelDp >= thresholds.inertia.minTravelDp
         ) {
             mode = Mode.Inertia
-            inertia.start(scrollVelocityX, scrollVelocityY, timeMs)
+            // The glide decays in the direction the drag scrolled, so the
+            // flipped sense is baked into the velocity it starts with.
+            val sign = scrollSign()
+            inertia.start(scrollVelocityX * sign, scrollVelocityY * sign, timeMs)
             return
         }
         commands += scrollCommand(0f, 0f, finish = true)
