@@ -14,6 +14,8 @@ internal sealed class DispatcherSink(
     StatusViewModel status,
     SettingsViewModel settings,
     PairingViewModel pairings,
+    TakeoverViewModel takeovers,
+    ClientsViewModel clients,
     DialogCoordinator dialogs,
     DispatcherQueue dispatcher) : IHostStateSink, IHostMessageSink
 {
@@ -23,6 +25,8 @@ internal sealed class DispatcherSink(
             status.ApplyState(state);
             settings.ApplyState(state);
             pairings.ApplyState(state);
+            takeovers.ApplyState(state);
+            clients.ApplyState(state);
             dialogs.ApplyState(state);
         });
 

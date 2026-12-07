@@ -81,6 +81,11 @@ public sealed class DialogQueueTests
         var state = new HostState();
         Assert.True(state.Apply(
             HostMessageParser.Parse(Fixtures.Read("snapshot.json"))));
+        // The shared snapshot carries both consent requests; these tests are
+        // about one lane each, so clear the other one first.
+        Assert.True(state.Apply(
+            HostMessageParser.Parse(
+                """{"proto":1,"kind":"takeover_pending_changed","revision":17,"pending":null}""")));
         if (id is null)
         {
             Assert.True(state.Apply(
@@ -142,5 +147,93 @@ public sealed class DialogQueueTests
         Assert.Equal(DialogKind.PairingConsent, coordinator.Queue.Dequeue()!.Kind);
         coordinator.Queue.Complete("pairing:request-1");
         Assert.Equal(DialogKind.About, coordinator.Queue.Dequeue()!.Kind);
+    }
+
+    private static HostState StateWithTakeover(string? id)
+    {
+        var state = new HostState();
+        Assert.True(state.Apply(
+            HostMessageParser.Parse(Fixtures.Read("snapshot.json"))));
+        Assert.True(state.Apply(
+            HostMessageParser.Parse(
+                """{"proto":1,"kind":"pairing_pending_changed","revision":18,"pending":null}""")));
+        if (id is null)
+        {
+            Assert.True(state.Apply(
+                HostMessageParser.Parse(
+                    """{"proto":1,"kind":"takeover_pending_changed","revision":21,"pending":null}""")));
+        }
+        return state;
+    }
+
+    [Fact]
+    public void A_takeover_request_is_queued_from_core_state_not_from_a_page()
+    {
+        var coordinator = new DialogCoordinator();
+
+        coordinator.ApplyState(StateWithTakeover("takeover-1"));
+
+        var request = coordinator.Queue.Dequeue();
+        Assert.NotNull(request);
+        Assert.Equal(DialogKind.TakeoverConsent, request!.Kind);
+        Assert.Equal("Phone B", request.Takeover!.Requester);
+        Assert.Equal("Phone A", request.Takeover.ActiveClient);
+    }
+
+    [Fact]
+    public void Repeating_a_takeover_state_does_not_open_a_second_dialog()
+    {
+        var coordinator = new DialogCoordinator();
+        var state = StateWithTakeover("takeover-1");
+
+        coordinator.ApplyState(state);
+        coordinator.ApplyState(state);
+        coordinator.ApplyState(state.Clone());
+
+        Assert.Single(coordinator.Queue.Pending);
+    }
+
+    [Fact]
+    public void A_takeover_that_clears_is_removed_from_the_lane()
+    {
+        var coordinator = new DialogCoordinator();
+        coordinator.ApplyState(StateWithTakeover("takeover-1"));
+        coordinator.Queue.Dequeue();
+
+        coordinator.ApplyState(StateWithTakeover(null));
+
+        Assert.Null(coordinator.Queue.Current);
+        Assert.Empty(coordinator.Queue.Pending);
+    }
+
+    [Fact]
+    public void A_takeover_arriving_behind_another_dialog_waits_and_is_not_lost()
+    {
+        var coordinator = new DialogCoordinator();
+        // The snapshot already carries both requests. They enter the one lane
+        // in order: pairing first, takeover queued behind it, never stacked.
+        coordinator.ApplyState(SnapshotState());
+
+        Assert.Equal(DialogKind.PairingConsent, coordinator.Queue.Dequeue()!.Kind);
+        Assert.Single(coordinator.Queue.Pending);
+        Assert.Equal("takeover:takeover-1", coordinator.Queue.Pending[0].Key);
+
+        coordinator.Queue.Complete("pairing:request-1");
+        Assert.Equal(DialogKind.TakeoverConsent, coordinator.Queue.Dequeue()!.Kind);
+
+        // Losing the underlying request drops it rather than showing stale text.
+        var cleared = SnapshotState();
+        Assert.True(cleared.Apply(HostMessageParser.Parse(
+            """{"proto":1,"kind":"takeover_pending_changed","revision":22,"pending":null}""")));
+        coordinator.ApplyState(cleared);
+        Assert.Null(coordinator.Queue.Current);
+    }
+
+    private static HostState SnapshotState()
+    {
+        var state = new HostState();
+        Assert.True(state.Apply(
+            HostMessageParser.Parse(Fixtures.Read("snapshot.json"))));
+        return state;
     }
 }

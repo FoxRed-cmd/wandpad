@@ -347,6 +347,70 @@ public sealed class HostBridgeTests
         Assert.True((await cancel).Ok);
     }
 
+    [Fact]
+    public async Task Takeover_allow_and_deny_and_revoke_are_protocol_lines()
+    {
+        await using var harness = BridgeHarness.Start();
+        await harness.ConnectAndSnapshotAsync();
+
+        var allow = harness.Bridge.AllowTakeoverAsync("takeover-1");
+        await Wait.UntilAsync(() => harness.Transport.Written.Any(
+            line => KindOf(line) == "takeover_allow"));
+        var allowLine = harness.Transport.Written.First(line => KindOf(line) == "takeover_allow");
+        Assert.Contains("\"id\":\"takeover-1\"", allowLine);
+        harness.Transport.Push("""{"proto":1,"kind":"reply","text":"takeover allowed"}""");
+        Assert.True((await allow).Ok);
+
+        var deny = harness.Bridge.DenyTakeoverAsync("takeover-1", "not now");
+        await Wait.UntilAsync(() => harness.Transport.Written.Any(
+            line => KindOf(line) == "takeover_deny"));
+        var denyLine = harness.Transport.Written.First(line => KindOf(line) == "takeover_deny");
+        Assert.Contains("\"id\":\"takeover-1\"", denyLine);
+        Assert.Contains("\"reason\":\"not now\"", denyLine);
+        harness.Transport.Push("""{"proto":1,"kind":"reply","text":"takeover denied"}""");
+        Assert.True((await deny).Ok);
+
+        var revoke = harness.Bridge.RevokePairingAsync("pair-1");
+        await Wait.UntilAsync(() => harness.Transport.Written.Any(
+            line => KindOf(line) == "pairing_revoke"));
+        var revokeLine = harness.Transport.Written.First(line => KindOf(line) == "pairing_revoke");
+        Assert.Contains("\"id\":\"pair-1\"", revokeLine);
+        harness.Transport.Push("""{"proto":1,"kind":"reply","text":"pairing revoked"}""");
+        Assert.True((await revoke).Ok);
+    }
+
+    [Fact]
+    public async Task A_stale_takeover_or_revoke_is_a_result_and_keeps_the_connection()
+    {
+        await using var harness = BridgeHarness.Start();
+        await harness.ConnectAndSnapshotAsync();
+
+        var allow = harness.Bridge.AllowTakeoverAsync("gone");
+        await Wait.UntilAsync(() => harness.Transport.Written.Any(
+            line => KindOf(line) == "takeover_allow"));
+        harness.Transport.Push(
+            """
+            {"proto":1,"kind":"error","code":"takeover_not_waiting",
+             "message":"the takeover request is no longer waiting"}
+            """);
+        var allowResult = await allow;
+        Assert.False(allowResult.Ok);
+        Assert.Equal("takeover_not_waiting", allowResult.Code);
+
+        var revoke = harness.Bridge.RevokePairingAsync("gone");
+        await Wait.UntilAsync(() => harness.Transport.Written.Any(
+            line => KindOf(line) == "pairing_revoke"));
+        harness.Transport.Push(
+            """
+            {"proto":1,"kind":"error","code":"pairing_not_found",
+             "message":"that Pairing is no longer saved"}
+            """);
+        var revokeResult = await revoke;
+        Assert.False(revokeResult.Ok);
+        Assert.Equal("pairing_not_found", revokeResult.Code);
+        Assert.True(harness.Status.IsConnected, "a refusal is not a protocol failure");
+    }
+
     private static string KindOf(string line)
     {
         using var document = System.Text.Json.JsonDocument.Parse(line);

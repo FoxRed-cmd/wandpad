@@ -355,6 +355,9 @@ public static class ClientMessageParser
         "pairing_cancel",
         "pairing_approve",
         "pairing_deny",
+        "pairing_revoke",
+        "takeover_allow",
+        "takeover_deny",
     ];
 
     /// <summary>Parse one client line, refusing an unknown kind.</summary>
@@ -377,7 +380,9 @@ public static class ClientMessageParser
         {
             throw new FormatException("a set needs a field and a value");
         }
-        if ((kind is "pairing_approve" or "pairing_deny") && id is null)
+        if ((kind is "pairing_approve" or "pairing_deny"
+            or "pairing_revoke" or "takeover_allow" or "takeover_deny")
+            && id is null)
         {
             throw new FormatException($"{kind} needs an id");
         }
@@ -420,6 +425,24 @@ public static class ClientMessages
     public static string PairingDeny(string id, string? reason) =>
         JsonSerializer.Serialize(
             new DenyLine(ProtocolVersion.Current, "pairing_deny", id, reason),
+            Options);
+
+    /// <summary>Remove one saved Pairing and close its live Session.</summary>
+    public static string PairingRevoke(string id) =>
+        JsonSerializer.Serialize(
+            new IdLine(ProtocolVersion.Current, "pairing_revoke", id),
+            Options);
+
+    /// <summary>Allow one pending takeover request.</summary>
+    public static string TakeoverAllow(string id) =>
+        JsonSerializer.Serialize(
+            new IdLine(ProtocolVersion.Current, "takeover_allow", id),
+            Options);
+
+    /// <summary>Deny one pending takeover request with an English reason.</summary>
+    public static string TakeoverDeny(string id, string? reason) =>
+        JsonSerializer.Serialize(
+            new DenyLine(ProtocolVersion.Current, "takeover_deny", id, reason),
             Options);
 
     /// <summary>Report whether the window is shown and not minimized.</summary>

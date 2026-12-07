@@ -33,7 +33,13 @@ public partial class App : Application
     /// <summary>The Pair page projection: offer, countdown, pending request and decisions.</summary>
     public PairingViewModel Pairings { get; } = new();
 
-    /// <summary>The shell's one dialog lane, shared with Takeover in the next ticket.</summary>
+    /// <summary>The takeover consent projection, shared with the shell's dialog lane.</summary>
+    public TakeoverViewModel Takeovers { get; } = new();
+
+    /// <summary>The Clients page projection: saved Pairings and revoke confirmation.</summary>
+    public ClientsViewModel Clients { get; } = new();
+
+    /// <summary>The shell's one dialog lane, shared by pairing, takeover and About.</summary>
     public DialogCoordinator Dialogs { get; } = new();
 
     /// <summary>The startup state machine that connects or starts the core.</summary>
@@ -57,6 +63,8 @@ public partial class App : Application
             Status,
             Settings,
             Pairings,
+            Takeovers,
+            Clients,
             Dialogs,
             window.DispatcherQueue);
         Startup = new HostStartup(
@@ -68,9 +76,11 @@ public partial class App : Application
                     stateSink,
                     window,
                     sink);
-                // Every reconnect gets a fresh bridge; pairing commands must
-                // follow it rather than keep a dead one.
+                // Every reconnect gets a fresh bridge; commands must follow it
+                // rather than keep a dead one.
                 Pairings.Commands = bridge;
+                Takeovers.Commands = bridge;
+                Clients.Commands = bridge;
                 return bridge;
             },
             CoreLauncher.ForWindow(),
@@ -80,7 +90,16 @@ public partial class App : Application
         _ = RunStartupAsync(Startup, _lifetime.Token);
         window.Closed += (_, _) => _lifetime.Cancel();
 
-        window.Activate();
+        var arguments = Environment.GetCommandLineArgs();
+        if (WindowFocusArgument.ShouldFocus(arguments))
+        {
+            window.Activate();
+        }
+        else
+        {
+            // A takeover raise: show the window without taking focus.
+            window.RaiseWithoutFocus();
+        }
         window.ReportVisibility();
     }
 

@@ -377,8 +377,18 @@ public sealed class ResourceKeysTests
     }
 }
 
-public sealed class HostPipeNameTests
+public sealed class WindowFocusArgumentTests
 {
+    [Fact]
+    public void A_launch_is_focused_unless_the_core_asks_for_a_no_focus_raise()
+    {
+        Assert.True(WindowFocusArgument.ShouldFocus(["Wandpad.HostWindow.exe", "--page", "status"]));
+        Assert.False(WindowFocusArgument.ShouldFocus(
+            ["Wandpad.HostWindow.exe", "--page", "status", "--no-focus"]));
+    }
+}
+
+public sealed class HostPipeNameTests{
     [Theory]
     [InlineData("Kirill", "kirill")]
     [InlineData("Kirill.Blinov", "kirill_blinov")]

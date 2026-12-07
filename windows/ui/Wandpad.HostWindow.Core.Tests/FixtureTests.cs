@@ -125,6 +125,19 @@ public sealed class FixtureTests
         Assert.Equal("pairing_deny", deny.Kind);
         Assert.Equal("request-1", deny.Id);
         Assert.Equal("denied_by_user", deny.Reason);
+
+        var revoke = ClientMessageParser.Parse(Fixtures.Read("pairing_revoke.json"));
+        Assert.Equal("pairing_revoke", revoke.Kind);
+        Assert.Equal("pair-1", revoke.Id);
+
+        var allow = ClientMessageParser.Parse(Fixtures.Read("takeover_allow.json"));
+        Assert.Equal("takeover_allow", allow.Kind);
+        Assert.Equal("takeover-1", allow.Id);
+
+        var takeoverDeny = ClientMessageParser.Parse(Fixtures.Read("takeover_deny.json"));
+        Assert.Equal("takeover_deny", takeoverDeny.Kind);
+        Assert.Equal("takeover-1", takeoverDeny.Id);
+        Assert.Equal("not now", takeoverDeny.Reason);
     }
 
     [Fact]

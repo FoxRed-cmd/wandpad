@@ -347,8 +347,90 @@
   <data name="ClientsTitle.Text" xml:space="preserve">
     <value>Clients</value>
   </data>
-  <data name="ClientsBody.Text" xml:space="preserve">
-    <value>The list of trusted phones is not in this window yet. The Host keeps every pairing; this page will list and revoke them in a later update.</value>
+  <data name="ClientsSubtitle.Text" xml:space="preserve">
+    <value>Every phone this Host trusts. The list follows the Host's live Session state.</value>
+  </data>
+  <data name="ClientsEmpty" xml:space="preserve">
+    <value>No phones are paired yet. Pair one from the Pair page.</value>
+  </data>
+  <data name="ClientsFooter.Text" xml:space="preserve">
+    <value>Disconnect in the footer ends the live Session immediately. Revoke removes the trust relationship and asks again first.</value>
+  </data>
+  <data name="ClientsErrorBar.Title" xml:space="preserve">
+    <value>Could not revoke the phone</value>
+  </data>
+  <data name="ClientsProblemTitle" xml:space="preserve">
+    <value>Client problem</value>
+  </data>
+  <data name="ClientsCapabilities" xml:space="preserve">
+    <value>Capabilities: {0}</value>
+  </data>
+  <data name="ClientsNoCapabilities" xml:space="preserve">
+    <value>none</value>
+  </data>
+  <data name="ClientsCapabilitySeparator" xml:space="preserve">
+    <value>, </value>
+  </data>
+  <data name="ClientsConnected" xml:space="preserve">
+    <value>Connected now</value>
+  </data>
+  <data name="ClientsNotConnected" xml:space="preserve">
+    <value>Not connected</value>
+  </data>
+  <data name="ClientsRevoke" xml:space="preserve">
+    <value>Revoke</value>
+  </data>
+  <data name="ClientsRevokeTitle" xml:space="preserve">
+    <value>Revoke “{0}”?</value>
+  </data>
+  <data name="ClientsRevokeBody" xml:space="preserve">
+    <value>“{0}” will lose access and must pair again with a new code before it can connect.</value>
+  </data>
+  <data name="ClientsRevokeConnected" xml:space="preserve">
+    <value>Its live Session will end now.</value>
+  </data>
+  <data name="ClientsRevokeConfirm" xml:space="preserve">
+    <value>Revoke</value>
+  </data>
+  <data name="ClientsRevokeCancel" xml:space="preserve">
+    <value>Cancel</value>
+  </data>
+  <data name="CapabilityMouse" xml:space="preserve">
+    <value>pointer</value>
+  </data>
+  <data name="CapabilityKeyboard" xml:space="preserve">
+    <value>keyboard</value>
+  </data>
+  <data name="CapabilityMedia" xml:space="preserve">
+    <value>media</value>
+  </data>
+  <data name="NoticePairingNotFound" xml:space="preserve">
+    <value>That phone is no longer paired. The list has already been updated.</value>
+  </data>
+
+  <data name="TakeoverConsentTitle" xml:space="preserve">
+    <value>Takeover request</value>
+  </data>
+  <data name="TakeoverConsentBody" xml:space="preserve">
+    <value>“{0}” wants to take over this Host from “{1}”.</value>
+  </data>
+  <data name="TakeoverConsentRemote" xml:space="preserve">
+    <value>Request from {0}</value>
+  </data>
+  <data name="TakeoverConsentHint" xml:space="preserve">
+    <value>Allow ends the current Session with a stated reason and admits the requester. Deny leaves the current Session untouched and tells the phone why.</value>
+  </data>
+  <data name="TakeoverAllow" xml:space="preserve">
+    <value>Allow takeover</value>
+  </data>
+  <data name="TakeoverDeny" xml:space="preserve">
+    <value>Deny</value>
+  </data>
+  <data name="TakeoverProblemTitle" xml:space="preserve">
+    <value>Takeover problem</value>
+  </data>
+  <data name="NoticeTakeoverNotWaiting" xml:space="preserve">
+    <value>That takeover request is no longer waiting. It may have expired or been answered already.</value>
   </data>
 
   <data name="SettingsTitle.Text" xml:space="preserve">
