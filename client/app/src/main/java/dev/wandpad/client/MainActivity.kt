@@ -316,9 +316,9 @@ private fun SessionBottomBar(
     onModeChange: (SessionMode) -> Unit,
     compact: Boolean = false,
 ) {
-    val barHeight = if (compact) 52.dp else 64.dp
+    val barHeight = if (compact) 50.dp else 60.dp
     val sidePadding = if (compact) 12.dp else 16.dp
-    val verticalPadding = if (compact) 6.dp else 8.dp
+    val verticalPadding = if (compact) 4.dp else 6.dp
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainer,
         tonalElevation = 3.dp,
@@ -372,32 +372,37 @@ private fun SessionBarItem(
     } else {
         MaterialTheme.colorScheme.onSurfaceVariant
     }
-    val itemHeight = if (compact) 40.dp else 48.dp
-    Row(
+    val itemHeight = if (compact) 42.dp else 48.dp
+    val pillHeight = if (compact) 24.dp else 28.dp
+    val pillWidth = if (compact) 40.dp else 44.dp
+    Column(
         modifier = modifier
             .height(itemHeight)
-            .clip(RoundedCornerShape(itemHeight / 2))
-            .background(container)
             .selectable(selected = selected, onClick = onClick, role = Role.Tab)
-            .padding(horizontal = if (compact) 10.dp else 12.dp),
-        horizontalArrangement = Arrangement.Center,
-        verticalAlignment = Alignment.CenterVertically,
+            .padding(vertical = 2.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = content,
-            modifier = Modifier.size(if (compact) 20.dp else 22.dp),
-        )
-        Spacer(Modifier.width(if (compact) 6.dp else 8.dp))
+        Box(
+            modifier = Modifier
+                .width(pillWidth)
+                .height(pillHeight)
+                .clip(RoundedCornerShape(pillHeight / 2))
+                .background(container),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = content,
+                modifier = Modifier.size(if (compact) 19.dp else 22.dp),
+            )
+        }
+        Spacer(Modifier.height(1.dp))
         Text(
             text = label,
             color = content,
-            style = if (compact) {
-                MaterialTheme.typography.labelMedium
-            } else {
-                MaterialTheme.typography.labelLarge
-            },
+            style = MaterialTheme.typography.labelSmall,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
             maxLines = 1,
         )
