@@ -2,17 +2,22 @@
 
 Wandpad ships on Windows 10 and 11 as a per-user NSIS installer. It does not
 need administrator rights, a development toolchain, or a system-wide service:
-the Host runs in the user's session and listens on the LAN.
+the Host runs in the user's session and listens on the LAN. On Windows the Host
+is up to two processes: the headless **Host core** (`wandpad.exe`) owns the
+listener, the tray, the Pairings and the live Session, and the optional
+**Host window**
+(`window\Wandpad.HostWindow.exe`, WinUI 3) projects core state and asks the two
+consent questions. Both run as the same user. Closing the window leaves the
+core, the tray and the Session running; Quit stops the core (ADR-0006,
+ADR-0007).
 
 ## Verification status
 
-The installer script, the Host build, the self-contained window publish and the
-artifact upload are checked by CI. The manual acceptance criteria on a clean OS
-are still **pending**: no clean Windows 10/11 VM has yet run the installer,
-accepted the firewall prompt, paired a phone and controlled the PC. Treat the
-install, firewall and first-run steps below as the expected behaviour to verify,
-not as test results. A local `makensis` build on Linux is a packaging/toolchain
-smoke test only; it is not Windows evidence.
+Automated evidence covers the Rust core (`cargo fmt`, clippy and tests on Linux
+and Windows), the WinUI window (`dotnet build -warnaserror` and the UI-free
+view-model tests), the self-contained publish and the NSIS installer, including
+a 7-Zip listing of the packaged artifact. Rust CI still needs no UI toolkit,
+and the window tests instantiate no XAML.
 
 Locally (Windows 11 26100, .NET SDK 10.0.100, NSIS 3.11), the #32 checks that
 did run are: `makensis` builds the installer with both components, the archive
@@ -20,9 +25,20 @@ contains `wandpad.exe` and `window\Wandpad.HostWindow.exe`, and a silent
 install / upgrade / uninstall into a temporary `/D` directory kept
 `config.toml`, `pairings.toml` and the certificate unchanged, replaced the
 window payload, removed a file from an older release, and failed with exit code
-2 when a binary was locked. A clean Windows 10 VM, a non-administrator account,
-a network-disabled first launch and the first-run antivirus scan remain manual
-checks.
+2 when a binary was locked. The window's own publish and launch probe checks
+(backdrop, theme, accent, DPI, window title and invoker level) are recorded in
+`windows/ui/README.md`; they ran on this Windows 11 machine, not on a clean VM.
+
+These manual checks are **still pending** and are not evidence: a clean Windows
+10 22H2 VM and a clean Windows 11 VM, a network-disabled first launch, a
+non-administrator account, a real phone pairing and takeover over TLS, the real
+Windows 10 Mica fallback, 150% and 200% scaling, two monitors with different
+scaling, Narrator, and the first-run antivirus scan. Treat the install,
+firewall and first-run steps below as expected behaviour to verify, not as test
+results. A local `makensis` build on Linux is a packaging/toolchain smoke test
+only; it is not Windows evidence. The checklist in
+[the test plan](spec.md#manual-checklist-windows-host-window-and-installer)
+names what to observe on each pending row.
 
 ## Release builds
 
@@ -40,6 +56,50 @@ A tag build has no manual steps: it builds the Rust core (`cargo build
 `/DSRCDIR` and `/DWINDOWDIR`, verifies the artifact
 (`packaging/windows/Test-Packaging.ps1`) and uploads
 `Wandpad-<version>-setup.exe`. CI runs the same jobs on every pull request.
+
+## Build from source
+
+The core is an ordinary Cargo workspace member and needs no .NET SDK, Windows
+App SDK or Visual Studio. On a Windows machine with only
+[rustup](https://rustup.rs) installed:
+
+```powershell
+cargo build --release -p wandpad
+cargo test --workspace
+cargo run -p wandpad -- --version
+```
+
+That produces `target\release\wandpad.exe` (or the debug build under
+`target\debug\`) with the tray, the listener and the CLI. On Windows the core
+opens no window of its own, so a source build is fully usable for CLI, tray and
+protocol work; on Linux the same crate still carries the interim egui window.
+`cargo test --workspace` must pass without the .NET SDK — the Rust jobs in CI
+run that way.
+
+The Host window is a separate .NET project outside the Cargo workspace. It
+needs the .NET SDK 10 (and NuGet access for the first restore); versions and
+package notes are in `windows/ui/README.md`. Build and test it with:
+
+```powershell
+dotnet build windows/ui/Wandpad.HostWindow/Wandpad.HostWindow.csproj -warnaserror
+dotnet test windows/ui/Wandpad.HostWindow.Core.Tests/Wandpad.HostWindow.Core.Tests.csproj -warnaserror
+```
+
+To use that window with a source core, publish it and run the published
+folder. `publish.ps1` checks the artifact; `run-published.ps1` starts the
+window, which starts the sibling core itself when none is running:
+
+```powershell
+pwsh -File windows/ui/scripts/publish.ps1
+pwsh -File windows/ui/scripts/run-published.ps1
+```
+
+The publish lands in `windows/ui/artifacts/publish/win-x64`. Copy it beside a
+release `wandpad.exe` as a flat folder (a development layout) or leave it in
+the installer's `window\` subfolder; both are resolved (see [Install](#install)
+and [Host window checks](#host-window-winui-3-checks)). Building the installer
+itself is the `makensis` sequence in
+[Installer size and packaging checks](#installer-size-and-packaging-checks).
 
 ## Install
 
@@ -62,11 +122,16 @@ The installer is per-user:
 
 The window is a self-contained WinUI 3 publish: its own `Wandpad.HostWindow.exe`,
 the .NET runtime and the Windows App SDK all live in `window\`, so there is no
-prerequisite and no download at install time. `wandpad.exe` finds it there
-(and still prefers a flat `Wandpad.HostWindow.exe` beside the core, which is
-what a development publish uses); a window started on its own walks up one
-directory to find the core. The two executables are never mixed into the
-install root, so uninstall can remove exactly the payload folder.
+prerequisite and no download at install time; the install works with the
+network disabled. The NSIS script requests `asInvoker` (`RequestExecutionLevel
+user`), so the install needs no elevation and no system-wide service.
+`wandpad.exe` finds the window there (and still prefers a flat
+`Wandpad.HostWindow.exe` beside the core, which is what a development publish
+uses); a window started on its own walks up one directory to find the core. The
+two executables are never mixed into the install root, so uninstall can remove
+exactly the payload folder. These are construction facts checked by
+`Test-Packaging.ps1`; the clean-VM, non-administrator and offline runs are
+still [manual checks](spec.md#manual-checklist-windows-host-window-and-installer).
 
 `%LOCALAPPDATA%\Programs` is the conventional per-user program directory: it
 keeps executables under the user profile, separate from the configuration in
@@ -104,9 +169,12 @@ the uninstaller's own exit code (for example in a script).
 A fresh install does not turn on "start minimized", so the first launch
 (including **Start Wandpad now** on the finish page) shows the Host window. The
 core starts the window from the installed `window\` payload; no extra step is
-needed. Click the Wandpad tray icon to hide or show the window. A login launch
-uses `--minimized` and therefore starts in the notification area. Starting
-Wandpad again from the Start Menu also asks the running Host to show its window.
+needed. Closing the window hides only the window: the core keeps listening and
+the tray stays. Use the tray's **Open** item to show and focus it again (a tray
+click opens the menu; it is not a hide/show toggle). A login launch uses
+`--minimized` and therefore starts in the notification area with no window
+process. Starting Wandpad again from the Start Menu also asks the running Host
+to show its window.
 
 Pairing and control on a clean VM are **manual checks, still pending**. The
 expected flow: in the Host window use **Pair** to show the QR and six-digit
@@ -141,10 +209,13 @@ pwsh -File windows/ui/scripts/run-published.ps1
 ```
 
 The window connects to the running Host core over the per-user local channel.
-Start `wandpad.exe` first; if it is not running, the window says **Host not
-running** and offers to close. A release install starts the window from the
-installed payload; `WANDPAD_CORE_EXE` and `WANDPAD_WINDOW_EXE` are test-only
-overrides for pointing the halves at each other during development.
+When no core is running, the window starts the sibling `wandpad.exe` (or the
+core one directory up in the installed layout) with `--minimized --from-window`
+and retries the channel with bounded backoff; if that fails it names the
+expected executable path and offers **Start Host** and **Close**. A release
+install starts the window from the installed payload; `WANDPAD_CORE_EXE` and
+`WANDPAD_WINDOW_EXE` are test-only overrides for pointing the halves at each
+other during development.
 
 Host window checks on a real desktop (tickets #27, #29, #30, #31 and the
 installer ticket #32):
@@ -172,10 +243,14 @@ installer ticket #32):
 - Closing the window (or killing its process) leaves `wandpad.exe`, the tray
   and the phone Session alive. Reopening reconnects.
 
-Still pending a clean VM: the same checks on Windows 10 22H2, at 150% and 200%
-scaling, on two monitors with different scaling, with Narrator, and with a real
-phone Session. `windows/ui/README.md` lists the probe variables and the
-automated artifact checks.
+The list above is local evidence from this Windows 11 machine, not a clean-VM
+result. Still pending: the same checks on Windows 10 22H2 (including the solid
+Mica fallback), at 150% and 200% scaling, on two monitors with different
+scaling, with Narrator and a keyboard-only pass, and with a real phone Session
+in both consent flows. The full checklist, with what to observe on each row, is
+[in the test plan](spec.md#manual-checklist-windows-host-window-and-installer).
+`windows/ui/README.md` lists the probe variables and the automated artifact
+checks.
 
 ## SmartScreen
 
