@@ -32,6 +32,9 @@ public partial class App : Application
     /// <summary>The startup state machine that connects or starts the core.</summary>
     public HostStartup? Startup { get; private set; }
 
+    /// <summary>The bridge of the live connection, for pages that send commands.</summary>
+    public HostBridge? Bridge => Startup?.Bridge;
+
     public Window? MainWindow { get; private set; }
 
     protected override void OnLaunched(LaunchActivatedEventArgs args)
@@ -43,13 +46,14 @@ public partial class App : Application
         // `wandpad pair`, `--page status` from the tray or a normal launch.
         window.NavigateTo(WindowPageArgument.Parse(Environment.GetCommandLineArgs()));
 
-        var sink = new DispatcherSink(Status, window.DispatcherQueue);
+        var sink = new DispatcherSink(Status, Settings, window.DispatcherQueue);
         Startup = new HostStartup(
             sink,
             stateSink => new HostBridge(
                 new NamedPipeTransport(HostPipeName.ForCurrentUser()),
                 stateSink,
-                window),
+                window,
+                sink),
             CoreLauncher.ForWindow(),
             new SystemStartupClock());
 

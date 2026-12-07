@@ -18,22 +18,28 @@ internal static class ResourceText
     public static string GetOr(string? key, string fallback) =>
         string.IsNullOrEmpty(key) ? fallback : Load(key, fallback);
 
+    /// <summary>The resource for a key, or <c>null</c> when this build has none.</summary>
+    public static string? Lookup(string key) => LookupOrNull(key);
+
     /// <summary>
     /// MRT Core throws when a key is absent from the PRI. A missing string is a
     /// display problem, not a reason to lose the window, so the caller's
     /// fallback is used instead.
     /// </summary>
-    private static string Load(string key, string fallback)
+    private static string Load(string key, string fallback) =>
+        LookupOrNull(key) ?? fallback;
+
+    private static string? LookupOrNull(string key)
     {
         try
         {
             var text = Loader.GetString(key);
-            return string.IsNullOrEmpty(text) ? fallback : text;
+            return string.IsNullOrEmpty(text) ? null : text;
         }
         catch (Exception error) when (error is System.Runtime.InteropServices.COMException
                                         or ArgumentException)
         {
-            return fallback;
+            return null;
         }
     }
 

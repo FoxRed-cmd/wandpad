@@ -118,6 +118,9 @@ public sealed partial class StatusPage : Page
             : ResourceText.Get("StatusListenerStopped");
         ListenerDot.Fill = ThemeBrush(
             _status.IsListening ? "SystemFillColorSuccessBrush" : "SystemFillColorCriticalBrush");
+        RestartRequiredText.Visibility = _status.RestartRequired
+            ? Visibility.Visible
+            : Visibility.Collapsed;
     }
 
     private void RenderFingerprint()
@@ -148,14 +151,19 @@ public sealed partial class StatusPage : Page
         var notice = _status.TextNotice;
         FullTextBar.Message = notice is null
             ? FullTextValueText.Text
-            : ResourceText.GetOr(ResourceKeys.Notice(notice.Code), notice.Message);
+            : NoticeFormatter.Format(notice, ResourceText.Lookup);
         FullTextBar.Severity = _status.TextFull
             ? InfoBarSeverity.Informational
             : InfoBarSeverity.Warning;
-        // #31 adds the Restore/Grant action once the contract exposes the
-        // command. Until then the bar only explains the limitation; a button
-        // with nothing behind it would lie.
-        //
+
+        // The action exists only when the core says it can restore. The grant
+        // case (no stored token) has no command here yet, so no dead button.
+        FullTextActionButton.Content = ResourceText.Get("FullTextActionRestore");
+        FullTextActionButton.IsEnabled = _status.ShowTextAction;
+        FullTextActionButton.Visibility = _status.ShowTextAction
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+
         // When the Host is gone, the stale limitation is hidden so the only
         // message is the connection state.
         FullTextBar.IsOpen = _status.IsConnected && _status.HasSnapshot && _status.ShowFullTextNotice;
@@ -169,10 +177,17 @@ public sealed partial class StatusPage : Page
             return;
         }
 
-        ConfigWarningBar.Message = ResourceText.GetOr(
-            ResourceKeys.Notice(warning.Code),
-            warning.Message);
+        ConfigWarningBar.Message = NoticeFormatter.Format(warning, ResourceText.Lookup);
         ConfigWarningBar.IsOpen = _status.IsConnected && _status.HasSnapshot;
+    }
+
+    private async void FullTextAction_Click(object sender, RoutedEventArgs e)
+    {
+        if (!_status.ShowTextAction || ((App)Application.Current).Bridge is not { } bridge)
+        {
+            return;
+        }
+        await bridge.TextOpenAsync();
     }
 
     private void CopyFingerprint_Click(object sender, RoutedEventArgs e)

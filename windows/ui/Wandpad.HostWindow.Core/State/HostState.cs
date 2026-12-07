@@ -102,6 +102,9 @@ public sealed class HostState
 
     public Notice? ConfigError { get; private set; }
 
+    /// <summary>A rejected command, such as an unknown field or invalid value.</summary>
+    public Notice? CommandError { get; private set; }
+
     public string? LastSessionEvent { get; private set; }
 
     public string? LastSessionEventClient { get; private set; }
@@ -213,10 +216,16 @@ public sealed class HostState
 
             case SetAckMessage changed:
                 Config = changed.Config;
+                ConfigError = null;
+                CommandError = null;
                 return true;
 
             case ConfigErrorMessage changed:
                 ConfigError = Notice.Plain(changed.Code, changed.Message);
+                return true;
+
+            case ErrorMessage changed:
+                CommandError = Notice.Plain(changed.Code, changed.Message);
                 return true;
 
             default:
@@ -244,5 +253,7 @@ public sealed class HostState
         Autostart = snapshot.Autostart;
         Config = snapshot.Config;
         ConfigWarning = snapshot.ConfigWarning;
+        ConfigError = null;
+        CommandError = null;
     }
 }

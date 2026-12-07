@@ -331,6 +331,7 @@ public static class ClientMessageParser
         "status",
         "pair",
         "disconnect",
+        "text_open",
         "quit",
         "window_visible",
     ];

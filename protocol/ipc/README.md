@@ -27,6 +27,10 @@ at the root) and it is not an HTTP surface.
 - The core addresses a connected window with `window_show` and
   `window_navigate`. A window that is not connected is started as a sibling
   process instead (see Lifecycle below).
+- `text_open` asks the core to restore the stored full-text grant, or to open a
+  new one when no token is stored. The core owns the portal dialog; the window
+  only sends the command when the snapshot says `canRestore`. The reply is
+  `ok`.
 - Field names are `camelCase`. `kind` values and enum names are `snake_case`.
 
 ## Snapshot

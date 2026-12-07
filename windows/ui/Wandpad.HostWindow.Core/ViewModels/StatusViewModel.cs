@@ -14,6 +14,16 @@ public interface IHostStateSink
 }
 
 /// <summary>
+/// Receives the individual wire messages in addition to the projected state.
+/// Settings need the typed <c>set_ack</c> and error moments; the state alone
+/// cannot say which field the core just confirmed.
+/// </summary>
+public interface IHostMessageSink
+{
+    void ApplyMessage(HostMessage message);
+}
+
+/// <summary>
 /// The Status page's projection of the core's state. It exposes only codes and
 /// data; the view layer turns codes into `.resw` strings, falling back to the
 /// core's English text.
@@ -38,6 +48,7 @@ public sealed class StatusViewModel : INotifyPropertyChanged, IHostStateSink
         nameof(TextFull),
         nameof(TextNotice),
         nameof(CanRestore),
+        nameof(ShowTextAction),
         nameof(ShowFullTextNotice),
         nameof(PairingPending),
         nameof(HasPairingPending),
@@ -103,6 +114,9 @@ public sealed class StatusViewModel : INotifyPropertyChanged, IHostStateSink
     public Notice? TextNotice => _state.Text?.Notice;
 
     public bool CanRestore => _state.Text?.CanRestore ?? false;
+
+    /// <summary>The Restore/Grant action exists only when the core offers it.</summary>
+    public bool ShowTextAction => CanRestore;
 
     /// <summary>The banner appears when full text is not available or is being explained.</summary>
     public bool ShowFullTextNotice =>
