@@ -1,5 +1,6 @@
 using Microsoft.UI.Xaml;
 using Wandpad.HostWindow.Core.Bridge;
+using Wandpad.HostWindow.Core.Consent;
 using Wandpad.HostWindow.Core.Ipc;
 using Wandpad.HostWindow.Core.ViewModels;
 
@@ -28,6 +29,12 @@ public partial class App : Application
     /// <summary>The settings projection, ready for the Settings page's next step.</summary>
     public SettingsViewModel Settings { get; } = new();
 
+    /// <summary>The Pair page projection: offer, countdown, pending request and decisions.</summary>
+    public PairingViewModel Pairings { get; } = new();
+
+    /// <summary>The shell's one dialog lane, shared with Takeover in the next ticket.</summary>
+    public DialogCoordinator Dialogs { get; } = new();
+
     /// <summary>The one channel connection for this window process.</summary>
     public HostBridge? Bridge { get; private set; }
 
@@ -40,7 +47,8 @@ public partial class App : Application
 
         Bridge = new HostBridge(
             new NamedPipeTransport(HostPipeName.ForCurrentUser()),
-            new DispatcherSink(Status, window.DispatcherQueue));
+            new DispatcherSink(Status, Pairings, Dialogs, window.DispatcherQueue));
+        Pairings.Commands = Bridge;
 
         _lifetime = new CancellationTokenSource();
         _ = RunBridgeAsync(Bridge, _lifetime.Token);

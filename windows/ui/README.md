@@ -8,7 +8,7 @@ rights (ADR-0007).
 Ticket #27 made this a real window: it opens on a live Status page fed by the
 Host core over the local channel, and the footer carries Disconnect, About and
 Quit. The window is a projection: it keeps no authoritative state and writes no
-config.
+config. Ticket #29 adds the Pair page and the modal Pairing consent dialog.
 
 ## Layout
 
@@ -70,7 +70,17 @@ The tests cover the bridge and view models, not rendering:
 - a closed pipe produces the "Host has stopped" state, and a missing pipe the
   "Host not running" state;
 - `disconnect` and `quit` are written as protocol lines; Quit waits for the
-  Host's reply and gives up cleanly when there is none.
+  Host's reply and gives up cleanly when there is none;
+- the Pair projection shows the offer's code, URI and manual address, counts
+  down and stops at zero, and clears when the offer disappears;
+- `pairing_start`, `pairing_cancel`, `pairing_approve` (with its id) and
+  `pairing_deny` (with its reason) are written as protocol lines; a typed
+  refusal is a result and does not end the connection;
+- a denial keeps its stable reason code plus the sentence the phone received,
+  and an unknown code falls back to the core's text;
+- the QR geometry has a four-module quiet zone and stays inside its bounds;
+- the dialog lane deduplicates, serialises About and Pairing consent, removes a
+  request that disappeared, and already carries a Takeover request (#30).
 
 ## Publish
 
@@ -126,17 +136,35 @@ The bridge mirrors the Rust core's rules exactly:
 - `disconnect` is sent immediately and has no confirmation. `quit` is sent,
   waited on for up to two seconds, then the window closes whether or not the
   reply arrived.
+- `pairing_start`, `pairing_cancel`, `pairing_approve` and `pairing_deny` are
+  commands; their reply is plain text and a refusal is a typed `error` with a
+  stable code. An `error` that answers an outstanding command keeps the
+  connection open; an unexpected one still ends it.
 - A missing pipe is the "Host not running" state; a pipe that closes while the
   window is open is "Host has stopped"; either offers Close and leaves the
   window process running. Reconnecting and relaunching the core are #28.
 
+## The QR code
+
+The Pair page draws the `wandpad://pair?...` URI as one WinUI `Path` of closed
+polygon outlines, inside a `Viewbox`. That is vector geometry at every scale:
+there is no bitmap, no image file and no web view, so the code stays crisp when
+the window is resized or the monitor scaling changes. The path comes from
+`Net.Codecrete.QrCodeGenerator` (MIT, zero dependency, .NET Standard 2.0): the
+core library exposes `QrCodeDrawing.Build`, which returns polygons in module
+units with the standard four-module quiet zone, and only the view turns that
+into a `PathGeometry`.
+
 ## Strings
 
 Every user-visible string is in `Strings/en-US/Resources.resw` and is applied
-with `x:Uid`. The core exposes stable codes (`text_restore_failed`,
-`config_write_failed`, `host_stopped`, ...); the view layer maps a code to a
-resource key (`ResourceKeys` in the core library) and falls back to the core's
-English `message` for an unknown code. Only English ships in this cycle
+with `x:Uid` in XAML or `ResourceText` in code; neither view code nor the core
+library carries a visible sentence. The core exposes stable codes
+(`text_restore_failed`, `pairing_not_waiting`, `pairing_offer_expired`,
+`host_stopped`, ...); the view layer maps a code to a resource key
+(`ResourceKeys` in the core library) and falls back to the core's English
+`message` for an unknown code. A `Notice` may carry parameters; the view
+formats the resource with them in order. Only English ships in this cycle
 (ADR-0007), but the plumbing is data, not code.
 
 ## Publish settings that mattered
@@ -225,6 +253,24 @@ Not verified here: a clean Windows 10 VM, offline/non-administrator install,
 150%/200% scaling, two monitors, Narrator, and a phone Session driven from a
 real Client. See the pending list below.
 
+## End-to-end smoke verified for #29
+
+On the same Windows 11 26100 machine, with the published window against an
+isolated real core (`--input fake --port 0`, a temporary `APPDATA` and
+`WANDPAD_INSTANCE_NAME`):
+
+- The Pair page opened from `NavigationView` and showed Create 6-digit code.
+- Create 6-digit code made the core emit an offer; the page showed the 300 px
+  vector QR, the six-digit code and the live countdown, and the manual address
+  matched the core's snapshot.
+- New code replaced the offer (a different code in a fresh snapshot).
+- Cancel ended the offer in the core; the page returned to the empty state.
+- The QR is drawn from the URI the core sends; no image file is written.
+
+Not verified: scanning the QR with a real phone, the consent dialog end to end
+with a real phone request, and Allow/Deny against a real phone. Those need a
+phone and are on the pending list.
+
 ## Still pending a clean-VM / manual check
 
 No Windows 10 or clean Windows 11 VM is available in this environment. These
@@ -257,9 +303,13 @@ Get-Content "$env:TEMP\wandpad-probe.json"
   after it stops, and the reconnect/backoff loop. The bridge already reports
   `host_not_running`, `host_stopped` and a refused handshake as displayable
   states, and `Quit` already waits briefly for the reply.
-- **#29 / #30** add the Pairing and Takeover consent dialogs. The snapshot
-  already carries `pairingPending` and `takeoverPending`, and the view models
-  expose them, so the dialogs bind to data rather than polling.
+- **#29** added the Pair page and Pairing consent. `PairingViewModel` exposes
+  the offer, code, countdown and decision notices; `DialogCoordinator` maps a
+  `pairingPending` state to one dialog in the shell's queue.
+- **#30** adds Takeover to the same lane. `DialogKind.TakeoverConsent`, the
+  `DialogRequest.Takeover` payload and the queue already exist; add the mapping
+  beside `DialogCoordinator.SyncPairing` and a dialog branch in `MainWindow`.
+  The takeover deadline and consent semantics stay entirely in the core.
 - **#31** adds the Restore/Grant action to the full-text `InfoBar`. The
   snapshot has `canRestore`, but the contract still has no command, so #27
   deliberately renders the explanation with no button instead of a dead one.

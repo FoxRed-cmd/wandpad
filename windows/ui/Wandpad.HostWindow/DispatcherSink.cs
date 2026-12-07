@@ -1,4 +1,5 @@
 using Microsoft.UI.Dispatching;
+using Wandpad.HostWindow.Core.Consent;
 using Wandpad.HostWindow.Core.State;
 using Wandpad.HostWindow.Core.ViewModels;
 
@@ -8,11 +9,19 @@ namespace Wandpad.HostWindow;
 /// Marshals state from the bridge's reader thread to the UI thread. The core
 /// library stays UI-free; only this adapter knows about a dispatcher.
 /// </summary>
-internal sealed class DispatcherSink(StatusViewModel status, DispatcherQueue dispatcher)
-    : IHostStateSink
+internal sealed class DispatcherSink(
+    StatusViewModel status,
+    PairingViewModel pairings,
+    DialogCoordinator dialogs,
+    DispatcherQueue dispatcher) : IHostStateSink
 {
     public void ApplyState(HostState state) =>
-        dispatcher.TryEnqueue(() => status.ApplyState(state));
+        dispatcher.TryEnqueue(() =>
+        {
+            status.ApplyState(state);
+            pairings.ApplyState(state);
+            dialogs.ApplyState(state);
+        });
 
     public void ApplyConnection(HostConnectionStatus connection) =>
         dispatcher.TryEnqueue(() => status.ApplyConnection(connection));

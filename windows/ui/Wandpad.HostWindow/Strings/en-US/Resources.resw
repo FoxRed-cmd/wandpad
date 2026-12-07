@@ -225,8 +225,102 @@
   <data name="PairTitle.Text" xml:space="preserve">
     <value>Pair a phone</value>
   </data>
-  <data name="PairBody.Text" xml:space="preserve">
-    <value>Pairing is not in this window yet. The Host is listening; the QR code and the six-digit code will appear here in a later update.</value>
+  <data name="PairSubtitle.Text" xml:space="preserve">
+    <value>Scan the code with the Wandpad Client, or type the address and six-digit code by hand.</value>
+  </data>
+  <data name="PairScanInstruction.Text" xml:space="preserve">
+    <value>Scan this QR code with the Wandpad Client. The code is one-time and expires shortly.</value>
+  </data>
+  <data name="PairCodeLabel.Text" xml:space="preserve">
+    <value>Six-digit code</value>
+  </data>
+  <data name="PairExpiresIn" xml:space="preserve">
+    <value>Expires in {0} s</value>
+  </data>
+  <data name="PairExpired" xml:space="preserve">
+    <value>The code expired. Create a new one.</value>
+  </data>
+  <data name="PairNewCode.Content" xml:space="preserve">
+    <value>New code</value>
+  </data>
+  <data name="PairCancel.Content" xml:space="preserve">
+    <value>Cancel</value>
+  </data>
+  <data name="PairCreateCode.Content" xml:space="preserve">
+    <value>Create 6-digit code</value>
+  </data>
+  <data name="PairNoOfferTitle.Text" xml:space="preserve">
+    <value>No live code</value>
+  </data>
+  <data name="PairNoOfferBody.Text" xml:space="preserve">
+    <value>Create a one-time code, then scan it or enter it in the Client. Nothing is approved until you allow it.</value>
+  </data>
+  <data name="PairManualLabel.Text" xml:space="preserve">
+    <value>Address</value>
+  </data>
+  <data name="PairCopyAddress.Content" xml:space="preserve">
+    <value>Copy address</value>
+  </data>
+  <data name="PairAddressCopied.Text" xml:space="preserve">
+    <value>Copied</value>
+  </data>
+  <data name="PairFooter.Text" xml:space="preserve">
+    <value>The QR carries the Host address, port, fingerprint and a one-time token. The six-digit code is for the manual path when the camera is unavailable.</value>
+  </data>
+
+  <data name="PairingConsentTitle" xml:space="preserve">
+    <value>Pairing request</value>
+  </data>
+  <data name="PairingConsentBody" xml:space="preserve">
+    <value>“{0}” wants to pair with this Host.</value>
+  </data>
+  <data name="PairingConsentRemote" xml:space="preserve">
+    <value>Request from {0}</value>
+  </data>
+  <data name="PairingConsentHint" xml:space="preserve">
+    <value>Only allow a phone you are holding. Allow stores this Client's secret; Deny tells the phone it was refused.</value>
+  </data>
+  <data name="PairingAllow" xml:space="preserve">
+    <value>Allow</value>
+  </data>
+  <data name="PairingDeny" xml:space="preserve">
+    <value>Deny</value>
+  </data>
+  <data name="PairingProblemTitle" xml:space="preserve">
+    <value>Pairing problem</value>
+  </data>
+  <data name="PairingApprovedNotice" xml:space="preserve">
+    <value>“{0}” is now paired.</value>
+  </data>
+  <data name="PairingDeniedNotice" xml:space="preserve">
+    <value>The pairing request from “{0}” was denied. The phone was told why.</value>
+  </data>
+  <data name="NoticePairingOfferExpired" xml:space="preserve">
+    <value>The pairing offer expired. Create a new code.</value>
+  </data>
+  <data name="NoticePairingNotWaiting" xml:space="preserve">
+    <value>That pairing request is no longer waiting. It may have expired or been answered already.</value>
+  </data>
+  <data name="NoticePairingStoreFailed" xml:space="preserve">
+    <value>The Host could not save the pairing. Check that its data folder is writable and try again.</value>
+  </data>
+  <data name="NoticePairingFailed" xml:space="preserve">
+    <value>The Host could not complete the pairing.</value>
+  </data>
+  <data name="NoticePairingCancelled" xml:space="preserve">
+    <value>The pairing request was cancelled.</value>
+  </data>
+  <data name="NoticePairingExpired" xml:space="preserve">
+    <value>The pairing request expired before it was answered.</value>
+  </data>
+  <data name="NoticePairingSuperseded" xml:space="preserve">
+    <value>A new pairing code replaced the request.</value>
+  </data>
+  <data name="NoticePairingClientLeft" xml:space="preserve">
+    <value>The phone disconnected before the request was answered.</value>
+  </data>
+  <data name="NoticePairingDenied" xml:space="preserve">
+    <value>The pairing request was denied.</value>
   </data>
 
   <data name="ClientsTitle.Text" xml:space="preserve">

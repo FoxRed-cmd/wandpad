@@ -71,7 +71,19 @@
                 </NavigationViewItem>
             </NavigationView.FooterMenuItems>
 
-            <Frame x:Name="ContentFrame" />
+            <NavigationView.Content>
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
+
+                    <InfoBar x:Name="ShellNoticeBar" Grid.Row="0" IsOpen="False"
+                             IsClosable="True" Severity="Error" />
+
+                    <Frame x:Name="ContentFrame" Grid.Row="1" />
+                </Grid>
+            </NavigationView.Content>
         </NavigationView>
     </Grid>
 </Window>
