@@ -20,8 +20,16 @@ surface that trusts "this is the same OS user". A window that connects receives
 a full snapshot and then deltas; `set` commands are field-level, and the core
 stays the only writer of config, Pairings and Session state. Closing the window
 exits the window process while the core keeps listening and the tray stays;
-Quit stops the core; a takeover request raises the window without taking focus;
-a window that finds no core starts `wandpad.exe` and says so if that fails.
+Quit stops the core; a takeover request raises the window without taking focus.
+
+The core is the entry point and resolves the window as a flat sibling first,
+then in the installer's `window\` payload folder; a window that finds no core
+starts the sibling `wandpad.exe` with `--minimized --from-window` and says so
+if that fails. The core starts a window with `--page status|pair|clients|settings`
+and adds `--no-focus` for a takeover raise; a live window reports
+`window_visible` so the core's toast decision is truthful. The installed layout
+is therefore two executables: `wandpad.exe` at the install root and the
+self-contained WinUI publish under `window\`.
 
 **Considered options**: in-process FFI with the core as a `cdylib` (one binary,
 but a Rust panic becomes undefined behaviour across the boundary, a XAML crash
