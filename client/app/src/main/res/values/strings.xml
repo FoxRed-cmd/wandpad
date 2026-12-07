@@ -3,6 +3,7 @@
     <string name="app_name">Wandpad</string>
     <string name="session_title">Session</string>
     <string name="session_connecting">Connecting to Host…</string>
+    <string name="session_reconnecting">Reconnecting…</string>
     <string name="session_connected">Connected to %1$s</string>
     <string name="session_disconnected">Not connected</string>
     <string name="session_connect_failed">Could not connect after %1$d attempts. Check the Host and try again.</string>
@@ -65,6 +66,7 @@
     <string name="hosts_capabilities">Capabilities: %1$s</string>
     <string name="pad_content_description">Touch pad</string>
     <string name="pad_sensitivity">Sensitivity %1$d%%</string>
+    <string name="pad_sensitivity_value">%1$d%%</string>
     <string name="pad_haptics_on">Haptics on</string>
     <string name="pad_haptics_off">Haptics off</string>
     <string name="pad_inertia_on">Inertia on</string>
@@ -88,16 +90,12 @@
     <string name="update_available">Wandpad %1$s is available</string>
     <string name="update_open_release">Open release</string>
     <string name="update_dismiss">Dismiss</string>
-    <string name="media_tab">Media</string>
     <string name="media_prev">Previous</string>
     <string name="media_play_pause">Play / pause</string>
     <string name="media_next">Next</string>
     <string name="media_volume_down">Volume −</string>
     <string name="media_mute">Mute</string>
     <string name="media_volume_up">Volume +</string>
-    <string name="media_volume_hint">Hold a volume button to step repeatedly.</string>
-    <string name="media_keys_only">Media keys only: the Host sends the desktop\'s own media and volume keys.</string>
-    <string name="media_not_granted">This Host or Pairing cannot send media control right now. The controls are disabled because the Host would reject media Commands and close the Session.</string>
     <string name="media_unavailable">Media controls are unavailable for this Host.</string>
     <string name="keyboard_ctrl">Ctrl</string>
     <string name="keyboard_alt">Alt</string>

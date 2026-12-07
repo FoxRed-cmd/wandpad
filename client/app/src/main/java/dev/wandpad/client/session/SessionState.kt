@@ -34,6 +34,8 @@ sealed interface SessionState {
         val message: String,
         /** Why it ended; the service auto-retries only [SessionEnd.TRANSIENT]. */
         val end: SessionEnd = SessionEnd.REJECTED,
+        /** A transient retry is scheduled and can still be cancelled. */
+        val retrying: Boolean = false,
     ) : SessionState
 
     /**

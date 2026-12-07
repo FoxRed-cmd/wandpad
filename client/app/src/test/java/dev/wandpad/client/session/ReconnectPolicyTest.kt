@@ -13,17 +13,17 @@ class ReconnectPolicyTest {
 
         assertTrue(
             "the first failed attempt may be retried",
-            policy.shouldRetry(SessionEnd.TRANSIENT),
+            policy.consumeAttempt(SessionEnd.TRANSIENT),
         )
         assertEquals(500L, policy.nextDelay())
         assertTrue(
             "the second failed attempt may be retried",
-            policy.shouldRetry(SessionEnd.TRANSIENT),
+            policy.consumeAttempt(SessionEnd.TRANSIENT),
         )
         assertEquals(1_000L, policy.nextDelay())
         assertFalse(
             "three automatic attempts are enough; the user decides after that",
-            policy.shouldRetry(SessionEnd.TRANSIENT),
+            policy.consumeAttempt(SessionEnd.TRANSIENT),
         )
         assertEquals(3, policy.failures())
         assertTrue(policy.exhausted())
@@ -34,7 +34,7 @@ class ReconnectPolicyTest {
         val policy = ReconnectPolicy(maxAttempts = 6)
         val delays = mutableListOf<Long>()
 
-        while (policy.shouldRetry(SessionEnd.TRANSIENT)) {
+        while (policy.consumeAttempt(SessionEnd.TRANSIENT)) {
             delays += policy.nextDelay()
         }
 
@@ -44,38 +44,38 @@ class ReconnectPolicyTest {
     @Test
     fun aLiveSessionResetsTheSchedule() {
         val policy = ReconnectPolicy()
-        policy.shouldRetry(SessionEnd.TRANSIENT)
+        policy.consumeAttempt(SessionEnd.TRANSIENT)
         policy.nextDelay()
 
-        policy.onConnected()
+        policy.reset()
 
         assertFalse(policy.exhausted())
-        assertTrue(policy.shouldRetry(SessionEnd.TRANSIENT))
+        assertTrue(policy.consumeAttempt(SessionEnd.TRANSIENT))
         assertEquals(500L, policy.nextDelay())
     }
 
     @Test
     fun aTemporaryWifiLossIsRetried() {
-        assertTrue(ReconnectPolicy().shouldRetry(SessionEnd.TRANSIENT))
+        assertTrue(ReconnectPolicy().consumeAttempt(SessionEnd.TRANSIENT))
     }
 
     @Test
     fun evictionSuppressesAutomaticRetries() {
         val policy = ReconnectPolicy()
-        policy.shouldRetry(SessionEnd.TRANSIENT)
+        policy.consumeAttempt(SessionEnd.TRANSIENT)
         policy.nextDelay()
 
         assertFalse(
             "retrying would race the Client that just won the Host",
-            policy.shouldRetry(SessionEnd.EVICTED),
+            policy.consumeAttempt(SessionEnd.EVICTED),
         )
         assertEquals("the suppressed attempt is not consumed", 0, policy.failures())
     }
 
     @Test
     fun rejectedAndBusySessionsAreNotRetriedInATightLoop() {
-        assertFalse(ReconnectPolicy().shouldRetry(SessionEnd.REJECTED))
-        assertFalse(ReconnectPolicy().shouldRetry(SessionEnd.BUSY))
-        assertFalse(ReconnectPolicy().shouldRetry(SessionEnd.USER))
+        assertFalse(ReconnectPolicy().consumeAttempt(SessionEnd.REJECTED))
+        assertFalse(ReconnectPolicy().consumeAttempt(SessionEnd.BUSY))
+        assertFalse(ReconnectPolicy().consumeAttempt(SessionEnd.USER))
     }
 }

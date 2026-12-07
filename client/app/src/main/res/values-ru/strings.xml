@@ -3,6 +3,7 @@
     <string name="app_name">Wandpad</string>
     <string name="session_title">Сессия</string>
     <string name="session_connecting">Подключение к Host…</string>
+    <string name="session_reconnecting">Переподключение…</string>
     <string name="session_connected">Подключено к %1$s</string>
     <string name="session_disconnected">Нет подключения</string>
     <string name="session_connect_failed">Не удалось подключиться после %1$d попыток. Проверьте Host и попробуйте снова.</string>
@@ -65,6 +66,7 @@
     <string name="hosts_capabilities">Возможности: %1$s</string>
     <string name="pad_content_description">Pad</string>
     <string name="pad_sensitivity">Чувствительность %1$d%%</string>
+    <string name="pad_sensitivity_value">%1$d%%</string>
     <string name="pad_haptics_on">Вибрация вкл.</string>
     <string name="pad_haptics_off">Вибрация выкл.</string>
     <string name="pad_inertia_on">Инерция вкл.</string>
@@ -90,16 +92,12 @@
     <string name="update_available">Доступна версия Wandpad %1$s</string>
     <string name="update_open_release">Открыть релиз</string>
     <string name="update_dismiss">Скрыть</string>
-    <string name="media_tab">Медиа</string>
     <string name="media_prev">Предыдущий</string>
     <string name="media_play_pause">Воспроизведение / пауза</string>
     <string name="media_next">Следующий</string>
     <string name="media_volume_down">Громкость −</string>
     <string name="media_mute">Без звука</string>
     <string name="media_volume_up">Громкость +</string>
-    <string name="media_volume_hint">Удерживайте громкость, чтобы менять её шагами.</string>
-    <string name="media_keys_only">Только медиа-клавиши: Host отправляет штатные медиа- и аудиоклавиши системы.</string>
-    <string name="media_not_granted">Этот Host или Pairing сейчас не может управлять медиа. Кнопки отключены, потому что Host отклонил бы медиа-команды и закрыл сессию.</string>
     <string name="media_unavailable">Медиа-кнопки недоступны для этого Host.</string>
     <string name="keyboard_ctrl">Ctrl</string>
     <string name="keyboard_alt">Alt</string>

@@ -117,16 +117,10 @@ class SessionService : Service() {
      * budget was spent and the user did not stop the Session on purpose.
      */
     fun resume() {
-        if (pairingConnection != null) {
+        if (pairingConnection != null || userStopped || reconnectPolicy.exhausted()) {
             return
         }
-        if (userStopped || reconnectPolicy.exhausted()) {
-            return
-        }
-        // Returning to the app should not wait out a backoff timer.
-        cancelReconnect()
-        stopping = false
-        scope.launch { connectStored() }
+        startStoredConnection()
     }
 
     /** An explicit Connect/Reconnect tap: start a fresh three-attempt budget. */
@@ -135,7 +129,12 @@ class SessionService : Service() {
             return
         }
         userStopped = false
-        reconnectPolicy.onConnected()
+        reconnectPolicy.reset()
+        startStoredConnection()
+    }
+
+    /** Returning to the app or an explicit tap should not wait out a backoff. */
+    private fun startStoredConnection() {
         cancelReconnect()
         stopping = false
         scope.launch { connectStored() }
@@ -216,7 +215,7 @@ class SessionService : Service() {
 
             is SessionState.Connected -> {
                 lifecycle.connected()
-                reconnectPolicy.onConnected()
+                reconnectPolicy.reset()
                 cancelReconnect()
                 markSeen()
                 updateNotification(
@@ -237,7 +236,7 @@ class SessionService : Service() {
                 // The connection owns the held-key ledger; if the socket is
                 // already gone the Host's release-all covers the other end.
                 connection?.releaseHeldKeys()
-                if (reconnectPolicy.shouldRetry(next.end)) {
+                if (reconnectPolicy.consumeAttempt(next.end)) {
                     connection?.close()
                     connection = null
                     scheduleReconnect()
@@ -281,7 +280,7 @@ class SessionService : Service() {
         _hostsRevision.value += 1
     }
 
-    /** Retry a transient loss after the 0.5–5 s backoff. */
+    /** Retry a transient loss after the bounded backoff. */
     private fun scheduleReconnect() {
         if (stopping) {
             return
@@ -297,18 +296,24 @@ class SessionService : Service() {
             reconnectJob = null
             connectStored()
         }
+        (_state.value as? SessionState.Disconnected)?.let {
+            _state.value = it.copy(retrying = true)
+        }
     }
 
     private fun cancelReconnect() {
         reconnectJob?.cancel()
         reconnectJob = null
+        (_state.value as? SessionState.Disconnected)?.takeIf { it.retrying }?.let {
+            _state.value = it.copy(retrying = false)
+        }
     }
 
     /** User asked to end the Session from the notification or the UI. */
     fun disconnect() {
         userStopped = true
         cancelReconnect()
-        reconnectPolicy.onConnected()
+        reconnectPolicy.reset()
         connection?.releaseHeldKeys()
         pairingConnection?.cancel()
         pairingConnection = null
@@ -341,7 +346,7 @@ class SessionService : Service() {
             runCatching { pairingStore.setCurrent(pairingId) }
             hostsChanged()
             cancelReconnect()
-            reconnectPolicy.onConnected()
+            reconnectPolicy.reset()
             stopping = false
             userStopped = false
             connection?.releaseHeldKeys()
@@ -419,7 +424,7 @@ class SessionService : Service() {
         }
 
         cancelReconnect()
-        reconnectPolicy.onConnected()
+        reconnectPolicy.reset()
         userStopped = false
         connection?.close()
         connection = null
@@ -499,7 +504,7 @@ class SessionService : Service() {
                 // Pairing is done; authenticate the new credential now.
                 lifecycle.destroyed()
                 lifecycle.start()
-                reconnectPolicy.onConnected()
+                reconnectPolicy.reset()
                 _state.value = SessionState.Connecting
                 updateNotification(getString(R.string.session_notification_connecting))
                 if (ensureConnection(outcome.credentials)) {

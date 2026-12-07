@@ -15,6 +15,7 @@ import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.StringRes
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -571,12 +572,21 @@ fun SessionScreen(
         if (!landscapePadStatus) {
             StatusRow(
                 state,
-                onHosts = if (state is SessionState.Connected || state is SessionState.Busy) {
-                    { showHosts = true }
-                } else {
-                    null
+                onHosts = when {
+                    state is SessionState.Connected || state is SessionState.Busy -> {
+                        { showHosts = true }
+                    }
+
+                    state is SessionState.Connecting && !showHosts -> {
+                        { showHosts = true }
+                    }
+
+                    else -> null
                 },
-                onCancel = if (state is SessionState.Connecting) {
+                onCancel = if (
+                    state is SessionState.Connecting ||
+                    (state is SessionState.Disconnected && state.retrying)
+                ) {
                     { binder?.disconnect() }
                 } else {
                     null
@@ -665,7 +675,20 @@ fun SessionScreen(
                     }
                 }
 
-                is SessionState.Connecting -> hostsView(false, true, null, false, null)
+                is SessionState.Connecting -> if (showHosts || !hasPaired) {
+                    hostsView(false, true, null, false, null)
+                } else {
+                    // A mid-session reconnect must not throw the user back to
+                    // the Hosts list; keep the control surface context and show
+                    // progress until the Session is back.
+                    Centered {
+                        CircularProgressIndicator()
+                        Text(
+                            text = stringResource(R.string.session_reconnecting),
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                    }
+                }
 
                 is SessionState.Busy -> if (showHosts) {
                     hostsView(false, false, null, false, { showHosts = false })
@@ -1087,6 +1110,12 @@ private fun StatusRow(
         is SessionState.Disconnected -> stringResource(R.string.session_disconnected)
     }
 
+    val buttonContentPadding = if (compact) {
+        PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+    } else {
+        ButtonDefaults.TextButtonContentPadding
+    }
+
     Row(
         modifier = modifier
             .fillMaxWidth()
@@ -1117,11 +1146,7 @@ private fun StatusRow(
         if (onCancel != null) {
             TextButton(
                 onClick = onCancel,
-                contentPadding = if (compact) {
-                    PaddingValues(horizontal = 8.dp, vertical = 4.dp)
-                } else {
-                    ButtonDefaults.TextButtonContentPadding
-                },
+                contentPadding = buttonContentPadding,
             ) {
                 Text(stringResource(R.string.session_cancel_connection))
             }
@@ -1129,11 +1154,7 @@ private fun StatusRow(
         if (onHosts != null) {
             TextButton(
                 onClick = onHosts,
-                contentPadding = if (compact) {
-                    PaddingValues(horizontal = 8.dp, vertical = 4.dp)
-                } else {
-                    ButtonDefaults.TextButtonContentPadding
-                },
+                contentPadding = buttonContentPadding,
             ) {
                 Text(stringResource(R.string.session_hosts_button))
             }
@@ -1141,20 +1162,26 @@ private fun StatusRow(
     }
 }
 
-/** The four pad arrows, in [KeyboardLayouts.arrowRow] order. */
-private val ARROW_ICONS = listOf(
-    Icons.Filled.KeyboardArrowLeft,
-    Icons.Filled.KeyboardArrowUp,
-    Icons.Filled.KeyboardArrowDown,
-    Icons.Filled.KeyboardArrowRight,
+/** One Pad arrow: its Material icon and the TalkBack label it announces. */
+private data class PadArrow(
+    val icon: ImageVector,
+    @StringRes val labelRes: Int,
+)
+
+/** The four Pad arrows, in [KeyboardLayouts.arrowRow] order. */
+private val PAD_ARROWS = listOf(
+    PadArrow(Icons.Filled.KeyboardArrowLeft, R.string.pad_arrow_left),
+    PadArrow(Icons.Filled.KeyboardArrowUp, R.string.pad_arrow_up),
+    PadArrow(Icons.Filled.KeyboardArrowDown, R.string.pad_arrow_down),
+    PadArrow(Icons.Filled.KeyboardArrowRight, R.string.pad_arrow_right),
 )
 
 /**
  * The Pad surface: media, pad settings and arrows around the touch surface.
  *
  * In portrait the strip runs across the top and the arrows sit under the
- * touchpad. In landscape the controls move into a narrow column on the left
- * and the touchpad takes the rest of the screen, which is the space a thumb
+ * Pad. In landscape the controls move into a narrow column on the left
+ * and the Pad takes the rest of the screen, which is the space a thumb
  * actually needs.
  */
 @Composable
@@ -1185,32 +1212,31 @@ private fun PadScreen(
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     // In landscape the status lives here instead of a full-width
-                    // top bar, so the touchpad can use the whole height.
+                    // top bar, so the Pad can use the whole height.
                     StatusRow(
                         state = state,
                         onHosts = onShowHosts,
                         compact = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    CompactMediaControls(
-                        state = mediaState,
-                        onAction = onMedia,
-                        modifier = Modifier.fillMaxWidth(),
-                        columns = 3,
-                    )
-                    // A modifier locked on the keyboard stays down for
-                    // Shift+click, so the Pad must show it and let a tap lift
-                    // it; otherwise every Pad click is silently modified.
-                    LockedModifierBar(controller = controller)
-                    PadSettingsBar(
+                    PadControlsHeader(
+                        mediaState = mediaState,
                         preferences = preferences,
                         onPreferencesChange = onPreferencesChange,
+                        onMedia = onMedia,
+                        controller = controller,
+                        columns = 3,
                         modifier = Modifier.fillMaxWidth(),
                     )
                     Spacer(Modifier.weight(1f))
-                    PadArrowRow(controller = controller, modifier = Modifier.fillMaxWidth())
+                    if (keyboardAvailable) {
+                        PadArrowRow(
+                            controller = controller,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
                 }
-                Touchpad(
+                PadSurface(
                     preferences = preferences,
                     keyboardAvailable = keyboardAvailable,
                     onCommand = onCommand,
@@ -1222,20 +1248,18 @@ private fun PadScreen(
         }
     } else {
         Column(modifier = modifier.padding(horizontal = 8.dp)) {
-            CompactMediaControls(
-                state = mediaState,
-                onAction = onMedia,
+            PadControlsHeader(
+                mediaState = mediaState,
+                preferences = preferences,
+                onPreferencesChange = onPreferencesChange,
+                onMedia = onMedia,
+                controller = controller,
+                columns = 6,
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(top = 4.dp, bottom = 2.dp),
             )
-            LockedModifierBar(controller = controller)
-            PadSettingsBar(
-                preferences = preferences,
-                onPreferencesChange = onPreferencesChange,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Touchpad(
+            PadSurface(
                 preferences = preferences,
                 keyboardAvailable = keyboardAvailable,
                 onCommand = onCommand,
@@ -1244,19 +1268,54 @@ private fun PadScreen(
                     .fillMaxWidth()
                     .padding(vertical = 4.dp),
             )
-            PadArrowRow(
-                controller = controller,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = 4.dp),
-            )
+            if (keyboardAvailable) {
+                PadArrowRow(
+                    controller = controller,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 4.dp),
+                )
+            }
         }
+    }
+}
+
+/** Media, locked modifiers and settings, shared by the two Pad layouts. */
+@Composable
+private fun PadControlsHeader(
+    mediaState: MediaScreenState,
+    preferences: PadPreferences,
+    onPreferencesChange: (PadPreferences) -> Unit,
+    onMedia: (MediaAction) -> Unit,
+    controller: KeyboardController,
+    columns: Int,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        CompactMediaControls(
+            state = mediaState,
+            onAction = onMedia,
+            modifier = Modifier.fillMaxWidth(),
+            columns = columns,
+        )
+        // A modifier locked on the keyboard stays down for Shift+click, so the
+        // Pad must show it and let a tap lift it; otherwise every Pad click is
+        // silently modified.
+        LockedModifierBar(controller = controller)
+        PadSettingsBar(
+            preferences = preferences,
+            onPreferencesChange = onPreferencesChange,
+            modifier = Modifier.fillMaxWidth(),
+        )
     }
 }
 
 /** The large touch surface, with only the corner radius and background around it. */
 @Composable
-private fun Touchpad(
+private fun PadSurface(
     preferences: PadPreferences,
     keyboardAvailable: Boolean,
     onCommand: (PadCommand) -> Unit,
@@ -1326,6 +1385,7 @@ private fun SensitivityRow(
 ) {
     val percent = (preferences.sensitivity * 100).roundToInt()
     val sensitivityLabel = stringResource(R.string.pad_sensitivity, percent)
+    val percentLabel = stringResource(R.string.pad_sensitivity_value, percent)
     Row(
         modifier = modifier,
         verticalAlignment = Alignment.CenterVertically,
@@ -1378,7 +1438,7 @@ private fun SensitivityRow(
             },
         )
         Text(
-            text = "$percent%",
+            text = percentLabel,
             style = MaterialTheme.typography.labelMedium,
             textAlign = TextAlign.End,
             modifier = Modifier.width(42.dp),
@@ -1455,26 +1515,20 @@ private fun PadArrowRow(
     controller: KeyboardController,
     modifier: Modifier = Modifier,
 ) {
-    val descriptions = listOf(
-        R.string.pad_arrow_left,
-        R.string.pad_arrow_up,
-        R.string.pad_arrow_down,
-        R.string.pad_arrow_right,
-    )
     Row(
         modifier = modifier,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        KeyboardLayouts.arrowRow().forEachIndexed { index, key ->
+        KeyboardLayouts.arrowRow().zip(PAD_ARROWS) { key, arrow ->
             KeyCap(
                 key = key,
                 controller = controller,
                 modifier = Modifier.weight(1f),
                 height = 44.dp,
                 corner = 12.dp,
-                contentDescription = stringResource(descriptions[index]),
-                icon = ARROW_ICONS[index],
+                contentDescription = stringResource(arrow.labelRes),
+                icon = arrow.icon,
             )
         }
     }

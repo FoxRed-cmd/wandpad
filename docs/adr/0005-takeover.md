@@ -23,13 +23,14 @@ Host supersedes its own stale Session (which may still be alive until the
 silence timeout) and admits the return. Only a different Pairing reaches
 `busy`, so a temporary Wi-Fi loss cannot strand the owner on a takeover prompt.
 
-On the Client, auto-connect uses exponential backoff from 0.5 s to a 5 s
-ceiling for transient network failures, so a temporary Wi-Fi loss retries
-spaced out. User Disconnect, a rejected Pairing, a busy Host and an eviction
-stop automatic retries; an evicted Client shows the reason and lets the user
-ask again. This avoids racing the Client that just won the Host. The `busy` and
-`evicted` messages carry a typed `reason_code`; the Client never parses the
-display text to decide whether a request is waiting or denied.
+On the Client, auto-connect has a bounded budget: at most three attempts,
+0.5 s and 1 s apart, for transient network failures. After the third failure
+it stops and waits for the user; an explicit Reconnect or selecting a Host
+starts a fresh budget. User Disconnect, a rejected Pairing, a busy Host and an
+eviction also stop automatic retries; an evicted Client shows the reason and
+lets the user ask again. This avoids racing the Client that just won the Host.
+The `busy` and `evicted` messages carry a typed `reason_code`; the Client never
+parses the display text to decide whether a request is waiting or denied.
 
 **Considered options**: evicting the old Session as soon as a second secret
 arrives (steals control silently); a Host-side auto-evict after a timeout

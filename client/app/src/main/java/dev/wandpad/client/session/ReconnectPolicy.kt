@@ -20,7 +20,7 @@ enum class SessionEnd {
 
 /**
  * Bounded auto-connect: at most [maxAttempts] connection attempts in a row,
- * with a 0.5 s, 1 s, 2 s, 4 s, then 5 s ceiling between them.
+ * with exponential delays from [baseMs] up to [maxMs] between them.
  *
  * A phone that opens the app to a Host that is off must not spin forever:
  * three failed attempts are enough, then the Hosts screen waits for the user.
@@ -28,7 +28,7 @@ enum class SessionEnd {
  * automatically at all; the user decides.
  *
  * The policy counts *failed* attempts. The first connection made by the
- * service is attempt one, so [shouldRetry] answers for the failure of that
+ * service is attempt one, so [consumeAttempt] answers for the failure of that
  * attempt and [failures] reports how many have failed.
  */
 class ReconnectPolicy(
@@ -39,12 +39,12 @@ class ReconnectPolicy(
     private var failures = 0
 
     /**
-     * Whether this end should reconnect on its own.
+     * Record one automatic attempt's end and answer whether another is allowed.
      *
      * A [SessionEnd.TRANSIENT] failure consumes one attempt; anything else
      * resets the budget because the next attempt will be user-initiated.
      */
-    fun shouldRetry(end: SessionEnd): Boolean = when (end) {
+    fun consumeAttempt(end: SessionEnd): Boolean = when (end) {
         SessionEnd.TRANSIENT -> {
             failures += 1
             failures < maxAttempts
@@ -62,8 +62,8 @@ class ReconnectPolicy(
         return (baseMs shl shift).coerceAtMost(maxMs)
     }
 
-    /** A live Session, a manual connect or a fresh app start resets the budget. */
-    fun onConnected() {
+    /** A live Session or an explicit user action clears the budget. */
+    fun reset() {
         failures = 0
     }
 
