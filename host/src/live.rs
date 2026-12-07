@@ -125,6 +125,14 @@ impl HostHandles {
         &self.autostart
     }
 
+    /// Ask the full-text controller to restore a stored grant or open a new
+    /// one. The core, not the window, owns the portal.
+    pub fn request_text_open(&self) {
+        if let Some(text) = &self.text {
+            text.request_open();
+        }
+    }
+
     /// Apply a `set`: config first (the accepted value), then autostart in the
     /// background because it is a real system change.
     pub fn apply_set(&self, field: ConfigField) -> Result<Config, SetError> {
@@ -132,9 +140,24 @@ impl HostHandles {
             ConfigField::Autostart(enabled) => Some(*enabled),
             _ => None,
         };
+        let previous_autostart = autostart.map(|_| self.config.config().autostart);
         let config = self.config.set(field)?;
-        if let Some(enabled) = autostart {
-            self.autostart.apply(enabled);
+        if let (Some(enabled), Some(previous)) = (autostart, previous_autostart) {
+            if previous == enabled {
+                self.autostart.apply(enabled);
+            } else {
+                // A failed login-entry write must not leave the window showing
+                // a value the system refused. The saved value rolls back too,
+                // and the failure reason travels in the same snapshot.
+                let config_handle = self.config.clone();
+                self.autostart.apply_with_rollback(
+                    enabled,
+                    previous,
+                    Arc::new(move |value| {
+                        let _ = config_handle.set(ConfigField::Autostart(value));
+                    }),
+                );
+            }
         }
         Ok(config)
     }
@@ -668,4 +691,107 @@ fn diff(previous: &HostSnapshot, next: &HostSnapshot, revision: u64) -> Vec<Serv
         });
     }
     messages
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::autostart::AutostartPhase;
+    use crate::config::Config;
+
+    fn handles(
+        status: StatusHandle,
+        config: ConfigHandle,
+        autostart: AutostartHandle,
+    ) -> HostHandles {
+        let advertisement = crate::pairing::HostAdvertisement {
+            host: "127.0.0.1".to_owned(),
+            port: status.snapshot().port,
+            fingerprint: String::new(),
+            name: "wandpad".to_owned(),
+        };
+        HostHandles::with_core(
+            status,
+            Control::new(),
+            crate::net::DisconnectHandle::new().0,
+            Arc::new(PairingManager::in_memory(advertisement)),
+            Arc::new(Arbiter::new()),
+            config,
+            autostart,
+            None,
+        )
+    }
+
+    fn wait_for(mut condition: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if condition() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        panic!("condition was not met before the deadline");
+    }
+
+    #[test]
+    fn a_failed_autostart_toggle_reverts_the_switch_and_the_saved_value() {
+        let status = StatusHandle::new(17321);
+        let config = ConfigHandle::memory(Config::default());
+        let autostart = AutostartHandle::new(Arc::new(|_| Err("access denied".to_owned())));
+        let handles = handles(status, config, autostart);
+
+        let accepted = handles
+            .apply_set(ConfigField::Autostart(true))
+            .expect("accept the switch");
+        assert!(accepted.autostart, "the value applies before the write");
+
+        wait_for(|| handles.autostart().state().phase == AutostartPhase::Failed);
+
+        let state = handles.autostart().state();
+        assert!(!state.enabled, "the switch reverts to the previous value");
+        assert_eq!(
+            state.message.as_deref(),
+            Some("access denied"),
+            "the reason is visible"
+        );
+        assert!(
+            !handles.config().config().autostart,
+            "the saved value reverts with the switch"
+        );
+    }
+
+    #[test]
+    fn a_saved_port_change_requires_a_restart_and_an_override_is_marked() {
+        let status = StatusHandle::new(17321);
+        status.set_listening(17321);
+        let config = ConfigHandle::with_settle(
+            Config::default(),
+            None,
+            None,
+            Some(19000),
+            Duration::from_millis(5),
+        );
+        let handles = handles(status, config, AutostartHandle::noop());
+        handles
+            .config()
+            .set(ConfigField::Port(18000))
+            .expect("save a new port");
+
+        let built = build(&handles, Instant::now());
+
+        assert_eq!(built.snapshot.listener.port, 17321, "the live port stays");
+        assert_eq!(built.snapshot.listener.configured_port, 18000);
+        assert!(
+            built.snapshot.listener.restart_required,
+            "a saved change is labelled restart-required"
+        );
+        assert_eq!(
+            built.snapshot.listener.port_source,
+            PortSource::Override,
+            "this run used --port"
+        );
+        assert_eq!(built.snapshot.listener.override_port, Some(19000));
+    }
 }
