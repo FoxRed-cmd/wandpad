@@ -33,7 +33,9 @@ pub enum SessionEvent {
     /// Another Client asked to take over while the window was not showing.
     ///
     /// The publisher only emits this when the window was not visible (hidden
-    /// or minimized), so it always deserves a notification.
+    /// or minimized). The notifier re-checks visibility at send time, because
+    /// the core also raises the window and the popup would then duplicate the
+    /// Allow/Deny dialog.
     TakeoverRequested { client_name: String },
     /// A Session ended for any reason. Published when the connection worker
     /// drops its [`ActiveSession`], so a window does not have to poll the
