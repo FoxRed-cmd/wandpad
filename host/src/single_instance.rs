@@ -224,7 +224,7 @@ pub struct IpcServer {
 
 impl IpcServer {
     /// Start the channel with the live core handles, including the snapshot
-    /// feed for a future window.
+    /// feed the Host window subscribes to.
     pub fn start(name: &str, handles: ipc::HostHandles) -> io::Result<Self> {
         Ok(Self {
             _server: ipc::Server::start(name, handles)?,
@@ -244,19 +244,54 @@ impl IpcServer {
     }
 }
 
-/// Send one legacy plain-text request to a running Host.
+/// What one legacy request produced.
 ///
-/// Kept for the CLI and the existing tests. Unknown spellings keep their old
-/// `unknown request: ...` answer; a typed protocol refusal is returned as its
-/// displayable message. An I/O error means no Host is listening on the name.
-pub fn request(name: &str, message: &str) -> io::Result<String> {
+/// The CLI needs the difference between a successful reply, a typed refusal
+/// and an unknown spelling to choose its exit code; [`request`] keeps the
+/// older string-only shape for callers and tests that do not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RequestOutcome {
+    /// The Host ran the command and this is its reply.
+    Reply(String),
+    /// The Host refused with a typed protocol error; `message` is displayable.
+    Refused {
+        /// The stable machine-readable code.
+        code: ipc::ErrorCode,
+        /// The core's English sentence.
+        message: String,
+    },
+    /// The spelling is not a command.
+    Unknown(String),
+}
+
+/// Send one legacy plain-text request and keep the outcome typed.
+///
+/// An I/O error means no Host is listening on the name.
+pub fn request_outcome(name: &str, message: &str) -> io::Result<RequestOutcome> {
     let Some(command) = ipc::Command::from_legacy(message) else {
-        return Ok(format!("unknown request: {message}"));
+        return Ok(RequestOutcome::Unknown(format!(
+            "unknown request: {message}"
+        )));
     };
     match ipc::request(name, command) {
-        Ok(text) => Ok(text),
+        Ok(text) => Ok(RequestOutcome::Reply(text)),
         Err(ClientError::Io(error)) => Err(error),
-        Err(error @ ClientError::Refused { .. }) => Ok(error.to_string()),
+        Err(ClientError::Refused { code, message }) => {
+            Ok(RequestOutcome::Refused { code, message })
+        }
+    }
+}
+
+/// Send one legacy plain-text request to a running Host.
+///
+/// Kept for the existing tests and compatibility wrapper. Unknown spellings
+/// keep their old `unknown request: ...` answer; a typed protocol refusal is
+/// returned as its displayable message. New CLI code should use
+/// [`request_outcome`] so a refusal can fail the command.
+pub fn request(name: &str, message: &str) -> io::Result<String> {
+    match request_outcome(name, message)? {
+        RequestOutcome::Reply(text) | RequestOutcome::Unknown(text) => Ok(text),
+        RequestOutcome::Refused { message, .. } => Ok(message),
     }
 }
 
