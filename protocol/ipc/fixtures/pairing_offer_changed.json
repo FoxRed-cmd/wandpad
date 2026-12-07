@@ -1,0 +1,14 @@
+{
+  "proto": 1,
+  "kind": "pairing_offer_changed",
+  "revision": 13,
+  "offer": {
+    "uri": "wandpad://pair?host=192.168.1.10&port=17321&fp=AABB&token=0123456789abcdef&name=wandpad",
+    "code": "123456",
+    "codeDisplay": "123 456",
+    "host": "192.168.1.10",
+    "port": 17321,
+    "expiresInSecs": 120,
+    "expiresAtUnixMs": 1765000120000
+  }
+}

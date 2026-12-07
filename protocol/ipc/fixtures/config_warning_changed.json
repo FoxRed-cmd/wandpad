@@ -1,0 +1,10 @@
+{
+  "proto": 1,
+  "kind": "config_warning_changed",
+  "revision": 20,
+  "warning": {
+    "code": "config_invalid",
+    "message": "config.toml is not valid Host config: expected a value",
+    "params": {}
+  }
+}

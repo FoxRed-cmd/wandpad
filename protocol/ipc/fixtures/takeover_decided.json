@@ -1,0 +1,9 @@
+{
+  "proto": 1,
+  "kind": "takeover_decided",
+  "revision": 17,
+  "id": "takeover-1",
+  "clientName": "Phone B",
+  "allowed": false,
+  "reason": "the Host denied the takeover request"
+}

@@ -350,18 +350,26 @@ struct Terminal {
 /// including early returns and panics.
 struct ActiveSession {
     status: StatusHandle,
+    client_name: String,
 }
 
 impl ActiveSession {
     fn new(status: StatusHandle, event: crate::status::SessionEvent) -> Self {
+        let client_name = event.client_name().to_owned();
         status.session_started_with(event);
-        Self { status }
+        Self {
+            status,
+            client_name,
+        }
     }
 }
 
 impl Drop for ActiveSession {
     fn drop(&mut self) {
-        self.status.session_ended();
+        self.status
+            .session_ended_with(crate::status::SessionEvent::Ended {
+                client_name: self.client_name.clone(),
+            });
     }
 }
 

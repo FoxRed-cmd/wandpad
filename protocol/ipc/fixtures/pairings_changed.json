@@ -1,0 +1,13 @@
+{
+  "proto": 1,
+  "kind": "pairings_changed",
+  "revision": 12,
+  "pairings": [
+    {
+      "id": "pair-1",
+      "name": "Phone A",
+      "capabilities": ["mouse", "keyboard", "media"],
+      "connected": false
+    }
+  ]
+}

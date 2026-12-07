@@ -170,6 +170,24 @@ pub struct PairingInfo {
     pub capabilities: Vec<Capability>,
 }
 
+/// A pairing state change a subscriber may push without polling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PairingEvent {
+    /// The offer appeared, expired, was cancelled, or was consumed.
+    OfferChanged,
+    /// A Client submitted a token/code and is waiting for Allow/Deny.
+    PendingRequested { id: String, client_name: String },
+    /// The pending request was approved, denied, expired, or withdrawn.
+    PendingDecided {
+        id: String,
+        client_name: String,
+        approved: bool,
+        reason: Option<String>,
+    },
+    /// The saved Pairing list or its capabilities changed.
+    PairingsChanged,
+}
+
 /// One persisted trust relationship.
 #[derive(Clone, Serialize, Deserialize)]
 struct StoredPairing {
@@ -233,6 +251,7 @@ pub struct PairingManager {
     path: Option<PathBuf>,
     decided: Notify,
     revocations: broadcast::Sender<String>,
+    changes: broadcast::Sender<PairingEvent>,
 }
 
 impl fmt::Debug for PairingManager {
@@ -287,6 +306,7 @@ impl PairingManager {
         pairings: Vec<StoredPairing>,
     ) -> Self {
         let (revocations, _) = broadcast::channel(16);
+        let (changes, _) = broadcast::channel(32);
         Self {
             state: Mutex::new(State {
                 advertisement,
@@ -301,7 +321,13 @@ impl PairingManager {
             path,
             decided: Notify::new(),
             revocations,
+            changes,
         }
+    }
+
+    /// Observe offer, pending-request and saved-Pairing changes.
+    pub fn subscribe_changes(&self) -> broadcast::Receiver<PairingEvent> {
+        self.changes.subscribe()
     }
 
     /// Update the address/name advertised by the next offer.
@@ -318,12 +344,13 @@ impl PairingManager {
     pub fn start_pairing(&self, now: Instant) -> PairingOffer {
         let mut state = self.lock();
         state.decisions.clear();
-        if let Some(pending) = state.pending.take() {
+        let denied = state.pending.take().map(|pending| {
             state.decisions.insert(
-                pending.id,
+                pending.id.clone(),
                 PairDecision::Denied("the Host started a new pairing offer".to_owned()),
             );
-        }
+            (pending.id, pending.client_name)
+        });
         state.offer_attempts = 0;
         let token = random_hex(16);
         let code = random_code();
@@ -337,28 +364,58 @@ impl PairingManager {
             expires_at: now + TOKEN_TTL,
         };
         state.offer = Some(offer.clone());
+        drop(state);
         self.decided.notify_waiters();
+        if let Some((id, client_name)) = denied {
+            self.publish(PairingEvent::PendingDecided {
+                id,
+                client_name,
+                approved: false,
+                reason: Some("the Host started a new pairing offer".to_owned()),
+            });
+        }
+        self.publish(PairingEvent::OfferChanged);
         offer
     }
 
     /// The live offer, or `None` once it expired (and was cleared).
     pub fn current_pairing(&self, now: Instant) -> Option<PairingOffer> {
         let mut state = self.lock();
-        prune_offer(&mut state, now);
+        self.prune_locked(&mut state, now);
         state.offer.clone()
+    }
+
+    /// Clear an expired offer and publish the change, without a read.
+    ///
+    /// The local channel calls this from its one expiry timer; the network path
+    /// keeps pruning lazily through [`PairingManager::current_pairing`].
+    pub fn expire_due(&self, now: Instant) {
+        let mut state = self.lock();
+        self.prune_locked(&mut state, now);
     }
 
     /// Drop the current offer and deny any waiting request.
     pub fn cancel_pairing(&self) {
         let mut state = self.lock();
         state.offer = None;
-        if let Some(pending) = state.pending.take() {
+        let denied = state.pending.take().map(|pending| {
             state.decisions.insert(
-                pending.id,
+                pending.id.clone(),
                 PairDecision::Denied("the Host cancelled the pairing request".to_owned()),
             );
+            (pending.id, pending.client_name)
+        });
+        drop(state);
+        if let Some((id, client_name)) = denied {
             self.decided.notify_waiters();
+            self.publish(PairingEvent::PendingDecided {
+                id,
+                client_name,
+                approved: false,
+                reason: Some("the Host cancelled the pairing request".to_owned()),
+            });
         }
+        self.publish(PairingEvent::OfferChanged);
     }
 
     /// Accept a QR token or the 6-digit code and queue it for approval.
@@ -370,7 +427,7 @@ impl PairingManager {
         now: Instant,
     ) -> PairSubmission {
         let mut state = self.lock();
-        prune_offer(&mut state, now);
+        self.prune_locked(&mut state, now);
         let Some(offer) = state.offer.as_ref() else {
             return PairSubmission::Rejected("the pairing offer expired".to_owned());
         };
@@ -409,7 +466,12 @@ impl PairingManager {
             client_name: name.to_owned(),
             remote,
         });
+        drop(state);
         self.decided.notify_waiters();
+        self.publish(PairingEvent::PendingRequested {
+            id: id.clone(),
+            client_name: name.to_owned(),
+        });
         PairSubmission::Pending { id, expires_at }
     }
 
@@ -430,7 +492,7 @@ impl PairingManager {
         now: Instant,
     ) -> Result<PairResult, PairingError> {
         let mut state = self.lock();
-        prune_offer(&mut state, now);
+        self.prune_locked(&mut state, now);
         let Some(pending) = state.pending.as_ref() else {
             return Err(PairingError::new(
                 "the pairing request is no longer waiting",
@@ -448,14 +510,22 @@ impl PairingManager {
                 pending_id.to_owned(),
                 PairDecision::Denied("the pairing offer expired".to_owned()),
             );
+            drop(state);
             self.decided.notify_waiters();
+            self.publish(PairingEvent::PendingDecided {
+                id: pending_id.to_owned(),
+                client_name,
+                approved: false,
+                reason: Some("the pairing offer expired".to_owned()),
+            });
+            self.publish(PairingEvent::OfferChanged);
             return Err(PairingError::new("the pairing offer expired"));
         }
 
         let secret = random_hex(SECRET_BYTES);
         let stored = StoredPairing {
             pairing_id: random_hex(16),
-            client_name,
+            client_name: client_name.clone(),
             secret,
             capabilities: dedupe(capabilities),
         };
@@ -468,7 +538,15 @@ impl PairingManager {
                 pending_id.to_owned(),
                 PairDecision::Denied("the Host could not store the pairing".to_owned()),
             );
+            drop(state);
             self.decided.notify_waiters();
+            self.publish(PairingEvent::PendingDecided {
+                id: pending_id.to_owned(),
+                client_name,
+                approved: false,
+                reason: Some("the Host could not store the pairing".to_owned()),
+            });
+            self.publish(PairingEvent::OfferChanged);
             return Err(error);
         }
 
@@ -486,7 +564,16 @@ impl PairingManager {
             pending_id.to_owned(),
             PairDecision::Approved(result.clone()),
         );
+        drop(state);
         self.decided.notify_waiters();
+        self.publish(PairingEvent::PendingDecided {
+            id: pending_id.to_owned(),
+            client_name,
+            approved: true,
+            reason: None,
+        });
+        self.publish(PairingEvent::OfferChanged);
+        self.publish(PairingEvent::PairingsChanged);
         Ok(result)
     }
 
@@ -500,6 +587,7 @@ impl PairingManager {
             state.pending = Some(pending);
             return false;
         }
+        let client_name = pending.client_name.clone();
         let reason = reason.trim();
         let reason = if reason.is_empty() {
             "the Host denied the pairing request"
@@ -511,7 +599,15 @@ impl PairingManager {
             pending_id.to_owned(),
             PairDecision::Denied(reason.to_owned()),
         );
+        drop(state);
         self.decided.notify_waiters();
+        self.publish(PairingEvent::PendingDecided {
+            id: pending_id.to_owned(),
+            client_name,
+            approved: false,
+            reason: Some(reason.to_owned()),
+        });
+        self.publish(PairingEvent::OfferChanged);
         true
     }
 
@@ -525,12 +621,21 @@ impl PairingManager {
             state.pending = Some(pending);
             return;
         }
+        let client_name = pending.client_name.clone();
         state.offer = None;
         state.decisions.insert(
             pending_id.to_owned(),
             PairDecision::Denied(reason.to_owned()),
         );
+        drop(state);
         self.decided.notify_waiters();
+        self.publish(PairingEvent::PendingDecided {
+            id: pending_id.to_owned(),
+            client_name,
+            approved: false,
+            reason: Some(reason.to_owned()),
+        });
+        self.publish(PairingEvent::OfferChanged);
     }
 
     /// Abandon a waiting request because its connection dropped.
@@ -546,11 +651,19 @@ impl PairingManager {
             state.pending = Some(pending);
             return;
         }
+        let client_name = pending.client_name.clone();
         state.decisions.insert(
             pending_id.to_owned(),
             PairDecision::Denied("the Client disconnected".to_owned()),
         );
+        drop(state);
         self.decided.notify_waiters();
+        self.publish(PairingEvent::PendingDecided {
+            id: pending_id.to_owned(),
+            client_name,
+            approved: false,
+            reason: Some("the Client disconnected".to_owned()),
+        });
     }
 
     /// Wait for the window to decide. The caller applies its own deadline.
@@ -661,7 +774,9 @@ impl PairingManager {
         }
         self.save(&state)?;
         state.unpersisted_revocations.retain(|id| id != pairing_id);
+        drop(state);
         let _ = self.revocations.send(pairing_id.to_owned());
+        self.publish(PairingEvent::PairingsChanged);
         Ok(true)
     }
 
@@ -703,23 +818,51 @@ impl PairingManager {
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().expect("pairing state lock")
     }
+
+    fn publish(&self, event: PairingEvent) {
+        let _ = self.changes.send(event);
+    }
+
+    /// Drop an expired offer and its pending request, publishing both.
+    fn prune_locked(&self, state: &mut State, now: Instant) {
+        let (removed, pending) = prune_offer(state, now);
+        if !removed {
+            return;
+        }
+        if let Some((id, client_name)) = pending {
+            // The decision is resolved under the lock so a waiting connection
+            // cannot miss an expiry that was already applied.
+            self.decided.notify_waiters();
+            self.publish(PairingEvent::PendingDecided {
+                id,
+                client_name,
+                approved: false,
+                reason: Some("the pairing offer expired".to_owned()),
+            });
+        }
+        self.publish(PairingEvent::OfferChanged);
+    }
 }
 
-fn prune_offer(state: &mut State, now: Instant) {
+/// Clear an expired offer; return whether it was removed and the denied
+/// pending request, if any.
+fn prune_offer(state: &mut State, now: Instant) -> (bool, Option<(String, String)>) {
     let expired = state
         .offer
         .as_ref()
         .is_some_and(|offer| now >= offer.expires_at);
     if !expired {
-        return;
+        return (false, None);
     }
     state.offer = None;
-    if let Some(pending) = state.pending.take() {
-        state.decisions.insert(
-            pending.id,
-            PairDecision::Denied("the pairing offer expired".to_owned()),
-        );
-    }
+    let Some(pending) = state.pending.take() else {
+        return (true, None);
+    };
+    state.decisions.insert(
+        pending.id.clone(),
+        PairDecision::Denied("the pairing offer expired".to_owned()),
+    );
+    (true, Some((pending.id, pending.client_name)))
 }
 
 fn verify_stored(pairing: &StoredPairing) -> Result<(), PairingError> {

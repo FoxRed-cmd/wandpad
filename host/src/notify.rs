@@ -60,6 +60,8 @@ pub fn notice_for(event: &SessionEvent, window_visible: bool) -> Option<Notice> 
             title: "Wandpad takeover requested",
             body: format!("{client_name} wants to take over; open Wandpad to allow or deny"),
         }),
+        // Endings are state the window shows, not a notification.
+        SessionEvent::Ended { .. } => None,
     }
 }
 

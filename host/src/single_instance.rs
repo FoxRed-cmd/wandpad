@@ -223,6 +223,14 @@ pub struct IpcServer {
 }
 
 impl IpcServer {
+    /// Start the channel with the live core handles, including the snapshot
+    /// feed for a future window.
+    pub fn start(name: &str, handles: ipc::HostHandles) -> io::Result<Self> {
+        Ok(Self {
+            _server: ipc::Server::start(name, handles)?,
+        })
+    }
+
     /// Start the channel with a handle to the live Sessions, so
     /// `wandpad disconnect` ends them through the same path as the footer.
     pub fn start_with_disconnect(
@@ -232,9 +240,7 @@ impl IpcServer {
         disconnects: crate::net::DisconnectHandle,
     ) -> io::Result<Self> {
         let handles = ipc::HostHandles::new(status, control, disconnects);
-        Ok(Self {
-            _server: ipc::Server::start(name, handles)?,
-        })
+        Self::start(name, handles)
     }
 }
 

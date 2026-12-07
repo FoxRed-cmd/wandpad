@@ -1,0 +1,88 @@
+# Host local channel (IPC) contract
+
+This directory is the shared contract between the Rust Host core (`wandpad.exe`)
+and the WinUI 3 Host window. It is not the phone protocol (that is `protocol/`
+at the root) and it is not an HTTP surface.
+
+## Transport
+
+- One user-scoped local channel: a named pipe on Windows, a unix socket on
+  Linux. The name is `wandpad-host-v1-<user>`; `WANDPAD_INSTANCE_NAME` overrides
+  it for tests.
+- Newline-delimited JSON. One complete message per line.
+- Every message repeats `proto`; `protocol` is `1`.
+- Every connection opens with `hello`.
+- A one-shot client (the CLI) sends one command and reads one reply.
+- A live client sends `subscribe` after `hello`. It receives exactly one
+  `snapshot`, then deltas until it disconnects. A second concurrent subscriber
+  gets the same snapshot and its own copy of every delta.
+- Field names are `camelCase`. `kind` values and enum names are `snake_case`.
+
+## Snapshot
+
+`snapshot.state` is the complete truth the window displays:
+
+| Section | Fields |
+| --- | --- |
+| `version` | core package version |
+| `listener` | `port`, `listening`, `configuredPort`, `portSource` (`config`/`override`), `restartRequired`, `overridePort` |
+| `fingerprint` | colon-separated Host identity, or `null` |
+| `session` | `count`, `summary`, `activeClient`, `activePairingId` |
+| `text` | `state`, `label`, `notice` (`code`/`message`/`params`), `textFull`, `canRestore` |
+| `pairings` | `id`, `name`, `capabilities`, `connected` |
+| `pairingOffer` | `uri`, `code`, `codeDisplay`, `host`, `port`, `expiresInSecs`, `expiresAtUnixMs`, or `null` |
+| `pairingPending` | `id`, `clientName`, `remote`, or `null` |
+| `takeoverPending` | `id`, `requester`, `activeClient`, `remote`, `expiresInSecs`, `expiresAtUnixMs`, or `null` |
+| `autostart` | `enabled`, `state` (`idle`/`applying`/`settled`/`failed`), `message` |
+| `config` | `port`, `sensitivity`, `hostLayout`, `autostart`, `startMinimized` |
+| `configWarning` | a notice, or `null` |
+
+A snapshot is also the resync message: a client that receives a newer
+`snapshot` must replace its whole state.
+
+No persisted pairing secret is ever present. The `wandpad://pair?...` URI
+necessarily carries the short-lived one-time offer token, because that is what
+the QR code is for.
+
+## Deltas
+
+Deltas are either section replacements or typed moments. Every delta carries
+`revision`; drop any delta whose revision is not greater than the revision of the
+snapshot you applied (a resync can overtake an older delta).
+
+| `kind` | Carries | Meaning |
+| --- | --- | --- |
+| `listener_changed` | `listener` | port/listener/restart state changed |
+| `session_changed` | `session` | Session count or active client changed |
+| `session_event` | `event`, `clientName`, `session` | a Session started/reconnected/took over/ended |
+| `text_changed` | `text` | full-text state or notice changed |
+| `pairings_changed` | `pairings` | saved Pairings or connected flags changed |
+| `pairing_offer_changed` | `offer` | offer created, replaced, expired or consumed |
+| `pairing_pending_changed` | `pending` | request appeared or cleared |
+| `pairing_decided` | `id`, `clientName`, `approved`, `reason` | request approved/denied/expired |
+| `takeover_pending_changed` | `pending` | request appeared or cleared |
+| `takeover_decided` | `id`, `clientName`, `allowed`, `reason` | request allowed/denied/expired |
+| `autostart_changed` | `autostart` | applying/settled/failed |
+| `config_changed` | `config` | accepted settings changed (for other subscribers) |
+| `config_warning_changed` | `warning` | startup warning raised or cleared |
+| `set_ack` | `field`, `value`, `config` | this client's `set` was accepted |
+| `config_error` | `field`, `code`, `message` | the debounced config write failed |
+
+`add` is not a message: a client sets a field with:
+
+```json
+{"proto":1,"kind":"set","field":"port","value":18000}
+```
+
+Fields: `port`, `sensitivity`, `host_layout`, `autostart`,
+`start_minimized`. The core applies the value in memory, echoes the accepted
+value in `set_ack` (and `config_changed` to other subscribers), and writes the
+file after the value has settled. An unknown field gets
+`unknown_field`; an invalid value gets `invalid_value`.
+
+## Fixtures
+
+`messages.json` indexes every message type. Every `<kind>.json` fixture is a
+hand-written example; `host/tests/ipc_fixtures.rs` validates that they parse as
+the matching direction, that their `proto` is current, and that they cover the
+index exactly. The same files are consumed by the C# bridge tests.

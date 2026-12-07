@@ -2,9 +2,11 @@
 //!
 //! The channel is a unix socket on Linux and a named pipe on Windows. It
 //! carries newline-delimited JSON: every connection opens with a version
-//! handshake, then a client sends commands and the Host answers each one. The
-//! CLI uses it today; the future Host window will use the same transport for a
-//! snapshot followed by deltas. Nothing here is HTTP or a web surface.
+//! handshake. A one-shot client (the CLI) sends one command and gets one reply;
+//! a live client subscribes and then receives one snapshot plus typed deltas
+//! until it disconnects. The wire types live in [`crate::ipc_protocol`]; this
+//! module owns the transport, the per-connection threads and the peer check.
+//! Nothing here is HTTP or a web surface.
 //!
 //! Exclusivity is *not* decided here. The lock file in
 //! [`crate::single_instance`] remains the single-instance authority; this
@@ -12,24 +14,24 @@
 //!
 //! ## Wire shape
 //!
-//! Client to Host:
-//!
 //! ```json
 //! {"proto":1,"kind":"hello"}
+//! {"proto":1,"kind":"subscribe"}
+//! {"proto":1,"kind":"set","field":"port","value":18000}
 //! {"proto":1,"kind":"status"}
 //! ```
 //!
-//! Host to client:
+//! A live connection gets:
 //!
 //! ```json
 //! {"proto":1,"kind":"hello_ok"}
-//! {"proto":1,"kind":"reply","text":"running on port 17321; ..."}
-//! {"proto":1,"kind":"error","code":"unknown_command","message":"unknown request: bogus"}
+//! {"proto":1,"kind":"snapshot","revision":7,"state":{...}}
+//! {"proto":1,"kind":"pairing_pending_changed","revision":8,"pending":{...}}
 //! ```
 //!
-//! A protocol mismatch is refused with `protocol_mismatch`; an unknown command
-//! gets a typed `unknown_command` error instead of silence. The connection is
-//! not dropped for a bad command, so the same client can retry.
+//! Deltas are section replacements or typed moments; they all carry the feed
+//! `revision` so a client can drop anything older than its snapshot. See
+//! `protocol/ipc/README.md` for the message index and fixtures.
 
 use std::io::{self, BufRead, BufReader, Write};
 use std::sync::Arc;
@@ -37,22 +39,25 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use interprocess::TryClone;
 use interprocess::local_socket::{
     GenericNamespaced, ListenerNonblockingMode, ListenerOptions, Stream, prelude::*,
 };
-use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::sync::{broadcast, mpsc, watch};
 
-use crate::net::DisconnectHandle;
-use crate::single_instance::Control;
-use crate::status::StatusHandle;
+pub use crate::ipc_protocol::*;
 
-/// The protocol version this Host and its clients speak.
-///
-/// Both halves ship together, so a mismatch is refused rather than migrated.
-pub const PROTO_VERSION: u32 = 1;
+pub use crate::live::HostHandles;
+use crate::live::LiveFeed;
+use crate::settings::ConfigField;
 
 /// How long a peer may take to send a line or read a reply.
 const IPC_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Bound the outbound command replies; a stuck client is disconnected rather
+/// than allowed to grow memory.
+const REPLY_CAPACITY: usize = 64;
 
 /// Apply the short channel timeout where the platform supports it.
 ///
@@ -74,292 +79,71 @@ fn set_timeouts(stream: &Stream) -> io::Result<()> {
     Ok(())
 }
 
-/// Commands understood by the running Host.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Command {
-    /// Ask the window to show itself.
-    Show,
-    /// One-line Host state.
-    Status,
-    /// Open the Pair page and show the window.
-    Pair,
-    /// End the active Session immediately.
-    Disconnect,
-}
-
-impl Command {
-    /// The legacy plain-text spelling used by [`crate::single_instance`].
-    pub fn from_legacy(text: &str) -> Option<Self> {
-        match text {
-            "show" => Some(Self::Show),
-            "status" => Some(Self::Status),
-            "pair" => Some(Self::Pair),
-            "disconnect" => Some(Self::Disconnect),
-            _ => None,
-        }
-    }
-
-    /// The JSON `kind` for this command.
-    pub const fn kind(self) -> &'static str {
-        match self {
-            Self::Show => "show",
-            Self::Status => "status",
-            Self::Pair => "pair",
-            Self::Disconnect => "disconnect",
-        }
-    }
-}
-
-/// One message from a client.
-///
-/// `proto` is repeated on every message so a client cannot skip the handshake
-/// and still look well-formed. New commands (and the window's snapshot and
-/// delta messages in #26) are added as variants without changing the framing.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ClientMessage {
-    Hello { proto: u32 },
-    Show { proto: u32 },
-    Status { proto: u32 },
-    Pair { proto: u32 },
-    Disconnect { proto: u32 },
-}
-
-impl ClientMessage {
-    /// A handshake for the current protocol version.
-    pub fn hello() -> Self {
-        Self::Hello {
-            proto: PROTO_VERSION,
-        }
-    }
-
-    /// A command for the current protocol version.
-    pub fn command(command: Command) -> Self {
-        match command {
-            Command::Show => Self::Show {
-                proto: PROTO_VERSION,
-            },
-            Command::Status => Self::Status {
-                proto: PROTO_VERSION,
-            },
-            Command::Pair => Self::Pair {
-                proto: PROTO_VERSION,
-            },
-            Command::Disconnect => Self::Disconnect {
-                proto: PROTO_VERSION,
-            },
-        }
-    }
-
-    /// The protocol version the message claims to speak.
-    pub fn proto(&self) -> u32 {
-        match self {
-            Self::Hello { proto }
-            | Self::Show { proto }
-            | Self::Status { proto }
-            | Self::Pair { proto }
-            | Self::Disconnect { proto } => *proto,
-        }
-    }
-
-    /// The command, if this is not the handshake.
-    pub fn as_command(&self) -> Option<Command> {
-        match self {
-            Self::Hello { .. } => None,
-            Self::Show { .. } => Some(Command::Show),
-            Self::Status { .. } => Some(Command::Status),
-            Self::Pair { .. } => Some(Command::Pair),
-            Self::Disconnect { .. } => Some(Command::Disconnect),
-        }
-    }
-
-    fn is_hello(&self) -> bool {
-        matches!(self, Self::Hello { .. })
-    }
-}
-
-/// A typed error the client can display.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ErrorCode {
-    /// The two halves speak different protocol versions.
-    ProtocolMismatch,
-    /// The connection did not open with `hello`.
-    HandshakeRequired,
-    /// A syntactically valid message named a command this Host does not know.
-    UnknownCommand,
-    /// The line was not a valid protocol message.
-    BadRequest,
-    /// The peer is not the OS user that owns the Host.
-    Forbidden,
-}
-
-/// One message from the Host.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ServerMessage {
-    HelloOk {
-        proto: u32,
-    },
-    Reply {
-        proto: u32,
-        text: String,
-    },
-    Error {
-        proto: u32,
-        code: ErrorCode,
-        message: String,
-    },
-}
-
-impl ServerMessage {
-    fn hello_ok() -> Self {
-        Self::HelloOk {
-            proto: PROTO_VERSION,
-        }
-    }
-
-    fn reply(text: impl Into<String>) -> Self {
-        Self::Reply {
-            proto: PROTO_VERSION,
-            text: text.into(),
-        }
-    }
-
-    fn error(code: ErrorCode, message: impl Into<String>) -> Self {
-        Self::Error {
-            proto: PROTO_VERSION,
-            code,
-            message: message.into(),
-        }
-    }
-
-    /// The typed error code, if this is an error.
-    pub fn error_code(&self) -> Option<ErrorCode> {
-        match self {
-            Self::Error { code, .. } => Some(*code),
-            _ => None,
-        }
-    }
-}
-
-/// A malformed or refused client message.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProtocolError {
-    pub code: ErrorCode,
-    pub message: String,
-}
-
-impl ProtocolError {
-    fn new(code: ErrorCode, message: impl Into<String>) -> Self {
-        Self {
-            code,
-            message: message.into(),
-        }
-    }
-
-    fn bad_request(message: impl Into<String>) -> Self {
-        Self::new(ErrorCode::BadRequest, message)
-    }
-
-    fn mismatch(proto: u32) -> Self {
-        Self::new(
-            ErrorCode::ProtocolMismatch,
-            format!(
-                "protocol version {proto} is not supported; this Host speaks version {PROTO_VERSION}"
-            ),
-        )
-    }
-
-    fn unknown_command(kind: &str) -> Self {
-        Self::new(
-            ErrorCode::UnknownCommand,
-            format!("unknown request: {kind}"),
-        )
-    }
-
-    fn handshake_required() -> Self {
-        Self::new(
-            ErrorCode::HandshakeRequired,
-            "the connection must open with a hello handshake",
-        )
-    }
-}
-
-/// Parse one JSON line into a client message.
-///
-/// The envelope is inspected before the typed enum so a valid JSON line with an
-/// unknown `kind` becomes [`ErrorCode::UnknownCommand`] rather than a generic
-/// deserialize failure.
-pub fn parse_client_message(line: &str) -> Result<ClientMessage, ProtocolError> {
-    let value: serde_json::Value = serde_json::from_str(line)
-        .map_err(|error| ProtocolError::bad_request(format!("invalid JSON: {error}")))?;
-    let kind = value
-        .get("kind")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| ProtocolError::bad_request("the message has no string \"kind\""))?
-        .to_owned();
-
-    match kind.as_str() {
-        "hello" | "show" | "status" | "pair" | "disconnect" => serde_json::from_value(value)
-            .map_err(|error| {
-                ProtocolError::bad_request(format!("invalid {kind} message: {error}"))
-            }),
-        _ => Err(ProtocolError::unknown_command(&kind)),
-    }
-}
-
-/// The core handles a connection may touch.
-#[derive(Clone)]
-pub struct HostHandles {
-    status: StatusHandle,
-    control: Arc<Control>,
-    disconnects: DisconnectHandle,
-}
-
-impl HostHandles {
-    /// Bundle the live core handles for the channel.
-    pub fn new(status: StatusHandle, control: Arc<Control>, disconnects: DisconnectHandle) -> Self {
-        Self {
-            status,
-            control,
-            disconnects,
-        }
-    }
-}
-
-/// Run one command against the core.
+/// Run one legacy command against the core.
 pub fn dispatch(command: Command, handles: &HostHandles) -> ServerMessage {
     let text = match command {
         Command::Show => {
-            handles.control.request_show();
+            handles.control().request_show();
             "ok".to_owned()
         }
-        Command::Status => handles.status.summary(),
+        Command::Status => handles.status().summary(),
         Command::Pair => {
-            handles.control.request_pair();
+            handles.control().request_pair();
             "opening the Pair page".to_owned()
         }
         Command::Disconnect => {
             // An idle Host must not claim a Session was ended.
-            if handles.status.is_active() {
-                handles.disconnects.disconnect_all();
+            if handles.status().is_active() {
+                handles.disconnects().disconnect_all();
                 "disconnected".to_owned()
             } else {
                 "no active Session".to_owned()
             }
         }
     };
-    ServerMessage::reply(text)
+    ServerMessage::Reply {
+        proto: PROTO_VERSION,
+        text,
+    }
+}
+
+/// Apply one field-level `set`, returning the accepted value or a typed error.
+pub fn dispatch_set(field: &str, value: &Value, handles: &HostHandles) -> ServerMessage {
+    let field = match parse_config_field(field, value.clone()) {
+        Ok(field) => field,
+        Err(error) => {
+            return ServerMessage::Error {
+                proto: PROTO_VERSION,
+                code: error.code,
+                message: error.message,
+            };
+        }
+    };
+    match handles.apply_set(field.clone()) {
+        Ok(config) => ServerMessage::SetAck {
+            proto: PROTO_VERSION,
+            field: field.name().to_owned(),
+            value: field.value_json(),
+            config: crate::ipc_protocol::config_view(&config),
+        },
+        Err(error) => ServerMessage::Error {
+            proto: PROTO_VERSION,
+            code: ErrorCode::InvalidValue,
+            message: error.message,
+        },
+    }
 }
 
 /// The listening side of the local channel.
 ///
 /// The accept loop is nonblocking and every client runs on its own detached
-/// thread, so a silent client cannot block status or shutdown.
+/// thread, so a silent client cannot block status or shutdown. One [`LiveFeed`]
+/// per Host broadcasts deltas to every subscriber without copying per client.
 pub struct Server {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    feed: Arc<LiveFeed>,
+    handles: HostHandles,
 }
 
 impl Server {
@@ -371,20 +155,24 @@ impl Server {
             .nonblocking(ListenerNonblockingMode::Accept)
             .create_sync()?;
 
+        let feed = Arc::new(LiveFeed::start(handles.clone()));
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
+        let thread_handles = handles.clone();
+        let thread_feed = Arc::clone(&feed);
         let thread = thread::Builder::new()
             .name("wandpad-ipc".to_owned())
             .spawn(move || {
                 while !thread_stop.load(Ordering::SeqCst) {
                     match listener.accept() {
                         Ok(stream) => {
-                            let handles = handles.clone();
+                            let handles = thread_handles.clone();
+                            let feed = Arc::clone(&thread_feed);
                             // A client is served on its own thread, so a silent
                             // one cannot stall other requests.
                             let _ = thread::Builder::new()
                                 .name("wandpad-ipc-client".to_owned())
-                                .spawn(move || serve_connection(stream, &handles));
+                                .spawn(move || serve_connection(stream, &handles, &feed));
                         }
                         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(20));
@@ -397,6 +185,8 @@ impl Server {
         Ok(Self {
             stop,
             thread: Some(thread),
+            feed,
+            handles,
         })
     }
 }
@@ -409,42 +199,63 @@ impl Drop for Server {
             // this join is bounded. Clients run on detached workers.
             let _ = thread.join();
         }
+        self.feed.stop();
+        self.handles.shutdown();
     }
 }
 
-fn serve_connection(stream: Stream, handles: &HostHandles) {
+fn serve_connection(stream: Stream, handles: &HostHandles, feed: &Arc<LiveFeed>) {
     if let Err(error) = peer::ensure_same_user(&stream) {
         let mut stream = stream;
         let _ = stream.set_send_timeout(Some(IPC_TIMEOUT));
         let _ = write_message(
             &mut stream,
-            &ServerMessage::error(ErrorCode::Forbidden, error.to_string()),
+            &ServerMessage::Error {
+                proto: PROTO_VERSION,
+                code: ErrorCode::Forbidden,
+                message: error.to_string(),
+            },
         );
         return;
     }
 
     let _ = set_timeouts(&stream);
+    let writer_stream = match stream.try_clone() {
+        Ok(stream) => stream,
+        Err(_) => return,
+    };
+
+    let (replies, reply_rx) = mpsc::channel::<ServerMessage>(REPLY_CAPACITY);
+    let (stop_writer, stop_rx) = watch::channel(false);
+    let deltas = feed.subscribe();
+    let writer_feed = Arc::clone(feed);
+    let writer = thread::Builder::new()
+        .name("wandpad-ipc-writer".to_owned())
+        .spawn(move || writer_loop(writer_stream, reply_rx, deltas, writer_feed, stop_rx));
 
     let mut stream = BufReader::new(stream);
     let mut hello_seen = false;
+    let mut subscribed = false;
 
     loop {
         let mut line = String::new();
         match stream.read_line(&mut line) {
-            Ok(0) | Err(_) => return,
+            Ok(0) | Err(_) => break,
             Ok(_) => {}
         }
 
         let message = match parse_client_message(line.trim()) {
             Ok(message) => message,
             Err(error) => {
-                if write_message(
-                    stream.get_mut(),
-                    &ServerMessage::error(error.code, error.message),
-                )
-                .is_err()
+                if replies
+                    .blocking_send(ServerMessage::Error {
+                        proto: PROTO_VERSION,
+                        code: error.code,
+                        message: error.message,
+                    })
+                    .is_err()
                 {
-                    return;
+                    break;
                 }
                 continue;
             }
@@ -453,28 +264,34 @@ fn serve_connection(stream: Stream, handles: &HostHandles) {
         if message.is_hello() {
             if hello_seen {
                 let error = ProtocolError::bad_request("the hello handshake was already completed");
-                if write_message(
-                    stream.get_mut(),
-                    &ServerMessage::error(error.code, error.message),
-                )
-                .is_err()
+                if replies
+                    .blocking_send(ServerMessage::Error {
+                        proto: PROTO_VERSION,
+                        code: error.code,
+                        message: error.message,
+                    })
+                    .is_err()
                 {
-                    return;
+                    break;
                 }
                 continue;
             }
             if message.proto() != PROTO_VERSION {
-                let _ = write_message(
-                    stream.get_mut(),
-                    &ServerMessage::error(
-                        ErrorCode::ProtocolMismatch,
-                        ProtocolError::mismatch(message.proto()).message,
-                    ),
-                );
-                return;
+                let error = ProtocolError::mismatch(message.proto());
+                let _ = replies.blocking_send(ServerMessage::Error {
+                    proto: PROTO_VERSION,
+                    code: error.code,
+                    message: error.message,
+                });
+                break;
             }
-            if write_message(stream.get_mut(), &ServerMessage::hello_ok()).is_err() {
-                return;
+            if replies
+                .blocking_send(ServerMessage::HelloOk {
+                    proto: PROTO_VERSION,
+                })
+                .is_err()
+            {
+                break;
             }
             hello_seen = true;
             // A window connection is long-lived; only the handshake is guarded
@@ -485,31 +302,149 @@ fn serve_connection(stream: Stream, handles: &HostHandles) {
 
         if !hello_seen {
             let error = ProtocolError::handshake_required();
-            let _ = write_message(
-                stream.get_mut(),
-                &ServerMessage::error(error.code, error.message),
-            );
-            return;
+            let _ = replies.blocking_send(ServerMessage::Error {
+                proto: PROTO_VERSION,
+                code: error.code,
+                message: error.message,
+            });
+            break;
         }
         if message.proto() != PROTO_VERSION {
-            let _ = write_message(
-                stream.get_mut(),
-                &ServerMessage::error(
-                    ErrorCode::ProtocolMismatch,
-                    ProtocolError::mismatch(message.proto()).message,
-                ),
-            );
-            return;
+            let error = ProtocolError::mismatch(message.proto());
+            let _ = replies.blocking_send(ServerMessage::Error {
+                proto: PROTO_VERSION,
+                code: error.code,
+                message: error.message,
+            });
+            break;
+        }
+
+        if message.is_subscribe() {
+            if subscribed {
+                let error = ProtocolError::bad_request("the connection is already subscribed");
+                let _ = replies.blocking_send(ServerMessage::Error {
+                    proto: PROTO_VERSION,
+                    code: error.code,
+                    message: error.message,
+                });
+                continue;
+            }
+            let (revision, state) = feed.snapshot();
+            if replies
+                .blocking_send(ServerMessage::Snapshot {
+                    proto: PROTO_VERSION,
+                    revision,
+                    state: Box::new(state),
+                })
+                .is_err()
+            {
+                break;
+            }
+            subscribed = true;
+            continue;
+        }
+
+        if let Some(set) = message.as_set() {
+            let response = match set {
+                Ok(field) => dispatch_set(field.name(), &field.value_json(), handles),
+                Err(error) => ServerMessage::Error {
+                    proto: PROTO_VERSION,
+                    code: error.code,
+                    message: error.message,
+                },
+            };
+            if replies.blocking_send(response).is_err() {
+                break;
+            }
+            continue;
         }
 
         let Some(command) = message.as_command() else {
             continue;
         };
         let response = dispatch(command, handles);
-        if write_message(stream.get_mut(), &response).is_err() {
-            return;
+        if replies.blocking_send(response).is_err() {
+            break;
         }
     }
+
+    let _ = stop_writer.send(true);
+    drop(replies);
+    if let Ok(writer) = writer {
+        let _ = writer.join();
+    }
+}
+
+fn writer_loop(
+    mut stream: Stream,
+    mut replies: mpsc::Receiver<ServerMessage>,
+    mut deltas: broadcast::Receiver<ServerMessage>,
+    feed: Arc<LiveFeed>,
+    mut stop: watch::Receiver<bool>,
+) {
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(_) => return,
+    };
+    runtime.block_on(async move {
+        // Until the first snapshot is written, every queued delta is stale.
+        let mut floor = u64::MAX;
+        loop {
+            tokio::select! {
+                message = replies.recv() => {
+                    let Some(message) = message else { break };
+                    if let ServerMessage::Snapshot { revision, .. } = &message {
+                        floor = *revision;
+                    }
+                    if write_message(&mut stream, &message).is_err() {
+                        break;
+                    }
+                }
+                message = deltas.recv() => {
+                    match message {
+                        Ok(message) => {
+                            if let Some(revision) = message.revision()
+                                && revision <= floor
+                            {
+                                continue;
+                            }
+                            if write_message(&mut stream, &message).is_err() {
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            // The client is too slow. Replace the backlog with
+                            // the current truth instead of growing memory.
+                            let (revision, state) = feed.snapshot();
+                            floor = revision;
+                            let snapshot = ServerMessage::Snapshot {
+                                proto: PROTO_VERSION,
+                                revision,
+                                state: Box::new(state),
+                            };
+                            if write_message(&mut stream, &snapshot).is_err() {
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                _ = stop.changed() => {
+                    // Flush the last error/reply the reader queued before it
+                    // closed; a refused handshake must reach the client.
+                    while let Ok(message) = replies.try_recv() {
+                        if write_message(&mut stream, &message).is_err() {
+                            break;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    });
 }
 
 fn write_message(stream: &mut Stream, message: &ServerMessage) -> io::Result<()> {
@@ -517,48 +452,6 @@ fn write_message(stream: &mut Stream, message: &ServerMessage) -> io::Result<()>
     line.push(b'\n');
     stream.write_all(&line)?;
     stream.flush()
-}
-
-/// Why a client could not complete a command.
-#[derive(Debug)]
-pub enum ClientError {
-    /// The channel is not there or the transport failed.
-    Io(io::Error),
-    /// The Host answered with a typed refusal a user can read.
-    Refused { code: ErrorCode, message: String },
-}
-
-impl std::fmt::Display for ClientError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Io(error) => write!(formatter, "{error}"),
-            Self::Refused { message, .. } => write!(formatter, "{message}"),
-        }
-    }
-}
-
-impl std::error::Error for ClientError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Io(error) => Some(error),
-            Self::Refused { .. } => None,
-        }
-    }
-}
-
-impl From<io::Error> for ClientError {
-    fn from(error: io::Error) -> Self {
-        Self::Io(error)
-    }
-}
-
-impl From<ProtocolError> for ClientError {
-    fn from(error: ProtocolError) -> Self {
-        Self::Refused {
-            code: error.code,
-            message: error.message,
-        }
-    }
 }
 
 /// A connected, handshaken client.
@@ -590,6 +483,51 @@ impl Client {
         }
     }
 
+    /// Connect for a long-lived subscription: no short read timeout after the
+    /// handshake, so `next` waits for real deltas.
+    pub fn connect_live(name: &str) -> Result<Self, ClientError> {
+        let client = Self::connect(name)?;
+        // Windows named pipes reject I/O timeouts; the live stream simply
+        // blocks until a delta arrives there.
+        match client.stream.get_ref().set_recv_timeout(None) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::Unsupported => {}
+            Err(error) => return Err(ClientError::Io(error)),
+        }
+        Ok(client)
+    }
+
+    /// Ask for the snapshot and start the delta stream.
+    pub fn subscribe(&mut self) -> Result<HostSnapshot, ClientError> {
+        self.send(&ClientMessage::subscribe())?;
+        loop {
+            match self.read()? {
+                ServerMessage::Snapshot { state, .. } => return Ok(*state),
+                ServerMessage::Error { code, message, .. } => {
+                    return Err(ClientError::Refused { code, message });
+                }
+                _ => continue,
+            }
+        }
+    }
+
+    /// Send one field-level `set` and read its echo or typed error.
+    pub fn set(&mut self, field: ConfigField) -> Result<ServerMessage, ClientError> {
+        self.send(&ClientMessage::set(field))?;
+        self.read()
+    }
+
+    /// Send a `set` with an untyped field/value pair; used to test refusals and
+    /// by a bridge that has not mapped the field yet.
+    pub fn set_raw(&mut self, field: &str, value: Value) -> Result<ServerMessage, ClientError> {
+        self.send(&ClientMessage::Set {
+            proto: PROTO_VERSION,
+            field: field.to_owned(),
+            value,
+        })?;
+        self.read()
+    }
+
     /// Send one command and return the Host's plain-text reply.
     pub fn command(&mut self, command: Command) -> Result<String, ClientError> {
         self.send(&ClientMessage::command(command))?;
@@ -602,6 +540,22 @@ impl Client {
                 io::ErrorKind::InvalidData,
                 format!("unexpected command reply: {other:?}"),
             ))),
+        }
+    }
+
+    /// Read the next message; used by one-shot tests and the window bridge.
+    pub fn next_message(&mut self) -> Result<ServerMessage, ClientError> {
+        self.read()
+    }
+
+    /// Change the socket read timeout; `None` blocks until data arrives.
+    ///
+    /// Windows named pipes report `Unsupported`; that is not an error there.
+    pub fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        match self.stream.get_ref().set_recv_timeout(timeout) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::Unsupported => Ok(()),
+            Err(error) => Err(error),
         }
     }
 
@@ -843,18 +797,18 @@ mod tests {
 
     struct Started {
         server: Server,
-        status: StatusHandle,
-        control: Arc<Control>,
+        status: crate::status::StatusHandle,
+        control: Arc<crate::single_instance::Control>,
         signals: tokio::sync::broadcast::Receiver<()>,
         name: String,
     }
 
     fn start() -> Started {
         let name = unique_name();
-        let status = StatusHandle::new(17321);
+        let status = crate::status::StatusHandle::new(17321);
         status.set_listening(17321);
-        let control = Control::new();
-        let (disconnects, signals) = DisconnectHandle::new();
+        let control = crate::single_instance::Control::new();
+        let (disconnects, signals) = crate::net::DisconnectHandle::new();
         let server = Server::start(
             &name,
             HostHandles::new(status.clone(), Arc::clone(&control), disconnects),
@@ -922,7 +876,40 @@ mod tests {
         let raw = read_line(&mut stream);
         assert!(raw.ends_with('\n'), "every reply is one complete line");
         let reply: ServerMessage = serde_json::from_str(raw.trim()).expect("valid JSON reply");
-        assert_eq!(reply, ServerMessage::reply(started.status.summary()));
+        assert_eq!(
+            reply,
+            ServerMessage::Reply {
+                proto: PROTO_VERSION,
+                text: started.status.summary()
+            }
+        );
+        drop(started.server);
+    }
+
+    #[test]
+    fn a_live_subscription_receives_a_snapshot_and_a_delta() {
+        let started = start();
+        let mut stream = connect(&started.name);
+        handshake(&mut stream);
+        send(&mut stream, r#"{"proto":1,"kind":"subscribe"}"#);
+        let first = read_message(&mut stream);
+        let ServerMessage::Snapshot { state, .. } = first else {
+            panic!("the first live message must be a snapshot, got {first:?}");
+        };
+        assert!(state.listener.listening);
+        assert_eq!(state.listener.port, 17321);
+
+        started
+            .status
+            .session_started_with(crate::status::SessionEvent::Started {
+                client_name: "Phone A".to_owned(),
+            });
+        let delta = read_message(&mut stream);
+        assert!(
+            matches!(delta, ServerMessage::SessionEvent { .. })
+                || matches!(delta, ServerMessage::SessionChanged { .. }),
+            "a session start must arrive as a delta, got {delta:?}"
+        );
         drop(started.server);
     }
 
@@ -963,7 +950,10 @@ mod tests {
         send(&mut stream, r#"{"proto":1,"kind":"status"}"#);
         assert_eq!(
             read_message(&mut stream),
-            ServerMessage::reply(started.status.summary())
+            ServerMessage::Reply {
+                proto: PROTO_VERSION,
+                text: started.status.summary()
+            }
         );
         drop(started.server);
     }
@@ -1011,24 +1001,68 @@ mod tests {
         send(&mut stream, r#"{"proto":1,"kind":"disconnect"}"#);
         assert_eq!(
             read_message(&mut stream),
-            ServerMessage::reply("no active Session")
+            ServerMessage::Reply {
+                proto: PROTO_VERSION,
+                text: "no active Session".to_owned()
+            }
         );
 
         started.status.session_started();
         send(&mut stream, r#"{"proto":1,"kind":"disconnect"}"#);
         assert_eq!(
             read_message(&mut stream),
-            ServerMessage::reply("disconnected")
+            ServerMessage::Reply {
+                proto: PROTO_VERSION,
+                text: "disconnected".to_owned()
+            }
         );
         assert!(started.signals.try_recv().is_ok());
 
         send(&mut stream, r#"{"proto":1,"kind":"pair"}"#);
         assert_eq!(
             read_message(&mut stream),
-            ServerMessage::reply("opening the Pair page")
+            ServerMessage::Reply {
+                proto: PROTO_VERSION,
+                text: "opening the Pair page".to_owned()
+            }
         );
         assert!(started.control.take_pair_request());
         assert!(started.control.take_show_request());
+        drop(started.server);
+    }
+
+    #[test]
+    fn a_set_echoes_the_accepted_value() {
+        let started = start();
+        let mut client = Client::connect(&started.name).expect("handshake");
+        let response = client
+            .set(ConfigField::Sensitivity(1.5))
+            .expect("set sensitivity");
+        let ServerMessage::SetAck { field, value, .. } = response else {
+            panic!("a set must be acknowledged, got {response:?}");
+        };
+        assert_eq!(field, "sensitivity");
+        assert_eq!(value, serde_json::json!(1.5));
+        drop(started.server);
+    }
+
+    #[test]
+    fn an_unknown_set_field_is_a_typed_error() {
+        let started = start();
+        let mut client = Client::connect(&started.name).expect("handshake");
+        let response = client
+            .set(ConfigField::Sensitivity(1.0))
+            .expect("set sensitivity");
+        assert!(matches!(response, ServerMessage::SetAck { .. }));
+
+        let mut stream = connect(&started.name);
+        handshake(&mut stream);
+        send(
+            &mut stream,
+            r#"{"proto":1,"kind":"set","field":"bogus","value":1}"#,
+        );
+        let reply = read_message(&mut stream);
+        assert_eq!(reply.error_code(), Some(ErrorCode::UnknownField));
         drop(started.server);
     }
 

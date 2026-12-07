@@ -116,6 +116,26 @@ pub struct Eviction {
     pub code: EvictionCode,
 }
 
+/// A takeover state change a subscriber may push without polling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TakeoverEvent {
+    /// The active Session changed (started, ended, or was replaced).
+    ActiveChanged,
+    /// A client asked to take over and the window should ask the user.
+    Requested {
+        id: String,
+        client_name: String,
+        active_client: String,
+    },
+    /// The request was allowed, denied, expired, or withdrawn.
+    Decided {
+        id: String,
+        client_name: String,
+        allowed: bool,
+        reason: Option<String>,
+    },
+}
+
 #[derive(Debug)]
 struct PendingTakeover {
     request: TakeoverRequest,
@@ -146,6 +166,7 @@ pub struct Arbiter {
     /// no waiter is registered is still observed on the next `changed()`.
     decided: watch::Sender<u64>,
     evictions: broadcast::Sender<Eviction>,
+    changes: broadcast::Sender<TakeoverEvent>,
 }
 
 impl Default for Arbiter {
@@ -169,12 +190,23 @@ impl Arbiter {
     /// An arbiter with no Session and no pending request.
     pub fn new() -> Self {
         let (evictions, _) = broadcast::channel(16);
+        let (changes, _) = broadcast::channel(32);
         let (decided, _) = watch::channel(0u64);
         Self {
             state: Mutex::new(State::default()),
             decided,
             evictions,
+            changes,
         }
+    }
+
+    /// Observe active-Session and takeover-request changes.
+    pub fn subscribe_changes(&self) -> broadcast::Receiver<TakeoverEvent> {
+        self.changes.subscribe()
+    }
+
+    fn publish(&self, event: TakeoverEvent) {
+        let _ = self.changes.send(event);
     }
 
     /// Admit a connection that already proved its Pairing secret.
@@ -187,6 +219,7 @@ impl Arbiter {
         let mut state = self.lock();
         let mut superseded = None;
         let mut eviction = None;
+        let mut denied_pending = None;
         if let Some(active) = state.active.clone() {
             if active.pairing_id != pairing_id {
                 return Admission::Busy {
@@ -215,6 +248,10 @@ impl Arbiter {
         {
             // A takeover request aimed at the stale Session is no longer a
             // meaningful question once its own Pairing came back.
+            denied_pending = Some((
+                pending.request.id.clone(),
+                pending.request.client_name.clone(),
+            ));
             self.settle(
                 &mut state,
                 &pending.request.id,
@@ -227,6 +264,15 @@ impl Arbiter {
         if let Some(eviction) = eviction {
             let _ = self.evictions.send(eviction);
         }
+        if let Some((id, client_name)) = denied_pending {
+            self.publish(TakeoverEvent::Decided {
+                id,
+                client_name,
+                allowed: false,
+                reason: Some("the Host reconnected with the same Pairing".to_owned()),
+            });
+        }
+        self.publish(TakeoverEvent::ActiveChanged);
         Admission::Admitted {
             session_id,
             superseded,
@@ -298,7 +344,13 @@ impl Arbiter {
             request: request.clone(),
             expires_at,
         });
+        drop(state);
         self.wake();
+        self.publish(TakeoverEvent::Requested {
+            id: request.id.clone(),
+            client_name: request.client_name.clone(),
+            active_client: request.active_client.clone(),
+        });
         RequestOutcome::Pending {
             request_id: request.id,
             expires_at,
@@ -328,11 +380,27 @@ impl Arbiter {
             let decision = TakeoverDecision::Denied {
                 reason: "the Host is no longer busy".to_owned(),
             };
+            let (id, client_name) = (
+                pending.request.id.clone(),
+                pending.request.client_name.clone(),
+            );
             self.settle(&mut state, request_id, decision.clone());
+            drop(state);
+            self.publish(TakeoverEvent::Decided {
+                id,
+                client_name,
+                allowed: false,
+                reason: Some("the Host is no longer busy".to_owned()),
+            });
+            self.publish(TakeoverEvent::ActiveChanged);
             return Ok(decision);
         };
 
         let reason = format!("taken over by {}", pending.request.client_name);
+        let (request_id_owned, requester) = (
+            pending.request.id.clone(),
+            pending.request.client_name.clone(),
+        );
         state.next_session += 1;
         let session_id = state.next_session;
         state.active = Some(ActiveSession {
@@ -347,11 +415,19 @@ impl Arbiter {
         };
         self.settle(&mut state, request_id, decision.clone());
         drop(state);
+        let reason_for_event = reason.clone();
         let _ = self.evictions.send(Eviction {
             session_id: old.id,
             reason,
             code: EvictionCode::Takeover,
         });
+        self.publish(TakeoverEvent::Decided {
+            id: request_id_owned,
+            client_name: requester,
+            allowed: true,
+            reason: Some(reason_for_event),
+        });
+        self.publish(TakeoverEvent::ActiveChanged);
         Ok(decision)
     }
 
@@ -370,6 +446,10 @@ impl Arbiter {
         } else {
             reason.trim()
         };
+        let (id, client_name) = (
+            pending.request.id.clone(),
+            pending.request.client_name.clone(),
+        );
         self.settle(
             &mut state,
             request_id,
@@ -377,6 +457,13 @@ impl Arbiter {
                 reason: reason.to_owned(),
             },
         );
+        drop(state);
+        self.publish(TakeoverEvent::Decided {
+            id,
+            client_name,
+            allowed: false,
+            reason: Some(reason.to_owned()),
+        });
         true
     }
 
@@ -390,6 +477,10 @@ impl Arbiter {
             state.pending = Some(pending);
             return;
         }
+        let (id, client_name) = (
+            pending.request.id.clone(),
+            pending.request.client_name.clone(),
+        );
         self.settle(
             &mut state,
             request_id,
@@ -397,6 +488,55 @@ impl Arbiter {
                 reason: reason.to_owned(),
             },
         );
+        drop(state);
+        self.publish(TakeoverEvent::Decided {
+            id,
+            client_name,
+            allowed: false,
+            reason: Some(reason.to_owned()),
+        });
+    }
+
+    /// Expire the pending request if its 30-second deadline has passed.
+    ///
+    /// The local channel owns one timer, so this is the same expiry the network
+    /// heartbeat applies, just without a poll.
+    pub fn expire_due(&self, now: Instant) -> bool {
+        let mut state = self.lock();
+        let expired = state
+            .pending
+            .as_ref()
+            .is_some_and(|pending| now >= pending.expires_at);
+        if !expired {
+            return false;
+        }
+        let Some(pending) = state.pending.take() else {
+            return false;
+        };
+        let reason = "the takeover request expired".to_owned();
+        self.settle(
+            &mut state,
+            &pending.request.id,
+            TakeoverDecision::Denied {
+                reason: reason.clone(),
+            },
+        );
+        drop(state);
+        self.publish(TakeoverEvent::Decided {
+            id: pending.request.id,
+            client_name: pending.request.client_name,
+            allowed: false,
+            reason: Some(reason),
+        });
+        true
+    }
+
+    /// The pending request and its decision deadline, for a countdown.
+    pub fn pending_deadline(&self) -> Option<(TakeoverRequest, Instant)> {
+        self.lock()
+            .pending
+            .as_ref()
+            .map(|pending| (pending.request.clone(), pending.expires_at))
     }
 
     /// Wait for Allow/Deny. The caller applies its own deadline.
@@ -446,22 +586,38 @@ impl Arbiter {
             .as_ref()
             .is_some_and(|active| active.id == session_id)
         {
+            drop(state);
             self.wake();
             return;
         }
         state.active = None;
         let pending = state.pending.take();
-        if let Some(pending) = pending {
+        let denied = pending.as_ref().map(|pending| {
+            let reason = "the Host is no longer busy".to_owned();
             self.settle(
                 &mut state,
                 &pending.request.id,
                 TakeoverDecision::Denied {
-                    reason: "the Host is no longer busy".to_owned(),
+                    reason: reason.clone(),
                 },
             );
-        } else {
-            self.wake();
+            (
+                pending.request.id.clone(),
+                pending.request.client_name.clone(),
+                reason,
+            )
+        });
+        drop(state);
+        self.wake();
+        if let Some((id, client_name, reason)) = denied {
+            self.publish(TakeoverEvent::Decided {
+                id,
+                client_name,
+                allowed: false,
+                reason: Some(reason),
+            });
         }
+        self.publish(TakeoverEvent::ActiveChanged);
     }
 
     /// The requester vanished without consuming its decision.
@@ -471,13 +627,20 @@ impl Arbiter {
     /// grant is left owning the Host with no connection behind it.
     pub fn cancel_wait(&self, request_id: &str) {
         let mut state = self.lock();
-        if state
+        let withdrawn = state
             .pending
             .as_ref()
-            .is_some_and(|pending| pending.request.id == request_id)
-        {
+            .filter(|pending| pending.request.id == request_id)
+            .map(|pending| {
+                (
+                    pending.request.id.clone(),
+                    pending.request.client_name.clone(),
+                )
+            });
+        if withdrawn.is_some() {
             state.pending = None;
         }
+        let mut active_changed = false;
         if let Some(TakeoverDecision::Allowed { session_id, .. }) =
             state.decisions.remove(request_id)
             && state
@@ -486,6 +649,7 @@ impl Arbiter {
                 .is_some_and(|active| active.id == session_id)
         {
             state.active = None;
+            active_changed = true;
             state.stopped.insert(session_id);
             if let Some(pending) = state.pending.take() {
                 self.settle(
@@ -497,7 +661,19 @@ impl Arbiter {
                 );
             }
         }
+        drop(state);
         self.wake();
+        if let Some((id, client_name)) = withdrawn {
+            self.publish(TakeoverEvent::Decided {
+                id,
+                client_name,
+                allowed: false,
+                reason: Some("the requester disconnected".to_owned()),
+            });
+        }
+        if active_changed {
+            self.publish(TakeoverEvent::ActiveChanged);
+        }
     }
 
     /// Subscribe to targeted eviction notices.

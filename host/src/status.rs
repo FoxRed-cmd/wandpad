@@ -35,6 +35,40 @@ pub enum SessionEvent {
     /// The publisher only emits this when the window was not visible (hidden
     /// or minimized), so it always deserves a notification.
     TakeoverRequested { client_name: String },
+    /// A Session ended for any reason. Published when the connection worker
+    /// drops its [`ActiveSession`], so a window does not have to poll the
+    /// count to notice.
+    Ended { client_name: String },
+}
+
+impl SessionEvent {
+    /// The Client name every lifecycle event carries.
+    pub fn client_name(&self) -> &str {
+        match self {
+            Self::Started { client_name }
+            | Self::Reconnected { client_name }
+            | Self::Takeover { client_name }
+            | Self::TakeoverRequested { client_name }
+            | Self::Ended { client_name } => client_name,
+        }
+    }
+}
+
+/// A non-lifecycle piece of [`HostStatus`] that changed.
+///
+/// Deliberately coarse: a subscriber re-reads the snapshot instead of trying to
+/// reconstruct partial state. The local channel uses it to push section deltas
+/// without polling, and the notification path keeps using [`SessionEvent`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StatusChange {
+    /// The listener bound, stopped, or its port changed.
+    Listener,
+    /// The full-text state, notice, or `text_full` value changed.
+    Text,
+    /// The Host identity fingerprint became known.
+    Identity,
+    /// The Session count changed in a way without a [`SessionEvent`].
+    Session,
 }
 
 /// One immutable view of the Host at a point in time.
@@ -136,6 +170,7 @@ pub struct StatusHandle {
     inner: Arc<Mutex<HostStatus>>,
     text_full: TextFull,
     events: broadcast::Sender<SessionEvent>,
+    changes: broadcast::Sender<StatusChange>,
     /// True only while the window is shown and not minimized.
     ///
     /// The window updates it on every UI pass; the net layer and the notifier
@@ -148,6 +183,7 @@ impl StatusHandle {
     /// A handle that is not listening yet and knows nothing about full text.
     pub fn new(port: u16) -> Self {
         let (events, _) = broadcast::channel(16);
+        let (changes, _) = broadcast::channel(16);
         Self {
             inner: Arc::new(Mutex::new(HostStatus {
                 port,
@@ -160,6 +196,7 @@ impl StatusHandle {
             })),
             text_full: TextFull::new(false),
             events,
+            changes,
             window_visible: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -178,15 +215,19 @@ impl StatusHandle {
     pub fn set_text(&self, state: TextState, notice: Option<String>, text_full: bool) {
         // Publish the state and the live value under one lock so a snapshot
         // can never pair the new state with the previous `text_full`.
-        let mut status = self.lock();
-        self.text_full.set(text_full);
-        status.text_state = state;
-        status.text_notice = notice;
+        {
+            let mut status = self.lock();
+            self.text_full.set(text_full);
+            status.text_state = state;
+            status.text_notice = notice;
+        }
+        self.publish_change(StatusChange::Text);
     }
 
     /// Record the stable Host identity shown to the user and pinned by Clients.
     pub fn set_identity_fingerprint(&self, fingerprint: Fingerprint) {
         self.lock().identity_fingerprint = Some(fingerprint);
+        self.publish_change(StatusChange::Identity);
     }
 
     /// Record that the listener bound successfully.
@@ -194,17 +235,22 @@ impl StatusHandle {
         let mut status = self.lock();
         status.port = port;
         status.listening = true;
+        drop(status);
+        self.publish_change(StatusChange::Listener);
     }
 
     /// Record that the listener stopped (or never started).
     pub fn set_stopped(&self) {
         self.lock().listening = false;
+        self.publish_change(StatusChange::Listener);
     }
 
     /// Record that a Session connected.
     pub fn session_started(&self) {
         let mut status = self.lock();
         status.active_sessions += 1;
+        drop(status);
+        self.publish_change(StatusChange::Session);
     }
 
     /// Record that a Session began and publish the lifecycle event.
@@ -227,6 +273,17 @@ impl StatusHandle {
     pub fn session_ended(&self) {
         let mut status = self.lock();
         status.active_sessions = status.active_sessions.saturating_sub(1);
+        drop(status);
+        self.publish_change(StatusChange::Session);
+    }
+
+    /// Record that a Session ended and publish its lifecycle event.
+    ///
+    /// The count and the event move together, so a subscriber can never report
+    /// a Session that the status does not know about.
+    pub fn session_ended_with(&self, event: SessionEvent) {
+        self.session_ended();
+        self.publish_event(event);
     }
 
     /// Whether at least one Client currently owns the Host.
@@ -247,6 +304,15 @@ impl StatusHandle {
     /// Observe Session start and takeover events.
     pub fn subscribe_events(&self) -> broadcast::Receiver<SessionEvent> {
         self.events.subscribe()
+    }
+
+    /// Observe listener, text, identity and count changes.
+    pub fn subscribe_changes(&self) -> broadcast::Receiver<StatusChange> {
+        self.changes.subscribe()
+    }
+
+    fn publish_change(&self, change: StatusChange) {
+        let _ = self.changes.send(change);
     }
 
     /// A consistent copy of the current state.
@@ -495,6 +561,35 @@ mod tests {
 
         clone.set_window_visible(false);
         assert!(!status.window_visible());
+    }
+
+    #[test]
+    fn a_session_end_publishes_an_ended_event_and_a_change() {
+        let status = StatusHandle::new(P);
+        let mut events = status.subscribe_events();
+        let mut changes = status.subscribe_changes();
+
+        status.session_started_with(SessionEvent::Started {
+            client_name: "Phone A".to_owned(),
+        });
+        let _ = events.try_recv();
+        let _ = changes.try_recv();
+
+        status.session_ended_with(SessionEvent::Ended {
+            client_name: "Phone A".to_owned(),
+        });
+
+        assert_eq!(
+            events.try_recv().expect("the ended event"),
+            SessionEvent::Ended {
+                client_name: "Phone A".to_owned()
+            }
+        );
+        assert_eq!(
+            changes.try_recv().expect("the count change"),
+            StatusChange::Session
+        );
+        assert_eq!(status.snapshot().active_sessions, 0);
     }
 
     #[test]

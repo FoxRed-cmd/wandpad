@@ -56,3 +56,10 @@ the wire `error` message plus an explicit "close the connection" decision. The
 transport (ticket #4) sends the error and performs the close. Nothing panics.
 
 One fixture per `t` value. These are examples, not test vectors for every field.
+
+## The Host window's local channel is a separate contract
+
+`protocol/ipc/` holds the local JSON-lines contract between the Rust Host core
+and the WinUI 3 Host window: version handshake, snapshot, typed deltas and
+field-level `set` commands. It is not the phone protocol above and shares no
+message types with it. See `protocol/ipc/README.md`.
