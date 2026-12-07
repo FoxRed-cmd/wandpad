@@ -9,8 +9,9 @@ split: `wandpad.exe` is a headless core that owns the WebSocket listener,
 Pairings, Sessions, the Input backend, the full-text grant, config, the tray,
 notifications, autostart and the single-instance lock, and the **Host window**
 is a separate process that only projects core state and relays consent.
-On Linux the same binary carries the interim egui window behind a Cargo feature
-until the GTK4 frontend exists, so the core itself still has no UI dependency.
+On Linux the same binary carries the interim egui window, compiled only for
+that target until the GTK4 frontend exists, so the core itself still has no UI
+dependency on Windows.
 
 The two talk over one user-scoped channel — a named pipe on Windows, a unix
 socket on Linux — carrying JSON lines. The same channel serves the window and

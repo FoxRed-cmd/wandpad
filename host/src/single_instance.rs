@@ -1,4 +1,4 @@
-//! Single instance and the tiny command channel shared with `wandpad status`.
+//! Single-instance lock, per-user channel name and the shared [`Control`].
 //!
 //! Exclusivity is owned by an OS-level lock file held for the process
 //! lifetime. A second `wandpad` cannot take the lock, so it connects to the
@@ -7,12 +7,12 @@
 //! can be created with an unlimited number of instances.
 //!
 //! The local socket name is scoped to the OS user, so two users on one machine
-//! have separate channels and cannot send each other `show`/`status`.
-//!
-//! `wandpad status` uses the same channel, so it works without any HTTP or web
-//! surface. Requests are served on short-lived worker threads with read/write
-//! timeouts, so a client that connects and sends nothing cannot block the
-//! accept loop or shutdown.
+//! have separate channels and cannot send each other `show`/`status`. The
+//! channel's versioned JSON-lines protocol, peer check and dispatch live in
+//! [`crate::ipc`]; [`IpcServer`] is the compatibility wrapper the CLI tests
+//! use. `wandpad status` uses the same channel, so it works without any HTTP or
+//! web surface. Each connection runs on its own worker thread, so a client that
+//! connects and sends nothing cannot block the accept loop or shutdown.
 
 use std::fs::{self, File, OpenOptions};
 use std::io;
