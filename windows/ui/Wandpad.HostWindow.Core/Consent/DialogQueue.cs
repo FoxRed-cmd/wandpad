@@ -11,6 +11,9 @@ public enum DialogKind
     /// <summary>Allow or deny a takeover. Added by the takeover ticket; the queue already carries it.</summary>
     TakeoverConsent,
 
+    /// <summary>Confirm revoking a saved Pairing. Shares the lane so a consent cannot stack on it.</summary>
+    RevokeConfirm,
+
     /// <summary>Informational About dialog.</summary>
     About,
 }
@@ -20,7 +23,8 @@ public sealed record DialogRequest(
     string Key,
     DialogKind Kind,
     PendingPairingView? Pairing = null,
-    TakeoverPendingView? Takeover = null);
+    TakeoverPendingView? Takeover = null,
+    PairingView? Revoke = null);
 
 /// <summary>
 /// The shell's one dialog lane. A second request waits instead of stacking, a
