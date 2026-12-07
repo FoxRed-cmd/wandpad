@@ -2,7 +2,7 @@
 
 Turn an Android phone into a wireless touchpad, keyboard and media remote for a computer on the local network.
 
-Host runs on Windows and Linux; Client is a native Android app. Pair once by scanning a QR from the Host window, then reconnect automatically. Control stays on the LAN: no cloud, no account, no telemetry.
+Host runs on Windows and Linux; Client is a native Android app. Pair once by scanning a QR from the Host window, then reconnect automatically. Control stays on the LAN: no cloud, no account, no telemetry. The Host is a headless Rust core plus an optional window: WinUI 3 on Windows (ADR-0006, ADR-0007), the interim egui window on Linux.
 
 **Status:** early v1. The Host has a TLS 1.3 WebSocket Session with QR Pairing, saved Pairings, tray and autostart, plus X11, Windows and Wayland/uinput input backends; the Client has the Pad, keyboard, media, text and saved Hosts. Remaining v1 polish (full gesture set, RU/EN, release packaging) is landing in later slices.
 
@@ -17,16 +17,18 @@ Grab `Wandpad-<version>-setup.exe` from a GitHub Release and run it; it installs
 ## Repository layout
 
 ```
-host/        Rust crate: the Host
+host/        Rust crate: the headless Host core
+windows/ui/  C# WinUI 3 Host window, UI-free library and view-model tests
 client/      Android Gradle project: the Client
-protocol/    shared JSON fixtures used by both sides' tests
+protocol/    shared JSON fixtures (wire protocol and local channel) used by both sides
 packaging/   NSIS installer; nfpm, AUR, AppImage and package-removal scripts
-docs/        spec, ADRs and agent notes
+docs/        spec, ADRs, platform notes, release notes and agent notes
 ```
 
 ## Prerequisites
 
 - [rustup](https://rustup.rs). The pinned toolchain in `rust-toolchain.toml` is installed automatically on the first `cargo` command.
+- .NET SDK 10 **only** to build or run the Windows Host window. The Rust core, its tests and the Linux build need no .NET SDK or Windows App SDK.
 - JDK 21 (for example Temurin) for Gradle and the Android build.
 - Android SDK with platform 36 and build-tools 36.0.0. Point `ANDROID_HOME` at it, or create the ignored `client/local.properties` with `sdk.dir=/path/to/android-sdk`.
 
@@ -42,6 +44,21 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
+
+This is the whole core: on Windows it builds `wandpad.exe` with the listener, tray and CLI and opens no window; on Linux it still carries the interim egui window. None of it needs the .NET SDK.
+
+## Build and test the Windows Host window
+
+The WinUI 3 window is a separate .NET project outside the Cargo workspace:
+
+```powershell
+dotnet build windows/ui/Wandpad.HostWindow/Wandpad.HostWindow.csproj -warnaserror
+dotnet test windows/ui/Wandpad.HostWindow.Core.Tests/Wandpad.HostWindow.Core.Tests.csproj -warnaserror
+pwsh -File windows/ui/scripts/publish.ps1
+pwsh -File windows/ui/scripts/run-published.ps1
+```
+
+The publish is unpackaged and self-contained, so it needs neither the .NET runtime nor the Windows App SDK installed. The installer build (`makensis`) and the packaging gate are in [docs/windows.md](docs/windows.md).
 
 ## Install on Linux
 
@@ -101,10 +118,18 @@ not depend on Google Play Services.
 
 `.github/workflows/ci.yml` runs on every push to `main` and every pull request:
 
-- Host: `cargo fmt --check`, clippy with warnings denied and tests, on Linux and Windows.
+- Host: `cargo fmt --check`, clippy with warnings denied and tests, on Linux and Windows; no UI toolkit is needed.
+- Windows Host window: `dotnet build -warnaserror` and the UI-free view-model tests.
+- Windows installer: builds the core and the self-contained publish, runs `makensis`, and gates the artifact with `Test-Packaging.ps1` (including a 7-Zip listing of both executables and the .NET runtime).
 - Client: `assembleDebug`, unit tests and lint with JDK 21, plus gates that fail
   on Play Services/Firebase/analytics/Crashlytics in the release runtime
   classpath or merged manifest.
+
+`.github/workflows/release-windows.yml` builds the core, publishes the window
+self-contained, builds and verifies the NSIS installer for a `v*` tag and
+uploads `Wandpad-<version>-setup.exe`; it does not create the GitHub Release.
+`docs/windows.md` describes the artifact, the installed `window\` layout and
+the measured size.
 
 `.github/workflows/release-android.yml` builds and signs the APK for a strict
 `vMAJOR.MINOR.PATCH` tag (or a manual `workflow_dispatch` run), requires the tag
