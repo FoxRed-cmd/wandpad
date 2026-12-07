@@ -92,21 +92,191 @@ public sealed class HostStateTests
 
 public sealed class SettingsViewModelTests
 {
+    private static HostState StateWithSnapshot()
+    {
+        var state = new HostState();
+        state.Apply(HostMessageParser.Parse(Fixtures.Read("snapshot.json")));
+        return state;
+    }
+
+    [Fact]
+    public void A_snapshot_populates_every_setting_and_the_live_port()
+    {
+        var viewModel = new SettingsViewModel();
+        viewModel.ApplyState(StateWithSnapshot());
+
+        Assert.Equal(17321, viewModel.Accepted?.Port);
+        Assert.Equal(17321, viewModel.DisplayedPort);
+        Assert.Equal(17321, viewModel.LivePort);
+        Assert.Equal(17321, viewModel.ConfiguredPort);
+        Assert.True(viewModel.IsListening);
+        Assert.False(viewModel.RestartRequired);
+        Assert.Equal(1.0, viewModel.DisplayedSensitivity);
+        Assert.Equal("us", viewModel.DisplayedHostLayout);
+        Assert.True(viewModel.DisplayedAutostart);
+        Assert.False(viewModel.DisplayedStartMinimized);
+        Assert.Equal(7, SettingsViewModel.HostLayouts.Count);
+    }
+
     [Fact]
     public void An_accepted_set_ack_replaces_an_optimistic_edit()
     {
         var viewModel = new SettingsViewModel();
-        viewModel.ApplyConfig(new ConfigView(17321, 1.0, "us", false, false));
+        viewModel.ApplyState(StateWithSnapshot());
 
         viewModel.SetPortOptimistic(18001);
         Assert.Equal(18001, viewModel.DisplayedPort);
 
         var ack = Assert.IsType<SetAckMessage>(
             HostMessageParser.Parse(Fixtures.Read("set_ack.json")));
-        viewModel.ApplyAck(ack.Field, ack.Value, ack.Config);
+        viewModel.ApplyMessage(ack);
 
         Assert.Equal(18000, viewModel.DisplayedPort);
         Assert.Equal(18000, viewModel.Accepted?.Port);
+    }
+
+    [Fact]
+    public void A_changed_port_is_restart_required_while_the_live_port_stays_visible()
+    {
+        var state = new HostState();
+        state.Apply(HostMessageParser.Parse(Fixtures.Read("snapshot.json")));
+        state.Apply(HostMessageParser.Parse(Fixtures.Read("listener_changed.json")));
+        state.Apply(HostMessageParser.Parse(Fixtures.Read("config_changed.json")));
+        var viewModel = new SettingsViewModel();
+
+        viewModel.ApplyState(state);
+
+        Assert.True(viewModel.RestartRequired);
+        Assert.Equal(17321, viewModel.LivePort);
+        Assert.Equal(18000, viewModel.ConfiguredPort);
+        Assert.Equal(18000, viewModel.DisplayedPort);
+    }
+
+    [Fact]
+    public void A_port_override_is_marked_as_this_run_only()
+    {
+        var overrideLine = Fixtures.Edit("listener_changed.json", node =>
+        {
+            var listener = node["listener"]!;
+            listener["portSource"] = "override";
+            listener["overridePort"] = 19000;
+        });
+        var state = new HostState();
+        state.Apply(HostMessageParser.Parse(Fixtures.Read("snapshot.json")));
+        state.Apply(HostMessageParser.Parse(overrideLine));
+        var viewModel = new SettingsViewModel();
+
+        viewModel.ApplyState(state);
+
+        Assert.True(viewModel.UsesPortOverride);
+        Assert.Equal("override", viewModel.PortSource);
+        Assert.Equal(19000, viewModel.OverridePort);
+        Assert.Equal(17321, viewModel.LivePort);
+    }
+
+    [Fact]
+    public void A_rejected_set_surfaces_the_typed_error_and_reverts_the_optimistic_value()
+    {
+        var viewModel = new SettingsViewModel();
+        viewModel.ApplyState(StateWithSnapshot());
+        viewModel.SetPortOptimistic(70000);
+        var error = Assert.IsType<ErrorMessage>(
+            HostMessageParser.Parse("""{"proto":1,"kind":"error","code":"invalid_value","message":"the port must be between 1 and 65535"}"""));
+
+        viewModel.ApplyMessage(error);
+
+        Assert.Equal("invalid_value", viewModel.LastErrorCode);
+        Assert.Contains("65535", viewModel.LastErrorMessage);
+        Assert.Equal(17321, viewModel.DisplayedPort);
+    }
+
+    [Fact]
+    public void Autostart_applying_then_failed_reverts_the_switch_and_keeps_the_reason()
+    {
+        var settled = Fixtures.Edit("snapshot.json", node =>
+        {
+            var state = node["state"]!;
+            state["autostart"]!["enabled"] = false;
+            state["autostart"]!["state"] = "settled";
+            state["config"]!["autostart"] = false;
+        });
+        var viewModel = new SettingsViewModel();
+        viewModel.ApplyMessage(HostMessageParser.Parse(settled));
+
+        viewModel.SetAutostartOptimistic(true);
+        Assert.True(viewModel.DisplayedAutostart);
+
+        var ack = Fixtures.Edit("set_ack.json", node =>
+        {
+            node["field"] = "autostart";
+            node["value"] = true;
+            node["config"]!["autostart"] = true;
+        });
+        viewModel.ApplyMessage(HostMessageParser.Parse(ack));
+
+        var applying = Fixtures.Edit("autostart_changed.json", node =>
+        {
+            node["autostart"]!["enabled"] = true;
+            node["autostart"]!["state"] = "applying";
+            node["autostart"]!["message"] = null;
+        });
+        viewModel.ApplyMessage(HostMessageParser.Parse(applying));
+        Assert.True(viewModel.DisplayedAutostart);
+        Assert.True(viewModel.AutostartApplying);
+
+        viewModel.ApplyMessage(HostMessageParser.Parse(Fixtures.Read("autostart_changed.json")));
+
+        Assert.False(viewModel.DisplayedAutostart, "the switch reverts");
+        Assert.False(viewModel.AutostartApplying);
+        Assert.True(viewModel.HasAutostartFailure);
+        Assert.Contains("access denied", viewModel.AutostartFailureMessage);
+    }
+
+    [Fact]
+    public async Task A_slider_drag_sends_one_set_only_when_it_settles()
+    {
+        var viewModel = new SettingsViewModel();
+        viewModel.ApplyState(StateWithSnapshot());
+        var sent = new List<(string Field, object? Value)>();
+        Task Send(string field, object? value)
+        {
+            sent.Add((field, value));
+            return Task.CompletedTask;
+        }
+
+        for (var step = 10; step <= 20; step++)
+        {
+            viewModel.DraftSensitivity(step / 10.0);
+        }
+
+        Assert.Empty(sent);
+        Assert.Equal(2.0, viewModel.DisplayedSensitivity);
+
+        Assert.True(await viewModel.CommitSensitivityAsync(Send));
+        Assert.False(await viewModel.CommitSensitivityAsync(Send));
+
+        var set = Assert.Single(sent);
+        Assert.Equal("sensitivity", set.Field);
+        Assert.Equal(2.0, set.Value);
+    }
+
+    [Fact]
+    public void A_config_write_failure_keeps_the_new_value_and_shows_the_reason()
+    {
+        var viewModel = new SettingsViewModel();
+        viewModel.ApplyState(StateWithSnapshot());
+        viewModel.SetPortOptimistic(18000);
+        var ack = Assert.IsType<SetAckMessage>(
+            HostMessageParser.Parse(Fixtures.Read("set_ack.json")));
+        viewModel.ApplyMessage(ack);
+        var error = Assert.IsType<ConfigErrorMessage>(
+            HostMessageParser.Parse(Fixtures.Read("config_error.json")));
+
+        viewModel.ApplyMessage(error);
+
+        Assert.Equal("config_write_failed", viewModel.LastErrorCode);
+        Assert.Contains("access denied", viewModel.LastErrorMessage);
+        Assert.Equal(18000, viewModel.DisplayedPort);
     }
 
     [Fact]
@@ -132,6 +302,54 @@ public sealed class SettingsViewModelTests
 
         Assert.Equal("config_write_failed", viewModel.LastErrorCode);
         Assert.Contains("access denied", viewModel.LastErrorMessage);
+    }
+}
+
+public sealed class StatusFullTextActionTests
+{
+    [Fact]
+    public void The_text_action_exists_only_when_the_core_can_restore()
+    {
+        var viewModel = new StatusViewModel();
+        var state = new HostState();
+        state.Apply(HostMessageParser.Parse(Fixtures.Read("snapshot.json")));
+
+        viewModel.ApplyState(state.Clone());
+        Assert.False(viewModel.CanRestore);
+        Assert.False(viewModel.ShowTextAction);
+
+        state.Apply(HostMessageParser.Parse(Fixtures.Read("text_changed.json")));
+        viewModel.ApplyState(state.Clone());
+        Assert.True(viewModel.CanRestore);
+        Assert.True(viewModel.ShowTextAction);
+    }
+}
+
+public sealed class NoticeFormatterTests
+{
+    [Fact]
+    public void A_known_code_uses_its_resource_and_substitutes_parameters()
+    {
+        var notice = new Notice(
+            "config_write_failed",
+            "could not save config.toml: access denied",
+            new Dictionary<string, string> { ["path"] = "config.toml" });
+
+        var text = NoticeFormatter.Format(
+            notice,
+            key => key == "NoticeConfigWriteFailed" ? "Could not save {0}." : null);
+
+        Assert.Equal("Could not save config.toml.", text);
+    }
+
+    [Fact]
+    public void An_unknown_code_falls_back_to_the_cores_english_message()
+    {
+        var notice = Notice.Plain("future_code", "the core explains this itself");
+
+        var text = NoticeFormatter.Format(notice, _ => null);
+
+        Assert.Equal("the core explains this itself", text);
     }
 }
 

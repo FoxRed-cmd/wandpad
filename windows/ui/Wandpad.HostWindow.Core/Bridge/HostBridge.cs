@@ -19,16 +19,21 @@ public sealed class HostBridge : IAsyncDisposable
 
     private readonly IHostTransport _transport;
     private readonly IHostStateSink _sink;
+    private readonly IHostMessageSink? _messages;
     private readonly HostState _state = new();
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     private TaskCompletionSource<bool>? _commandReply;
     private HostConnectionStatus _connection = HostConnectionStatus.Connecting;
     private int _started;
 
-    public HostBridge(IHostTransport transport, IHostStateSink sink)
+    public HostBridge(
+        IHostTransport transport,
+        IHostStateSink sink,
+        IHostMessageSink? messages = null)
     {
         _transport = transport;
         _sink = sink;
+        _messages = messages;
     }
 
     /// <summary>The latest connection state.</summary>
@@ -109,10 +114,25 @@ public sealed class HostBridge : IAsyncDisposable
 
                 if (message is ErrorMessage error)
                 {
-                    Publish(error.Message.Contains("shutting down", StringComparison.OrdinalIgnoreCase)
-                        ? HostConnectionStatus.Stopped()
-                        : HostConnectionStatus.Refused(error.Code, error.Message));
-                    return;
+                    if (error.Message.Contains("shutting down", StringComparison.OrdinalIgnoreCase))
+                    {
+                        Publish(HostConnectionStatus.Stopped());
+                        return;
+                    }
+                    // Before the snapshot an error can only be the handshake.
+                    // After it, a rejected `set` is a displayable error and the
+                    // feed stays live (the connection must not drop on a typo).
+                    if (!_state.HasSnapshot || IsConnectionLevel(error.Code))
+                    {
+                        Publish(HostConnectionStatus.Refused(error.Code, error.Message));
+                        return;
+                    }
+                    if (_state.Apply(message))
+                    {
+                        _messages?.ApplyMessage(message);
+                        _sink.ApplyState(_state.Clone());
+                    }
+                    continue;
                 }
 
                 if (message is ReplyMessage)
@@ -131,6 +151,7 @@ public sealed class HostBridge : IAsyncDisposable
 
                 if (_state.Apply(message))
                 {
+                    _messages?.ApplyMessage(message);
                     _sink.ApplyState(_state.Clone());
                 }
             }
@@ -150,6 +171,45 @@ public sealed class HostBridge : IAsyncDisposable
         {
             _commandReply?.TrySetResult(false);
             await DisposeQuietlyAsync().ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Send a field-level <c>set</c>. The core applies it, echoes the accepted
+    /// value in <c>set_ack</c> and persists it after it settles.
+    /// </summary>
+    public async Task<bool> SetAsync(
+        string field,
+        object? value,
+        CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            await SendAsync(ClientMessages.Set(field, value), cancellationToken)
+                .ConfigureAwait(false);
+            return true;
+        }
+        catch (Exception error) when (IsConnectionFailure(error))
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Ask the core to restore the stored full-text grant or open a new one.
+    /// The core owns the portal dialog; the window only asks.
+    /// </summary>
+    public async Task<bool> TextOpenAsync(CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            await SendAsync(ClientMessages.Command("text_open"), cancellationToken)
+                .ConfigureAwait(false);
+            return true;
+        }
+        catch (Exception error) when (IsConnectionFailure(error))
+        {
+            return false;
         }
     }
 
@@ -260,6 +320,9 @@ public sealed class HostBridge : IAsyncDisposable
             // Disposing a broken pipe is not a user-visible failure.
         }
     }
+
+    private static bool IsConnectionLevel(string code) => code is
+        "protocol_mismatch" or "handshake_required" or "forbidden";
 
     private static bool IsConnectionFailure(Exception error) =>
         error is IOException
