@@ -9,21 +9,11 @@ rust-version.workspace = true
 [dependencies]
 axum = { version = "0.8", features = ["ws"] }
 clap = { version = "4.6", features = ["derive"] }
-eframe = { version = "0.38", default-features = false, features = [
-    "accesskit",
-    "clipboard",
-    "default_fonts",
-    "glow",
-    "links",
-    "wayland",
-    "x11",
-] }
 fs4 = "1.1"
 hex = "0.4"
 hmac = "0.12"
 interprocess = "2.4"
 p256 = { version = "0.13", features = ["ecdsa", "pem", "pkcs8", "std"] }
-qrcode = { version = "0.14", default-features = false }
 subtle = "2.6"
 rand_core = { version = "0.6", features = ["getrandom"] }
 rcgen = { version = "0.14", default-features = false, features = ["pem"] }
@@ -45,6 +35,19 @@ toml = "1.2"
 tungstenite = "0.29"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# The interim Host window is the Linux window for now. Windows runs the
+# headless core and leaves the window to the WinUI 3 process (ADR-0006/0007).
+eframe = { version = "0.38", default-features = false, features = [
+    "accesskit",
+    "clipboard",
+    "default_fonts",
+    "glow",
+    "links",
+    "wayland",
+    "x11",
+] }
+# Only the egui window draws the pairing QR code.
+qrcode = { version = "0.14", default-features = false }
 # `screencast` looks unused but ashpd 0.13's `remote_desktop` module imports
 # `screencast::Stream` unconditionally, so the feature is required to compile:
 # with only `remote_desktop`, ashpd fails with "unresolved import super::screencast".
@@ -74,8 +77,10 @@ winreg = "0.56"
 windows = { version = "0.101", features = ["Win32_UI_Input_KeyboardAndMouse"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
+    "Win32_System_Threading",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
@@ -85,9 +90,12 @@ hex = "0.4"
 hmac = "0.12"
 sha2 = "0.10"
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
-ttf-parser = "0.25"
 # Independent X11 keysym values for keymap tests.
 xkeysym = "0.2"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# Only the egui window's font test parses the bundled font.
+ttf-parser = "0.25"
 
 # The Host itself uses the pure-Rust provider so a Windows `cargo check` needs
 # no C toolchain. This ring-backed client exists only on Unix CI to prove that
