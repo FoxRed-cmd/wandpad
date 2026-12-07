@@ -133,6 +133,53 @@ class PadGestureTest {
     }
 
     @Test
+    fun anInvertedPadScrollsAgainstTheFinger() {
+        val pad = PadGesture(inertiaEnabled = false)
+        pad.invertScroll = true
+
+        pad.downOne(0)
+        pad.secondFinger(5)
+        val scroll = pad.twoFingerMove(15, 120f, 130f, 220f, 130f)
+            .single() as PadCommand.Scroll
+
+        assertTrue("inverted, finger down scrolls up, got ${scroll.dy}", scroll.dy < 0f)
+        assertTrue("inverted, finger right scrolls left, got ${scroll.dx}", scroll.dx < 0f)
+        assertFalse(scroll.finish)
+    }
+
+    @Test
+    fun theInversionDoesNotFlipAPinch() {
+        val pad = PadGesture()
+        pad.invertScroll = true
+
+        pad.downOne(0)
+        pad.secondFinger(5)
+        val scroll = pad.twoFingerMove(15, 90f, 100f, 210f, 100f)
+            .filterIsInstance<PadCommand.Scroll>()
+            .single()
+
+        assertTrue("spreading still zooms in, got ${scroll.dy}", scroll.dy < 0f)
+    }
+
+    @Test
+    fun anInvertedPadGlidesAgainstTheFinger() {
+        val pad = PadGesture()
+        pad.invertScroll = true
+
+        pad.downOne(0)
+        pad.secondFinger(5)
+        pad.twoFingerMove(15, 100f, 110f, 200f, 110f)
+        pad.twoFingerMove(25, 100f, 140f, 200f, 140f)
+        pad.pointerUp(30, point(0, 100f, 140f), point(1, 200f, 140f))
+        assertTrue("a fast flick should start inertia", pad.hasInertia)
+
+        val glide = pad.onInertiaTick(40)
+            .filterIsInstance<PadCommand.Scroll>()
+            .single()
+        assertTrue("inverted inertia keeps the flipped direction, got ${glide.dy}", glide.dy < 0f)
+    }
+
+    @Test
     fun aScrollGestureEndsWithFinish() {
         // Inertia is a separate continuation; with it off the M0 contract is
         // unchanged: pointer-up finishes the scroll.

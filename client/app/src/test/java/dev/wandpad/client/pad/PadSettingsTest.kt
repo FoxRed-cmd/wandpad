@@ -29,16 +29,18 @@ class PadSettingsTest {
         assertEquals(1f, preferences.sensitivity, 0.001f)
         assertTrue(preferences.hapticsEnabled)
         assertTrue(preferences.inertiaEnabled)
+        assertFalse("scroll inversion must default to the familiar direction", preferences.invertScroll)
     }
 
     @Test
-    fun calibrationHapticsAndInertiaRoundTripThroughTheStore() {
+    fun calibrationHapticsInertiaAndInversionRoundTripThroughTheStore() {
         val storage = FakeStorage()
         val settings = PadSettings(storage)
         val saved = PadPreferences(
             sensitivity = 1.7f,
             hapticsEnabled = false,
             inertiaEnabled = false,
+            invertScroll = true,
         )
 
         settings.save(saved)
@@ -83,10 +85,12 @@ class PadSettingsTest {
 
         settings.save(settings.load().copy(hapticsEnabled = false))
         settings.save(settings.load().copy(inertiaEnabled = false))
+        settings.save(settings.load().copy(invertScroll = true))
 
         val reloaded = PadSettings(storage).load()
         assertFalse("haptics must stay off after a save", reloaded.hapticsEnabled)
         assertFalse("inertia must stay off after a save", reloaded.inertiaEnabled)
+        assertTrue("scroll inversion must stay on after a save", reloaded.invertScroll)
         assertEquals(1f, reloaded.sensitivity, 0.001f)
     }
 }

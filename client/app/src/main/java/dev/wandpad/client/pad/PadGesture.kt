@@ -60,6 +60,14 @@ class PadGesture(
     var inertiaEnabled: Boolean = inertiaEnabled
 
     /**
+     * Whether a two-finger drag scrolls the opposite way.
+     *
+     * The setting flips both drag axes and the glide that follows, but never
+     * the pinch: spreading fingers must still zoom in.
+     */
+    var invertScroll: Boolean = false
+
+    /**
      * Whether the Host reports keyboard capability, i.e. a real Ctrl key.
      *
      * Mouse-only M0 Hosts reject `key` but still apply the wheel, so a pinch
@@ -369,7 +377,7 @@ class PadGesture(
     fun onCancel(): PadOutput {
         val commands = mutableListOf<PadCommand>()
         when (mode) {
-            Mode.Scrolling -> commands += PadCommand.Scroll(0f, 0f, finish = true)
+            Mode.Scrolling -> commands += scrollCommand(0f, 0f, finish = true)
             Mode.Pinching -> finishPinch(commands)
             Mode.Inertia -> finishInertia(commands)
             else -> Unit
@@ -396,7 +404,9 @@ class PadGesture(
         if (mode != Mode.Inertia) {
             return PadOutput()
         }
-        val commands = inertia.tick(timeMs)
+        val commands = inertia.tick(timeMs).map { command ->
+            if (invertScroll) command.copy(dx = -command.dx, dy = -command.dy) else command
+        }
         if (!inertia.active) {
             mode = Mode.Idle
         }
@@ -564,7 +574,7 @@ class PadGesture(
             // A pointer vanished without a matching up; never leave a scroll
             // or modifier dangling.
             when (mode) {
-                Mode.Scrolling -> commands += PadCommand.Scroll(0f, 0f, finish = true)
+                Mode.Scrolling -> commands += scrollCommand(0f, 0f, finish = true)
                 Mode.Pinching -> finishPinch(commands)
                 else -> Unit
             }
@@ -608,10 +618,9 @@ class PadGesture(
                 scrollTravelDp = centroidTravel
                 scrollVelocityX = pendingX / dt
                 scrollVelocityY = pendingY / dt
-                commands += PadCommand.Scroll(
-                    dx = pendingX / thresholds.notchDp,
-                    dy = pendingY / thresholds.notchDp,
-                    finish = false,
+                commands += scrollCommand(
+                    pendingX / thresholds.notchDp,
+                    pendingY / thresholds.notchDp,
                 )
                 pendingX = 0f
                 pendingY = 0f
@@ -626,10 +635,9 @@ class PadGesture(
             scrollTravelDp += hypot(dx.toDouble(), dy.toDouble()).toFloat()
             scrollVelocityX = dx / dt
             scrollVelocityY = dy / dt
-            commands += PadCommand.Scroll(
-                dx = dx / thresholds.notchDp,
-                dy = dy / thresholds.notchDp,
-                finish = false,
+            commands += scrollCommand(
+                dx / thresholds.notchDp,
+                dy / thresholds.notchDp,
             )
             return
         }
@@ -670,6 +678,21 @@ class PadGesture(
 
     // ----- scroll end and inertia ---------------------------------------
 
+    /**
+     * One drag-scroll Command, flipped when [invertScroll] is on.
+     *
+     * Only the two-finger drag and its glide go through here; a pinch builds
+     * its own Command so zooming never depends on the scroll direction.
+     */
+    private fun scrollCommand(
+        dx: Float,
+        dy: Float,
+        finish: Boolean = false,
+    ): PadCommand.Scroll {
+        val sign = if (invertScroll) -1f else 1f
+        return PadCommand.Scroll(dx * sign, dy * sign, finish)
+    }
+
     private fun endScroll(timeMs: Long, final: Boolean, commands: MutableList<PadCommand>) {
         val speed = hypot(scrollVelocityX.toDouble(), scrollVelocityY.toDouble()).toFloat()
         if (
@@ -681,7 +704,7 @@ class PadGesture(
             inertia.start(scrollVelocityX, scrollVelocityY, timeMs)
             return
         }
-        commands += PadCommand.Scroll(0f, 0f, finish = true)
+        commands += scrollCommand(0f, 0f, finish = true)
         mode = if (final) Mode.Idle else Mode.IgnoreUntilUp
     }
 
@@ -728,7 +751,7 @@ class PadGesture(
     /** Finish or release everything an interrupted gesture may hold. */
     private fun abandonActive(commands: MutableList<PadCommand>) {
         when (mode) {
-            Mode.Scrolling -> commands += PadCommand.Scroll(0f, 0f, finish = true)
+            Mode.Scrolling -> commands += scrollCommand(0f, 0f, finish = true)
             Mode.Pinching -> finishPinch(commands)
             Mode.Inertia -> finishInertia(commands)
             else -> Unit

@@ -73,6 +73,8 @@
     <string name="pad_haptics_off">Haptics off</string>
     <string name="pad_inertia_on">Inertia on</string>
     <string name="pad_inertia_off">Inertia off</string>
+    <string name="pad_scroll_invert_on">Scroll inversion on</string>
+    <string name="pad_scroll_invert_off">Scroll inversion off</string>
     <string name="pad_arrow_left">Arrow left</string>
     <string name="pad_arrow_up">Arrow up</string>
     <string name="pad_arrow_down">Arrow down</string>

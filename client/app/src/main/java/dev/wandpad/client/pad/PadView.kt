@@ -63,6 +63,13 @@ class PadView @JvmOverloads constructor(
             gesture.pinchEnabled = value
         }
 
+    /** Whether a two-finger drag scrolls the opposite way. */
+    var invertScroll: Boolean
+        get() = gesture.invertScroll
+        set(value) {
+            gesture.invertScroll = value
+        }
+
     /**
      * Apply persisted preferences. Idempotent and free of protocol side
      * effects, so Compose may call it on every recomposition.
@@ -71,6 +78,7 @@ class PadView @JvmOverloads constructor(
         sensitivity = preferences.sensitivity
         hapticsEnabled = preferences.hapticsEnabled
         inertiaEnabled = preferences.inertiaEnabled
+        invertScroll = preferences.invertScroll
     }
 
     /** True while the inertial scroll animation is scheduled. */

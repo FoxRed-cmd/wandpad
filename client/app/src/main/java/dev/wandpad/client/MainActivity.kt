@@ -46,6 +46,7 @@ import androidx.compose.material.icons.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.LightMode
+import androidx.compose.material.icons.filled.SwapVert
 import androidx.compose.material.icons.filled.Swipe
 import androidx.compose.material.icons.filled.TouchApp
 import androidx.compose.material.icons.filled.Tune
@@ -1410,7 +1411,7 @@ private fun PadSurface(
 }
 
 /**
- * One compact line for Pad tuning: a slider with its value and two lit icon
+ * One compact line for Pad tuning: a slider with its value and three lit icon
  * toggles. The old text buttons did not fit a phone width and hid inertia
  * entirely; icons keep every control visible and give on/off a clear state.
  */
@@ -1543,6 +1544,20 @@ private fun PadToggles(
             ),
             onCheckedChange = { enabled ->
                 onPreferencesChange(preferences.copy(inertiaEnabled = enabled))
+            },
+        )
+        PadToggle(
+            icon = Icons.Filled.SwapVert,
+            checked = preferences.invertScroll,
+            label = stringResource(
+                if (preferences.invertScroll) {
+                    R.string.pad_scroll_invert_on
+                } else {
+                    R.string.pad_scroll_invert_off
+                },
+            ),
+            onCheckedChange = { enabled ->
+                onPreferencesChange(preferences.copy(invertScroll = enabled))
             },
         )
     }

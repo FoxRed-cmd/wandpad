@@ -73,6 +73,8 @@
     <string name="pad_haptics_off">Вибрация выкл.</string>
     <string name="pad_inertia_on">Инерция вкл.</string>
     <string name="pad_inertia_off">Инерция выкл.</string>
+    <string name="pad_scroll_invert_on">Инверсия прокрутки вкл.</string>
+    <string name="pad_scroll_invert_off">Инверсия прокрутки выкл.</string>
     <string name="pad_arrow_left">Стрелка влево</string>
     <string name="pad_arrow_up">Стрелка вверх</string>
     <string name="pad_arrow_down">Стрелка вниз</string>
