@@ -12,7 +12,7 @@ Platform support: Windows 10/11; Linux Wayland (GNOME, KDE, wlroots) and X11; An
 
 ## Windows
 
-Grab `Wandpad-<version>-setup.exe` from a GitHub Release and run it; it installs per-user under `%LOCALAPPDATA%\Programs\Wandpad` with no administrator rights and adds a Start Menu shortcut. Accept the standard Windows firewall prompt on first launch. Builds are unsigned, so SmartScreen needs **More info → Run anyway**, and controlling elevated windows needs the Host started as administrator. Install, uninstall, autostart, firewall and toast details are in [docs/windows.md](docs/windows.md).
+Grab `Wandpad-<version>-setup.exe` from a GitHub Release and run it; it installs per-user under `%LOCALAPPDATA%\Programs\Wandpad` with no administrator rights and adds a Start Menu shortcut. The installer carries the Host core and the self-contained WinUI 3 window (in `window\`), so it needs no prerequisites and no download at install time; the window opens on first launch. Accept the standard Windows firewall prompt on first launch. Builds are unsigned, so SmartScreen needs **More info → Run anyway**, and controlling elevated windows needs the Host started as administrator. Install, uninstall, autostart, firewall, toast and installer-size details are in [docs/windows.md](docs/windows.md).
 
 ## Repository layout
 

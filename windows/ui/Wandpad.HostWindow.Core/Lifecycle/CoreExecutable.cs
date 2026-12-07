@@ -2,8 +2,10 @@ namespace Wandpad.HostWindow.Core.Lifecycle;
 
 /// <summary>
 /// The core executable a window starts when it finds no Host. The default is
-/// the sibling <c>wandpad.exe</c>; <c>WANDPAD_CORE_EXE</c> overrides it for
-/// tests and developer runs and is inert in production.
+/// <c>wandpad.exe</c> beside the window, or one directory up in the installer's
+/// packaged layout (the window lives in the <c>window</c> payload folder);
+/// <c>WANDPAD_CORE_EXE</c> overrides it for tests and developer runs and is
+/// inert in production.
 /// </summary>
 public static class CoreExecutable
 {
@@ -23,6 +25,26 @@ public static class CoreExecutable
         {
             return Path.GetFullPath(configured);
         }
-        return Path.Combine(baseDirectory ?? AppContext.BaseDirectory, FileName);
+
+        var directory = baseDirectory ?? AppContext.BaseDirectory;
+        var sibling = Path.Combine(directory, FileName);
+        if (File.Exists(sibling))
+        {
+            return sibling;
+        }
+
+        // The installer puts the window payload in `$INSTDIR\window`, so the
+        // core is the parent directory's wandpad.exe. A development publish
+        // folder has no packaged parent and keeps reporting the sibling.
+        var parent = Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(directory));
+        if (!string.IsNullOrEmpty(parent))
+        {
+            var packaged = Path.Combine(parent, FileName);
+            if (File.Exists(packaged))
+            {
+                return packaged;
+            }
+        }
+        return sibling;
     }
 }
