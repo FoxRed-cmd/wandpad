@@ -224,6 +224,66 @@ fn deny_reason(reason: Option<&str>) -> (&'static str, String) {
     }
 }
 
+/// Run one saved-Pairing command against the core.
+///
+/// Revoking removes the Pairing from the store and publishes the existing
+/// revocation notice, so the live Session closes through its normal teardown.
+pub fn dispatch_pairing_admin(
+    command: PairingAdminCommand<'_>,
+    handles: &HostHandles,
+) -> ServerMessage {
+    match command {
+        PairingAdminCommand::Revoke(id) => match handles.pairing().revoke(id) {
+            Ok(true) => reply("pairing revoked"),
+            Ok(false) => ServerMessage::Error {
+                proto: PROTO_VERSION,
+                code: ErrorCode::PairingNotFound,
+                message: "that Pairing is no longer saved".to_owned(),
+            },
+            Err(error) => pairing_error(error),
+        },
+    }
+}
+
+/// Run one takeover Allow/Deny command against the arbiter.
+///
+/// Allow evicts the current Session with a stated reason and admits the
+/// requester; Deny leaves the current Session untouched and tells the
+/// requester why. The core still enforces the one-request rule, the rate limit
+/// and the 30-second decision deadline.
+pub fn dispatch_takeover(command: TakeoverCommand<'_>, handles: &HostHandles) -> ServerMessage {
+    match command {
+        TakeoverCommand::Allow(id) => match handles.arbiter().allow(id) {
+            Ok(crate::arbiter::TakeoverDecision::Allowed { .. }) => reply("takeover allowed"),
+            Ok(crate::arbiter::TakeoverDecision::Denied { reason }) => ServerMessage::Error {
+                proto: PROTO_VERSION,
+                code: ErrorCode::TakeoverNotWaiting,
+                message: reason,
+            },
+            Err(message) => ServerMessage::Error {
+                proto: PROTO_VERSION,
+                code: ErrorCode::TakeoverNotWaiting,
+                message,
+            },
+        },
+        TakeoverCommand::Deny(id, reason) => {
+            let reason = reason
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .unwrap_or("the Host denied the takeover request");
+            if handles.arbiter().deny(id, reason) {
+                reply("takeover denied")
+            } else {
+                ServerMessage::Error {
+                    proto: PROTO_VERSION,
+                    code: ErrorCode::TakeoverNotWaiting,
+                    message: "the takeover request is no longer waiting".to_owned(),
+                }
+            }
+        }
+    }
+}
+
 /// The listening side of the local channel.
 ///
 /// The accept loop is nonblocking and every client runs on its own detached
@@ -489,6 +549,22 @@ fn serve_connection(stream: Stream, handles: &HostHandles, feed: &Arc<LiveFeed>)
             continue;
         }
 
+        if let Some(pairing) = message.as_pairing_admin() {
+            let response = dispatch_pairing_admin(pairing, handles);
+            if replies.blocking_send(response).is_err() {
+                break;
+            }
+            continue;
+        }
+
+        if let Some(takeover) = message.as_takeover() {
+            let response = dispatch_takeover(takeover, handles);
+            if replies.blocking_send(response).is_err() {
+                break;
+            }
+            continue;
+        }
+
         let Some(command) = message.as_command() else {
             continue;
         };
@@ -712,6 +788,24 @@ impl Client {
     /// Deny one pending pairing request with a stable reason code.
     pub fn pairing_deny(&mut self, id: &str, reason: Option<&str>) -> Result<String, ClientError> {
         self.send(&ClientMessage::pairing_deny(id, reason.map(str::to_owned)))?;
+        self.reply()
+    }
+
+    /// Remove one saved Pairing and close its live Session.
+    pub fn pairing_revoke(&mut self, id: &str) -> Result<String, ClientError> {
+        self.send(&ClientMessage::pairing_revoke(id))?;
+        self.reply()
+    }
+
+    /// Allow one pending takeover request.
+    pub fn takeover_allow(&mut self, id: &str) -> Result<String, ClientError> {
+        self.send(&ClientMessage::takeover_allow(id))?;
+        self.reply()
+    }
+
+    /// Deny one pending takeover request with an English reason.
+    pub fn takeover_deny(&mut self, id: &str, reason: Option<&str>) -> Result<String, ClientError> {
+        self.send(&ClientMessage::takeover_deny(id, reason.map(str::to_owned)))?;
         self.reply()
     }
 

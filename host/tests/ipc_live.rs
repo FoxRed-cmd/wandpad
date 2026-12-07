@@ -1183,3 +1183,204 @@ fn five_wrong_codes_still_expire_the_offer_and_the_channel_shows_it() {
     });
     assert!(core.pairing.current_pairing(now).is_none());
 }
+
+#[test]
+fn takeover_allow_over_the_channel_evicts_with_a_reason_and_admits_the_requester() {
+    let core = Core::start("ipc-takeover-allow-command", None);
+    let (pairing_id, _secret) = issue_pairing_named(&core.pairing, "Phone A");
+    core.arbiter.admit(&pairing_id, "Phone A");
+    core.status.session_started_with(SessionEvent::Started {
+        client_name: "Phone A".to_owned(),
+    });
+    let (mut subscriber, _) = core.subscribe();
+
+    let outcome = core.arbiter.request_takeover(
+        "pair-2",
+        "Phone B",
+        "127.0.0.1".parse().expect("an IP address"),
+        Instant::now(),
+    );
+    let wandpad::arbiter::RequestOutcome::Pending { request_id, .. } = outcome else {
+        panic!("the request should be pending");
+    };
+    wait_for(&mut subscriber, |message| {
+        matches!(
+            message,
+            ServerMessage::TakeoverPendingChanged {
+                pending: Some(_),
+                ..
+            }
+        )
+    });
+
+    let mut client = Client::connect(&core.name).expect("connect the window");
+    assert_eq!(
+        client.takeover_allow(&request_id).expect("allow"),
+        "takeover allowed"
+    );
+
+    let message = wait_for(&mut subscriber, |message| {
+        matches!(
+            message,
+            ServerMessage::TakeoverDecided { allowed: true, .. }
+        )
+    });
+    let ServerMessage::TakeoverDecided { reason, .. } = message else {
+        unreachable!()
+    };
+    assert_eq!(reason.as_deref(), Some("taken over by Phone B"));
+    wait_for(&mut subscriber, |message| {
+        matches!(
+            message,
+            ServerMessage::SessionChanged { session, .. }
+                if session.active_client.as_deref() == Some("Phone B")
+        )
+    });
+    assert_eq!(
+        core.arbiter.active().map(|active| active.client_name),
+        Some("Phone B".to_owned())
+    );
+
+    // A second decision on the same id is a typed refusal, not a lie.
+    match client
+        .takeover_allow(&request_id)
+        .expect_err("request gone")
+    {
+        ClientError::Refused { code, .. } => assert_eq!(code, ErrorCode::TakeoverNotWaiting),
+        other => panic!("expected a typed refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn takeover_deny_over_the_channel_leaves_the_session_untouched_and_tells_the_requester() {
+    let core = Core::start("ipc-takeover-deny-command", None);
+    let (pairing_id, _secret) = issue_pairing_named(&core.pairing, "Phone A");
+    let session = core.arbiter.admit(&pairing_id, "Phone A");
+    let wandpad::arbiter::Admission::Admitted { session_id, .. } = session else {
+        panic!("the first client owns the Host");
+    };
+    core.status.session_started_with(SessionEvent::Started {
+        client_name: "Phone A".to_owned(),
+    });
+    let (mut subscriber, _) = core.subscribe();
+
+    let outcome = core.arbiter.request_takeover(
+        "pair-2",
+        "Phone B",
+        "127.0.0.1".parse().expect("an IP address"),
+        Instant::now(),
+    );
+    let wandpad::arbiter::RequestOutcome::Pending { request_id, .. } = outcome else {
+        panic!("the request should be pending");
+    };
+    wait_for(&mut subscriber, |message| {
+        matches!(
+            message,
+            ServerMessage::TakeoverPendingChanged {
+                pending: Some(_),
+                ..
+            }
+        )
+    });
+
+    let mut client = Client::connect(&core.name).expect("connect the window");
+    assert_eq!(
+        client
+            .takeover_deny(&request_id, Some("not now"))
+            .expect("deny"),
+        "takeover denied"
+    );
+
+    let message = wait_for(&mut subscriber, |message| {
+        matches!(
+            message,
+            ServerMessage::TakeoverDecided { allowed: false, .. }
+        )
+    });
+    let ServerMessage::TakeoverDecided { reason, .. } = message else {
+        unreachable!()
+    };
+    assert_eq!(reason.as_deref(), Some("not now"));
+    assert!(
+        core.arbiter.is_active(session_id),
+        "a denial leaves the current Session untouched"
+    );
+    assert_eq!(
+        core.arbiter.active().map(|active| active.client_name),
+        Some("Phone A".to_owned())
+    );
+}
+
+#[test]
+fn a_stale_takeover_id_is_a_typed_refusal() {
+    let core = Core::start("ipc-takeover-stale", None);
+    let mut client = Client::connect(&core.name).expect("connect the window");
+
+    for error in [
+        client.takeover_allow("gone").expect_err("no such request"),
+        client
+            .takeover_deny("gone", None)
+            .expect_err("no such request"),
+    ] {
+        match error {
+            ClientError::Refused { code, message } => {
+                assert_eq!(code, ErrorCode::TakeoverNotWaiting);
+                assert!(message.contains("no longer waiting"), "{message}");
+            }
+            other => panic!("expected a typed refusal, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn revoking_over_the_channel_removes_the_pairing_and_ends_its_session() {
+    let core = Core::start("ipc-revoke", None);
+    let (pairing_id, secret) = issue_pairing_named(&core.pairing, "Phone A");
+    let (mut subscriber, snapshot) = core.subscribe();
+    assert_eq!(snapshot.pairings.len(), 1);
+
+    let config = client_config(core.certificate.clone());
+    let mut socket = core
+        .runtime()
+        .block_on(connect(&core.url(), config))
+        .expect("connect the real WebSocket client");
+    core.runtime()
+        .block_on(authenticate(&mut socket, &pairing_id, &secret));
+    wait_for(&mut subscriber, |message| {
+        matches!(
+            message,
+            ServerMessage::SessionEvent {
+                event: SessionEventKind::Started,
+                ..
+            }
+        )
+    });
+
+    let mut client = Client::connect(&core.name).expect("connect the window");
+    assert_eq!(
+        client.pairing_revoke(&pairing_id).expect("revoke"),
+        "pairing revoked"
+    );
+
+    let message = wait_for(&mut subscriber, |message| {
+        matches!(
+            message,
+            ServerMessage::PairingsChanged { pairings, .. } if pairings.is_empty()
+        )
+    });
+    assert!(matches!(message, ServerMessage::PairingsChanged { .. }));
+    assert!(core.pairing.pairings().is_empty());
+    wait_until(|| core.status.snapshot().active_sessions == 0);
+
+    // Revoking a Pairing that is already gone is a displayable refusal.
+    match client
+        .pairing_revoke(&pairing_id)
+        .expect_err("already gone")
+    {
+        ClientError::Refused { code, message } => {
+            assert_eq!(code, ErrorCode::PairingNotFound);
+            assert!(message.contains("no longer saved"), "{message}");
+        }
+        other => panic!("expected a typed refusal, got {other:?}"),
+    }
+}

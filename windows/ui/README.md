@@ -11,7 +11,9 @@ Quit. The window is a projection: it keeps no authoritative state and writes no
 config. Ticket #28 made the core the owner of the window's lifetime: the tray,
 a second launch and `wandpad pair` start or focus the window, and a window
 opened on its own starts the core. Ticket #29 adds the Pair page and the modal
-Pairing consent dialog.
+Pairing consent dialog. Ticket #30 adds takeover consent - raised without
+stealing focus when the window is closed - and the Clients page with confirmed
+revoke.
 
 ## Layout
 
@@ -93,8 +95,20 @@ The tests cover the bridge and view models, not rendering:
 - a denial keeps its stable reason code plus the sentence the phone received,
   and an unknown code falls back to the core's text;
 - the QR geometry has a four-module quiet zone and stays inside its bounds;
-- the dialog lane deduplicates, serialises About and Pairing consent, removes a
-  request that disappeared, and already carries a Takeover request (#30).
+- the dialog lane deduplicates, serialises About, Pairing consent and Takeover
+  consent, removes a request that disappeared, and never stacks a takeover
+  behind another dialog;
+- a pending takeover is queued from core state regardless of the page, and its
+  Allow/Deny commands carry the request id;
+- the Clients projection follows `pairings` from the snapshot and
+  `pairings_changed`, with capabilities and live connected state, and lists
+  every saved Pairing;
+- Revoke sends nothing until the confirmation is accepted, then writes
+  `pairing_revoke` with the id; a typed `pairing_not_found` is shown and the
+  Pairing stays listed;
+- a `window_show` with `focus: false` reaches the window unfocused, and a
+  no-focus launch carries `--no-focus`; the core starts a closed window with
+  that flag.
 
 The startup tests use a scripted transport, a fake core launcher and a fake
 clock, so they never wait on a real pipe or a real process.
@@ -302,6 +316,51 @@ isolated real core (`--input fake --port 0`, a temporary `APPDATA` and
 Not verified: scanning the QR with a real phone, and Allow/Deny against a real
 phone request over TLS. Those need a phone and are on the pending list.
 
+## Takeover consent and the Clients page (#30)
+
+The takeover route is split the same way as pairing: the core raises the
+window and owns every deadline, the window only shows the dialog and sends
+the typed command.
+
+- A pending takeover in core state becomes one queued `ContentDialog` above
+  whichever page is open. It names the requester and the client whose Session
+  would be replaced. Allow writes `takeover_allow` with its id; Deny writes
+  `takeover_deny`. A refusal is shown in the shell's `InfoBar`, not as a
+  dropped connection.
+- A request arriving behind another dialog waits in the same lane; it is
+  neither stacked over it nor lost. A request that clears while its dialog is
+  open (expired, answered elsewhere) closes the dialog and sends no Deny.
+- The core raises the window with `window_show{focus:false}` when a window is
+  connected, and starts a new window with `--no-focus` when none is. A window
+  that reported `window_visible` shows the dialog without a toast; a closed,
+  hidden or minimized one also gets the existing takeover toast.
+- The Clients page lists every saved Pairing with its capabilities and live
+  connected state from the snapshot and `pairings_changed`. Revoke opens a
+  confirmation that says the phone must pair again; only then does it send
+  `pairing_revoke`, and the core removes the Pairing and closes its live
+  Session. Disconnect in the footer remains immediate and unconfirmed.
+
+Verified on this machine with the debug window against a scripted pipe Host
+(no real core and no real phone):
+
+- With a snapshot carrying a takeover request, the modal dialog opened above
+  the Status page and named Phone B and Phone A. Invoking **Allow takeover**
+  wrote exactly `{"proto":1,"kind":"takeover_allow","id":"takeover-1"}`.
+- With both a pairing request and a takeover request in the snapshot, the
+  Pairing dialog opened first and the takeover stayed queued behind it as one
+  request, never stacked.
+- On the Clients page, **Revoke** asked for confirmation and sent nothing; the
+  confirmation dialog then wrote exactly
+  `{"proto":1,"kind":"pairing_revoke","id":"pair-1"}`.
+- A window launched with `--page status --no-focus` appeared while the
+  previously foreground application kept focus (the new window was not the
+  foreground window).
+
+Not verified: a real second phone performing a takeover over TLS, and the
+core-launched no-focus path against a real core (it is covered by the Rust
+fake-launcher tests and by the `--no-focus` window check above). A real phone
+is needed for the wire half and is on the pending list.
+
 ## Settings, autostart and the full-text action (#31)
 
 The Settings page is a projection of the core's config, not a local copy:
@@ -370,8 +429,8 @@ ticket when someone runs them:
   different scaling. Only 100% on one monitor was observable here.
 - Installer integration (per-user NSIS payload, first-run antivirus scan).
 - Narrator reading the Status page, and a keyboard-only pass with Tab/Enter.
-- A phone Session ending and a Takeover request arriving while the window is
-  closed (needs the consent tickets).
+- A real second phone performing a takeover over TLS; the scripted-pipe and
+  no-focus UI paths are covered above.
 
 Use the probe on the VM to report the actual values:
 
@@ -383,17 +442,11 @@ Get-Content "$env:TEMP\wandpad-probe.json"
 
 ## What later tickets inherit
 
-- **#30** uses `window_show` with `focus: false` for a takeover raise that does
-  not steal focus. The core already accepts the flag and the window already
-  calls `ShowWindow(SW_SHOWNOACTIVATE)` for it. It also adds Takeover to the
-  shell's dialog lane: `DialogKind.TakeoverConsent`, the `DialogRequest.Takeover`
-  payload and the queue already exist; add the mapping beside
-  `DialogCoordinator.SyncPairing` and a dialog branch in `MainWindow`. The
-  takeover deadline and consent semantics stay entirely in the core.
-- **#32** adds the Clients page (list, live connected state, revoke with
-  confirmation, immediate Disconnect). The snapshot already carries
-  `pairings` with `connected`, and the footer Disconnect already works.
-- **#33** adds the Pair page and the consent dialogs. #29 implements them:
-  `PairingViewModel` exposes the offer, code, countdown and decision notices;
-  `DialogCoordinator` maps `pairingPending` to one queued dialog. #33 inherits
-  the same lane for Takeover.
+- **#30** is done: takeover uses `window_show` with `focus: false` (and
+  `--no-focus` for a started window); the shell's dialog lane carries
+  `DialogKind.TakeoverConsent`; the Clients page lists Pairings and revokes
+  through a confirmation. The core keeps the 30-second deadline, the
+  one-request rule and the rate limit.
+- **#32** inherits the Clients page and its `pairing_revoke` command; anything
+  it adds stays a projection of the same snapshot and deltas.
+- **#33** inherits the one dialog lane used by pairing, takeover and About.

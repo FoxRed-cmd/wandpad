@@ -59,3 +59,19 @@ public static class WindowPageArgument
         _ => "status",
     };
 }
+
+/// <summary>
+/// The <c>--no-focus</c> argument: the core starts a window for a takeover
+/// raise, and it must appear without taking focus from the app the person is
+/// typing in.
+/// </summary>
+public static class WindowFocusArgument
+{
+    /// <summary>The option name shared with the Rust core's window launcher.</summary>
+    public const string Option = "--no-focus";
+
+    /// <summary>Whether a normal launch should activate its window.</summary>
+    public static bool ShouldFocus(IReadOnlyList<string> arguments) =>
+        !arguments.Any(argument =>
+            string.Equals(argument, Option, StringComparison.OrdinalIgnoreCase));
+}

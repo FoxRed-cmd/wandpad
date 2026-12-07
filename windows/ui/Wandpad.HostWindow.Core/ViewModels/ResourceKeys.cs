@@ -38,6 +38,8 @@ public static class ResourceKeys
         "invalid_value" => "NoticeInvalidValue",
         "bad_request" => "NoticeBadRequest",
         "forbidden" => "NoticeForbidden",
+        "pairing_not_found" => "NoticePairingNotFound",
+        "takeover_not_waiting" => "NoticeTakeoverNotWaiting",
         "host_connecting" => "ConnectionHostConnectingMessage",
         "host_not_running" => "ConnectionHostNotRunningMessage",
         "host_stopped" => "ConnectionHostStoppedMessage",
@@ -75,6 +77,24 @@ public static class ResourceKeys
         "pairing_not_waiting" => "NoticePairingNotWaiting",
         "pairing_store_failed" => "NoticePairingStoreFailed",
         "pairing_failed" => "NoticePairingFailed",
+        "pairing_not_found" => "NoticePairingNotFound",
+        "takeover_not_waiting" => "NoticeTakeoverNotWaiting",
+        _ => null,
+    };
+
+    /// <summary>A takeover command refusal from the core's stable code.</summary>
+    public static string? TakeoverError(string? code) => code switch
+    {
+        "takeover_not_waiting" => "NoticeTakeoverNotWaiting",
+        _ => null,
+    };
+
+    /// <summary>A capability label for the Clients page.</summary>
+    public static string? Capability(string? capability) => capability switch
+    {
+        "mouse" => "CapabilityMouse",
+        "keyboard" => "CapabilityKeyboard",
+        "media" => "CapabilityMedia",
         _ => null,
     };
 

@@ -29,7 +29,7 @@ public enum HostRunResult
 /// It hands a complete <see cref="HostState"/> to an <see cref="IHostStateSink"/>
 /// after every change, so the view models never see JSON.
 /// </summary>
-public sealed class HostBridge : IAsyncDisposable, IPairingCommands
+public sealed class HostBridge : IAsyncDisposable, IPairingCommands, ITakeoverCommands, IPairingAdminCommands
 {
     private static readonly TimeSpan DefaultQuitTimeout = TimeSpan.FromSeconds(2);
 
@@ -303,6 +303,34 @@ public sealed class HostBridge : IAsyncDisposable, IPairingCommands
         CancellationToken cancellationToken = default) =>
         SendCommandAsync(
             ClientMessages.PairingDeny(id, reason),
+            DefaultCommandTimeout,
+            cancellationToken);
+
+    /// <summary>Remove one saved Pairing and close its live Session.</summary>
+    public Task<CommandResult> RevokePairingAsync(
+        string id,
+        CancellationToken cancellationToken = default) =>
+        SendCommandAsync(
+            ClientMessages.PairingRevoke(id),
+            DefaultCommandTimeout,
+            cancellationToken);
+
+    /// <summary>Allow one pending takeover request.</summary>
+    public Task<CommandResult> AllowTakeoverAsync(
+        string id,
+        CancellationToken cancellationToken = default) =>
+        SendCommandAsync(
+            ClientMessages.TakeoverAllow(id),
+            DefaultCommandTimeout,
+            cancellationToken);
+
+    /// <summary>Deny one pending takeover request with an English reason.</summary>
+    public Task<CommandResult> DenyTakeoverAsync(
+        string id,
+        string? reason = null,
+        CancellationToken cancellationToken = default) =>
+        SendCommandAsync(
+            ClientMessages.TakeoverDeny(id, reason),
             DefaultCommandTimeout,
             cancellationToken);
 

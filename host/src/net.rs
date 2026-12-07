@@ -40,8 +40,8 @@ use crate::proto::{
     error_code,
 };
 use crate::session::{CommandQueueHandle, Session, SessionConfig, Step, TimedCommand};
-use crate::single_instance::Control;
 use crate::status::StatusHandle;
+use crate::window::WindowManager;
 
 /// RFC 6455 normal closure.
 const CLOSE_NORMAL: u16 = 1000;
@@ -62,8 +62,8 @@ struct AppState {
     pairing: Arc<PairingManager>,
     /// One Session at a time, plus confirmed takeover.
     arbiter: Arc<Arbiter>,
-    /// The window control, when a Host window exists.
-    control: Option<Arc<Control>>,
+    /// The window manager, when a Host window exists.
+    window: Option<WindowManager>,
 }
 
 /// Asks every live Session to end, releasing held input through the normal
@@ -101,11 +101,12 @@ pub struct Server {
     disconnect: broadcast::Sender<()>,
     pairing: Arc<PairingManager>,
     arbiter: Arc<Arbiter>,
-    /// The window control, when this Server runs inside a Host process.
+    /// The window manager, when this Server runs inside a Host process.
     ///
     /// A takeover request must bring a hidden window back so the user can see
-    /// the Allow/Deny banner; tests and the bare server leave it `None`.
-    control: Option<Arc<Control>>,
+    /// the Allow/Deny dialog, without stealing focus; tests and the bare
+    /// server leave it `None`.
+    window: Option<WindowManager>,
 }
 
 impl Server {
@@ -157,14 +158,14 @@ impl Server {
             disconnect,
             pairing,
             arbiter: Arc::new(Arbiter::new()),
-            control: None,
+            window: None,
         })
     }
 
-    /// Give the Server the window control, so a takeover request can raise a
+    /// Give the Server the window manager, so a takeover request can raise a
     /// hidden or minimized window before it waits for Allow.
-    pub fn with_control(mut self, control: Arc<Control>) -> Self {
-        self.control = Some(control);
+    pub fn with_window(mut self, window: WindowManager) -> Self {
+        self.window = Some(window);
         self
     }
 
@@ -199,7 +200,7 @@ impl Server {
             disconnect: self.disconnect,
             pairing: self.pairing,
             arbiter: self.arbiter,
-            control: self.control,
+            window: self.window,
         };
         let app = Router::new().route("/", any(ws_handler)).with_state(state);
         // `tap_io` is the axum-supported way for a custom Listener to feed the
@@ -926,20 +927,22 @@ fn admission_event(superseded: Option<u64>, client_name: &str) -> crate::status:
     }
 }
 
-/// Bring the Allow/Deny banner to the user's attention.
+/// Bring the Allow/Deny dialog to the user's attention.
 ///
-/// The banner lives in the window, so a hidden or minimized window must be
-/// shown before it can ask. The notifier gets a `TakeoverRequested` event only
-/// when the window was not visible at this moment; a visible window is already
-/// showing the banner.
-fn raise_takeover_prompt(status: &StatusHandle, control: Option<&Control>, client_name: &str) {
+/// The dialog lives in the window, so a hidden or minimized window must be
+/// raised before it can ask. The raise never takes focus: a connected window
+/// gets `window_show{focus:false}` and a closed one is started with
+/// `--no-focus`. The notifier gets a `TakeoverRequested` event only when the
+/// window was not visible at this moment; a visible window already shows the
+/// dialog, and the core's `window_visible` report drives that decision.
+fn raise_takeover_prompt(status: &StatusHandle, window: Option<&WindowManager>, client_name: &str) {
     if !status.window_visible() {
         status.publish_event(crate::status::SessionEvent::TakeoverRequested {
             client_name: client_name.to_owned(),
         });
     }
-    if let Some(control) = control {
-        control.request_show();
+    if let Some(window) = window {
+        window.request_show(false);
     }
 }
 
@@ -954,7 +957,7 @@ async fn on_busy_text(
     let max_message_bytes = state.config.max_message_bytes;
     let arbiter = state.arbiter.as_ref();
     let status = &state.status;
-    let control = state.control.as_deref();
+    let window = state.window.as_ref();
     // The waiting socket is still a connection; apply the same frame bound
     // the authenticated Session uses before decoding.
     if frame.len() > max_message_bytes {
@@ -1021,7 +1024,7 @@ async fn on_busy_text(
                     // question hidden. A minimized or hidden window gets a
                     // notification as well; the prompt is the one event that
                     // always deserves one.
-                    raise_takeover_prompt(status, control, &waiting.client_name);
+                    raise_takeover_prompt(status, window, &waiting.client_name);
                     BusyStep::Continue
                 }
                 RequestOutcome::Denied { reason } => {
@@ -1434,6 +1437,11 @@ mod tests {
     use crate::input::{Capabilities, Command, FakeBackend, InputError, InputResult};
     use crate::proto::{MediaAction, MouseButton};
     use crate::session::Session;
+    use crate::single_instance::Control;
+    use crate::window::{WindowLauncher, WindowProcess};
+    use std::path::Path;
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicUsize;
 
     /// A backend that refuses every Command, like a mouse-only M0 backend
     /// receiving `key`/`text`/`media`.
@@ -1772,18 +1780,79 @@ mod tests {
         );
     }
 
+    struct PromptChild;
+
+    impl WindowProcess for PromptChild {
+        fn has_exited(&mut self) -> bool {
+            false
+        }
+    }
+
+    struct PromptLauncher {
+        launches: AtomicUsize,
+        focuses: Mutex<Vec<bool>>,
+    }
+
+    impl PromptLauncher {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                launches: AtomicUsize::new(0),
+                focuses: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn launches(&self) -> usize {
+            self.launches.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn focuses(&self) -> Vec<bool> {
+            self.focuses.lock().expect("prompt launcher lock").clone()
+        }
+    }
+
+    impl WindowLauncher for PromptLauncher {
+        fn executable_path(&self) -> &Path {
+            Path::new(r"C:\stub\Wandpad.HostWindow.exe")
+        }
+
+        fn spawn(
+            &self,
+            _page: Option<crate::ipc_protocol::WindowPage>,
+            focus: bool,
+        ) -> std::io::Result<Box<dyn WindowProcess>> {
+            self.launches
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.focuses
+                .lock()
+                .expect("prompt launcher lock")
+                .push(focus);
+            Ok(Box::new(PromptChild))
+        }
+    }
+
+    fn prompt_manager(launcher: Arc<PromptLauncher>, status: &StatusHandle) -> WindowManager {
+        WindowManager::new(
+            status.clone(),
+            Control::new(),
+            Some(launcher as Arc<dyn WindowLauncher>),
+        )
+    }
+
     #[test]
-    fn a_takeover_prompt_raises_a_hidden_window_and_notifies() {
+    fn a_takeover_prompt_raises_a_closed_window_without_focus_and_notifies() {
         let status = StatusHandle::new(17321);
         status.set_window_visible(false);
-        let control = Control::new();
+        let launcher = PromptLauncher::new();
+        let window = prompt_manager(Arc::clone(&launcher), &status);
         let mut events = status.subscribe_events();
 
-        raise_takeover_prompt(&status, Some(&control), "Phone B");
+        raise_takeover_prompt(&status, Some(&window), "Phone B");
 
-        assert!(
-            control.take_show_request(),
-            "the window is asked to show the Allow banner"
+        assert_eq!(launcher.launches(), 1, "a closed window is started");
+        assert_eq!(
+            launcher.focuses(),
+            vec![false],
+            "the started window must not take focus"
         );
         assert_eq!(
             events.try_recv().expect("a notification event"),
@@ -1794,18 +1863,29 @@ mod tests {
     }
 
     #[test]
-    fn a_visible_window_prompts_without_a_duplicate_notification() {
+    fn a_takeover_prompt_keeps_a_visible_window_unfocused_and_skips_the_toast() {
         let status = StatusHandle::new(17321);
         status.set_window_visible(true);
-        let control = Control::new();
+        let launcher = PromptLauncher::new();
+        let window = prompt_manager(Arc::clone(&launcher), &status);
+        let mut commands = window.subscribe_commands();
+        let lease = window.connect();
         let mut events = status.subscribe_events();
 
-        raise_takeover_prompt(&status, Some(&control), "Phone B");
+        raise_takeover_prompt(&status, Some(&window), "Phone B");
 
-        assert!(control.take_show_request());
+        assert_eq!(launcher.launches(), 0, "the open window is reused");
+        assert_eq!(
+            commands.try_recv().expect("a show command"),
+            crate::ipc_protocol::ServerMessage::WindowShow {
+                proto: crate::ipc_protocol::PROTO_VERSION,
+                focus: false,
+            }
+        );
         assert!(
             events.try_recv().is_err(),
-            "the visible banner is already the prompt"
+            "the visible dialog is already the prompt"
         );
+        drop(lease);
     }
 }

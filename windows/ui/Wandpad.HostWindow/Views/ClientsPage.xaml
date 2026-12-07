@@ -11,17 +11,36 @@
                         HorizontalAlignment="Left"
                         Background="{ThemeResource AccentFillColorDefaultBrush}" />
                 <TextBlock x:Uid="ClientsTitle" Style="{StaticResource TitleTextBlockStyle}" />
+                <TextBlock x:Uid="ClientsSubtitle"
+                           Style="{StaticResource BodyTextBlockStyle}"
+                           Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                           TextWrapping="Wrap" />
             </StackPanel>
+
+            <InfoBar x:Uid="ClientsErrorBar" x:Name="ClientsErrorBar"
+                     IsOpen="False" IsClosable="True" Severity="Error" />
 
             <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
                     BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
                     BorderThickness="1" CornerRadius="8"
-                    Padding="20">
-                <TextBlock x:Uid="ClientsBody"
-                           Style="{StaticResource BodyTextBlockStyle}"
-                           Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                           TextWrapping="Wrap" />
+                    Padding="8">
+                <Grid>
+                    <TextBlock x:Uid="ClientsEmpty"
+                               x:Name="EmptyText"
+                               Margin="16"
+                               Style="{StaticResource BodyTextBlockStyle}"
+                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                               TextWrapping="Wrap"
+                               Visibility="Collapsed" />
+                    <ListView x:Name="ClientsList"
+                              SelectionMode="None"
+                              IsItemClickEnabled="False" />
+                </Grid>
             </Border>
+
+            <TextBlock x:Uid="ClientsFooter"
+                       Style="{StaticResource CaptionTextBlockStyle}"
+                       Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
         </StackPanel>
     </ScrollViewer>
 </Page>

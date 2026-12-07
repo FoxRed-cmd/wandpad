@@ -28,6 +28,7 @@ public sealed partial class MainWindow : Window, IWindowCommandSink
     private const int SwShowNoActivate = 4;
 
     private readonly PairingViewModel _pairings = ((App)Application.Current).Pairings;
+    private readonly TakeoverViewModel _takeovers = ((App)Application.Current).Takeovers;
     private readonly DialogCoordinator _dialogs = ((App)Application.Current).Dialogs;
     private bool _dialogPumpRunning;
     private ContentDialog? _openDialog;
@@ -50,6 +51,7 @@ public sealed partial class MainWindow : Window, IWindowCommandSink
         ContentFrame.Navigate(typeof(Views.StatusPage));
 
         _pairings.PropertyChanged += OnPairingsChanged;
+        _takeovers.PropertyChanged += OnTakeoversChanged;
         _dialogs.Queue.Changed += OnDialogQueueChanged;
         RootGrid.Loaded += (_, _) => _ = PumpDialogsAsync();
         StartupProbe.WriteIfRequested(this, RootGrid, dpi);
@@ -90,7 +92,7 @@ public sealed partial class MainWindow : Window, IWindowCommandSink
     {
         get
         {
-            if (!Visible)
+            if (!AppWindow.IsVisible)
             {
                 return false;
             }
@@ -104,20 +106,19 @@ public sealed partial class MainWindow : Window, IWindowCommandSink
     /// <summary>Show and focus from the core's typed <c>window_show</c>.</summary>
     public void Show(bool focus) => DispatcherQueue.TryEnqueue(() =>
     {
-        if (!Visible)
-        {
-            AppWindow.Show();
-        }
-        if (AppWindow.Presenter is OverlappedPresenter
-            {
-                State: OverlappedPresenterState.Minimized,
-            } presenter)
-        {
-            presenter.Restore();
-        }
-
         if (focus)
         {
+            if (!AppWindow.IsVisible)
+            {
+                AppWindow.Show();
+            }
+            if (AppWindow.Presenter is OverlappedPresenter
+                {
+                    State: OverlappedPresenterState.Minimized,
+                } presenter)
+            {
+                presenter.Restore();
+            }
             Activate();
         }
         else
@@ -127,6 +128,16 @@ public sealed partial class MainWindow : Window, IWindowCommandSink
         }
         ReportVisibility();
     });
+
+    /// <summary>
+    /// Appear without activation. Used by a takeover raise when the window was
+    /// started for this request, so the person's current app keeps focus.
+    /// </summary>
+    public void RaiseWithoutFocus()
+    {
+        ShowWithoutActivation();
+        ReportVisibility();
+    }
 
     /// <summary>Bring the page named by <c>window_navigate</c> to the front.</summary>
     public void Navigate(string page) => DispatcherQueue.TryEnqueue(() =>
@@ -307,8 +318,8 @@ public sealed partial class MainWindow : Window, IWindowCommandSink
     private ContentDialog? CreateDialog(DialogRequest request) => request.Kind switch
     {
         DialogKind.PairingConsent => CreatePairingDialog(request.Pairing!),
+        DialogKind.TakeoverConsent => CreateTakeoverDialog(request.Takeover!),
         DialogKind.About => CreateAboutDialog(),
-        // The takeover ticket adds its dialog here; the queue already carries it.
         _ => null,
     };
 
@@ -343,20 +354,71 @@ public sealed partial class MainWindow : Window, IWindowCommandSink
         };
     }
 
+    /// <summary>
+    /// The takeover dialog sits above whatever page is open. It names the
+    /// requester and the client whose Session would be replaced; Allow evicts
+    /// that Session with a reason, Deny leaves it untouched.
+    /// </summary>
+    private ContentDialog CreateTakeoverDialog(TakeoverPendingView pending)
+    {
+        var content = new StackPanel { Spacing = 8 };
+        content.Children.Add(new TextBlock
+        {
+            Text = ResourceText.Format(
+                "TakeoverConsentBody",
+                pending.Requester,
+                pending.ActiveClient),
+            TextWrapping = TextWrapping.Wrap,
+        });
+        content.Children.Add(new TextBlock
+        {
+            Text = ResourceText.Format("TakeoverConsentRemote", pending.Remote),
+            Foreground = SecondaryTextBrush(),
+        });
+        content.Children.Add(new TextBlock
+        {
+            Text = ResourceText.Get("TakeoverConsentHint"),
+            TextWrapping = TextWrapping.Wrap,
+            Foreground = SecondaryTextBrush(),
+        });
+
+        return new ContentDialog
+        {
+            XamlRoot = RootGrid.XamlRoot,
+            Title = ResourceText.Get("TakeoverConsentTitle"),
+            Content = content,
+            PrimaryButtonText = ResourceText.Get("TakeoverAllow"),
+            CloseButtonText = ResourceText.Get("TakeoverDeny"),
+            DefaultButton = ContentDialogButton.Primary,
+        };
+    }
+
     private async Task HandleDialogResultAsync(DialogRequest request, ContentDialogResult result)
     {
-        if (request.Kind != DialogKind.PairingConsent)
+        switch (request.Kind)
         {
-            return;
-        }
-        if (result == ContentDialogResult.Primary)
-        {
-            await _pairings.AllowAsync();
-        }
-        else
-        {
-            // Deny tells the phone why in wording the core owns.
-            await _pairings.DenyAsync();
+            case DialogKind.PairingConsent:
+                if (result == ContentDialogResult.Primary)
+                {
+                    await _pairings.AllowAsync();
+                }
+                else
+                {
+                    // Deny tells the phone why in wording the core owns.
+                    await _pairings.DenyAsync();
+                }
+                break;
+
+            case DialogKind.TakeoverConsent when request.Takeover is { } takeover:
+                if (result == ContentDialogResult.Primary)
+                {
+                    await _takeovers.AllowAsync(takeover.Id);
+                }
+                else
+                {
+                    await _takeovers.DenyAsync(takeover.Id);
+                }
+                break;
         }
     }
 
@@ -421,6 +483,37 @@ public sealed partial class MainWindow : Window, IWindowCommandSink
         ShellNoticeBar.Message = ResourceText.Notice(
             failure,
             ResourceKeys.PairingError(failure.Code));
+        ShellNoticeBar.IsOpen = true;
+    }
+
+    /// <summary>
+    /// A refused takeover Allow/Deny is shown from every page: the decision
+    /// may have been made while the Clients or Settings page was open.
+    /// </summary>
+    private void OnTakeoversChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (!DispatcherQueue.HasThreadAccess)
+        {
+            DispatcherQueue.TryEnqueue(() => OnTakeoversChanged(sender, e));
+            return;
+        }
+
+        if (e.PropertyName is not (nameof(TakeoverViewModel.Failure)
+            or nameof(TakeoverViewModel.HasFailure)))
+        {
+            return;
+        }
+
+        if (_takeovers.Failure is not { } failure)
+        {
+            ShellNoticeBar.IsOpen = false;
+            return;
+        }
+
+        ShellNoticeBar.Title = ResourceText.Get("TakeoverProblemTitle");
+        ShellNoticeBar.Message = ResourceText.Notice(
+            failure,
+            ResourceKeys.TakeoverError(failure.Code));
         ShellNoticeBar.IsOpen = true;
     }
 

@@ -150,6 +150,23 @@ pub enum ClientMessage {
         #[serde(default)]
         reason: Option<String>,
     },
+    /// Remove one saved Pairing; a live Session using it is closed.
+    PairingRevoke {
+        proto: u32,
+        id: String,
+    },
+    /// Allow one pending takeover request.
+    TakeoverAllow {
+        proto: u32,
+        id: String,
+    },
+    /// Deny one pending takeover request with an English reason.
+    TakeoverDeny {
+        proto: u32,
+        id: String,
+        #[serde(default)]
+        reason: Option<String>,
+    },
     /// Change one setting. `field` is one of `settings::ConfigField`.
     Set {
         proto: u32,
@@ -245,6 +262,31 @@ impl ClientMessage {
         }
     }
 
+    /// Remove one saved Pairing.
+    pub fn pairing_revoke(id: impl Into<String>) -> Self {
+        Self::PairingRevoke {
+            proto: PROTO_VERSION,
+            id: id.into(),
+        }
+    }
+
+    /// Allow one pending takeover request.
+    pub fn takeover_allow(id: impl Into<String>) -> Self {
+        Self::TakeoverAllow {
+            proto: PROTO_VERSION,
+            id: id.into(),
+        }
+    }
+
+    /// Deny one pending takeover request with an English reason.
+    pub fn takeover_deny(id: impl Into<String>, reason: Option<String>) -> Self {
+        Self::TakeoverDeny {
+            proto: PROTO_VERSION,
+            id: id.into(),
+            reason,
+        }
+    }
+
     /// The protocol version the message claims to speak.
     pub fn proto(&self) -> u32 {
         match self {
@@ -260,6 +302,9 @@ impl ClientMessage {
             | Self::PairingCancel { proto }
             | Self::PairingApprove { proto, .. }
             | Self::PairingDeny { proto, .. }
+            | Self::PairingRevoke { proto, .. }
+            | Self::TakeoverAllow { proto, .. }
+            | Self::TakeoverDeny { proto, .. }
             | Self::Set { proto, .. }
             | Self::WindowVisible { proto, .. } => *proto,
         }
@@ -275,6 +320,9 @@ impl ClientMessage {
             | Self::PairingCancel { .. }
             | Self::PairingApprove { .. }
             | Self::PairingDeny { .. }
+            | Self::PairingRevoke { .. }
+            | Self::TakeoverAllow { .. }
+            | Self::TakeoverDeny { .. }
             | Self::WindowVisible { .. } => None,
             Self::Show { .. } => Some(Command::Show),
             Self::Status { .. } => Some(Command::Status),
@@ -293,6 +341,25 @@ impl ClientMessage {
             Self::PairingApprove { id, .. } => Some(PairingCommand::Approve(id)),
             Self::PairingDeny { id, reason, .. } => {
                 Some(PairingCommand::Deny(id, reason.as_deref()))
+            }
+            _ => None,
+        }
+    }
+
+    /// The saved-Pairing command, if this message is one.
+    pub fn as_pairing_admin(&self) -> Option<PairingAdminCommand<'_>> {
+        match self {
+            Self::PairingRevoke { id, .. } => Some(PairingAdminCommand::Revoke(id)),
+            _ => None,
+        }
+    }
+
+    /// The takeover command, if this message is one.
+    pub fn as_takeover(&self) -> Option<TakeoverCommand<'_>> {
+        match self {
+            Self::TakeoverAllow { id, .. } => Some(TakeoverCommand::Allow(id)),
+            Self::TakeoverDeny { id, reason, .. } => {
+                Some(TakeoverCommand::Deny(id, reason.as_deref()))
             }
             _ => None,
         }
@@ -335,6 +402,22 @@ pub enum PairingCommand<'a> {
     /// Approve the pending request with the core's backend capabilities.
     Approve(&'a str),
     /// Deny the pending request; the reason is a code or free-form text.
+    Deny(&'a str, Option<&'a str>),
+}
+
+/// One saved-Pairing command carried by a [`ClientMessage`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairingAdminCommand<'a> {
+    /// Remove the Pairing and close its live Session.
+    Revoke(&'a str),
+}
+
+/// One takeover command carried by a [`ClientMessage`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TakeoverCommand<'a> {
+    /// Evict the current Session and admit the requester.
+    Allow(&'a str),
+    /// Leave the current Session untouched and tell the requester why.
     Deny(&'a str, Option<&'a str>),
 }
 
@@ -397,6 +480,10 @@ pub enum ErrorCode {
     PairingStoreFailed,
     /// Any other pairing failure; `message` is the core's English text.
     PairingFailed,
+    /// No saved Pairing has that id (it was already revoked).
+    PairingNotFound,
+    /// The takeover request is no longer waiting (stale, decided or expired).
+    TakeoverNotWaiting,
 }
 
 /// One message from the Host.
@@ -667,7 +754,8 @@ pub fn parse_client_message(line: &str) -> Result<ClientMessage, ProtocolError> 
     match kind.as_str() {
         "hello" | "subscribe" | "show" | "status" | "pair" | "disconnect" | "text_open"
         | "quit" | "set" | "window_visible" | "pairing_start" | "pairing_cancel"
-        | "pairing_approve" | "pairing_deny" => serde_json::from_value(value).map_err(|error| {
+        | "pairing_approve" | "pairing_deny" | "pairing_revoke" | "takeover_allow"
+        | "takeover_deny" => serde_json::from_value(value).map_err(|error| {
             ProtocolError::bad_request(format!("invalid {kind} message: {error}"))
         }),
         _ => Err(ProtocolError::unknown_command(&kind)),
@@ -1033,6 +1121,42 @@ mod tests {
             Some(PairingCommand::Deny("request-1", None))
         );
         assert!(ClientMessage::pairing_start().as_command().is_none());
+    }
+
+    #[test]
+    fn takeover_and_revoke_commands_round_trip_and_parse() {
+        for message in [
+            ClientMessage::takeover_allow("takeover-1"),
+            ClientMessage::takeover_deny("takeover-1", Some("not now".to_owned())),
+            ClientMessage::pairing_revoke("pair-1"),
+        ] {
+            let text = serde_json::to_string(&message).expect("serialise");
+            let parsed: ClientMessage = serde_json::from_str(&text).expect("parse");
+            assert_eq!(parsed, message);
+            assert_eq!(parsed.as_command(), None);
+        }
+
+        let allow =
+            parse_client_message(r#"{"proto":1,"kind":"takeover_allow","id":"takeover-1"}"#)
+                .expect("allow parses");
+        assert_eq!(
+            allow.as_takeover(),
+            Some(TakeoverCommand::Allow("takeover-1"))
+        );
+
+        let deny = parse_client_message(r#"{"proto":1,"kind":"takeover_deny","id":"takeover-1"}"#)
+            .expect("deny without a reason parses");
+        assert_eq!(
+            deny.as_takeover(),
+            Some(TakeoverCommand::Deny("takeover-1", None))
+        );
+
+        let revoke = parse_client_message(r#"{"proto":1,"kind":"pairing_revoke","id":"pair-1"}"#)
+            .expect("revoke parses");
+        assert_eq!(
+            revoke.as_pairing_admin(),
+            Some(PairingAdminCommand::Revoke("pair-1"))
+        );
     }
 
     #[test]
