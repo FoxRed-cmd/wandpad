@@ -636,7 +636,7 @@ async fn a_burst_under_pressure_coalesces_and_drops_only_motion() {
     let mut socket = host.connect().await;
     host.login(&mut socket).await;
 
-    for frame in [
+    let frames = [
         r#"{"t":"key","code":30,"down":true}"#,
         r#"{"t":"move","dx":1.0,"dy":0.0}"#,
         r#"{"t":"move","dx":2.0,"dy":0.0}"#,
@@ -649,8 +649,17 @@ async fn a_burst_under_pressure_coalesces_and_drops_only_motion() {
         r#"{"t":"move","dx":7.0,"dy":0.0}"#,
         r#"{"t":"move","dx":8.0,"dy":0.0}"#,
         r#"{"t":"key","code":31,"down":true}"#,
-    ] {
+    ];
+    for (index, frame) in frames.iter().enumerate() {
         send(&mut socket, frame).await;
+        if index == 0 {
+            // Let the injection worker take the first control and block in the
+            // held backend before the rest arrives. Otherwise whether the queue
+            // ever exceeds its motion budget depends on the scheduler, which is
+            // exactly the race this test is meant to remove. The backend holds
+            // its lock while paused, so this is a plain delay, not a read.
+            sleep(Duration::from_millis(50)).await;
+        }
     }
 
     // Ordered barrier: every frame above has been enqueued once the pong

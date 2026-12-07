@@ -18,6 +18,7 @@ use crate::single_instance::{
 };
 use crate::status::StatusHandle;
 use crate::text::{TextController, TokenStore};
+#[cfg(target_os = "linux")]
 use crate::ui;
 
 /// Wireless pad, keyboard and media remote for a computer.
@@ -191,8 +192,11 @@ fn host(port_override: Option<u16>, input: BackendChoice, minimized: bool) -> Ex
     };
     let status = StatusHandle::new(port);
     let hidden = start_hidden(&config, minimized);
-    // The window has not drawn yet; this is the truth until its first pass.
-    status.set_window_visible(!hidden);
+    // Linux has the in-process egui window, so its startup visibility is the
+    // truth until the first UI pass. Every other platform runs the core
+    // headless: there is no window to count as visible, and the notifier must
+    // keep reaching the user.
+    status.set_window_visible(cfg!(target_os = "linux") && !hidden);
     reconcile_autostart(config.autostart);
 
     let runtime = match build_runtime() {
@@ -259,6 +263,7 @@ fn host(port_override: Option<u16>, input: BackendChoice, minimized: bool) -> Ex
         eprintln!("wandpad: {warning}. Using defaults where needed.");
     }
 
+    #[cfg(target_os = "linux")]
     let window = ui::run(ui::Startup {
         config,
         config_path: config_dir.join("config.toml"),
@@ -273,6 +278,28 @@ fn host(port_override: Option<u16>, input: BackendChoice, minimized: bool) -> Ex
         text,
         start_visible: !hidden,
     });
+
+    #[cfg(not(target_os = "linux"))]
+    let window: std::io::Result<()> = {
+        // There is no in-process window on this platform yet. Keep the core,
+        // tray, listener, notifier and channel alive until the tray (or a
+        // future window command) asks to quit. A condition variable means this
+        // is a real sleep, not a poll.
+        let _ = (
+            config,
+            config_dir,
+            warning,
+            pairing,
+            arbiter,
+            backend_capabilities,
+            port_override,
+            text,
+            disconnects,
+            hidden,
+        );
+        control.wait_for_quit();
+        Ok(())
+    };
 
     let _ = shutdown.send(());
     runtime.shutdown_timeout(Duration::from_millis(500));

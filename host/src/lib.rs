@@ -13,6 +13,7 @@ pub mod cli;
 pub mod config;
 pub mod identity;
 pub mod input;
+pub mod ipc;
 pub mod latency;
 pub mod net;
 pub mod notify;
@@ -28,4 +29,7 @@ pub mod tray;
 mod store;
 #[cfg(test)]
 pub(crate) mod test_support;
+/// The interim egui Host window. Linux only; Windows uses the separate WinUI
+/// 3 window over [`ipc`].
+#[cfg(target_os = "linux")]
 pub mod ui;
