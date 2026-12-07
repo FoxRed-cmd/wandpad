@@ -7,7 +7,8 @@
     "show",
     "status",
     "pair",
-    "disconnect"
+    "disconnect",
+    "quit"
   ],
   "serverMessages": [
     "hello_ok",

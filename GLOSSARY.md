@@ -16,6 +16,14 @@ _Avoid_: Remote, phone, device
 The optional window where the person at the **Host** sees its state and answers the two consent questions: allowing a **Pairing** and allowing a **Takeover**. It is not the **Host**: closing it never stops the Host, which keeps listening and keeps the live **Session**.
 _Avoid_: Host, GUI, control panel, tray, frontend
 
+**Bridge**:
+The **Host window**'s one connection to the **Host** core's local channel. It performs the version handshake, subscribes to the **Snapshot** and **Deltas**, and sends the window's Disconnect and Quit commands. It is not a proxy for the phone protocol.
+_Avoid_: Client (reserved for the Android app), API, socket
+
+**Snapshot** / **Delta**:
+A complete projection of **Host** state sent when a window subscribes or resyncs, and a revisioned replacement of one section sent afterwards. The window replaces its whole state on a **Snapshot** and drops a **Delta** that is not newer.
+_Avoid_: State dump, event, update
+
 **Pairing**:
 The persisted trust relationship between one **Client** and one **Host**: the identities both sides remember, the granted **Capabilities**, and a display name. Created once and reused by every **Session**.
 _Avoid_: Connection, bond, pairing code

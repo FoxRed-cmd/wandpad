@@ -12,10 +12,15 @@ at the root) and it is not an HTTP surface.
 - Newline-delimited JSON. One complete message per line.
 - Every message repeats `proto`; `protocol` is `1`.
 - Every connection opens with `hello`.
-- A one-shot client (the CLI) sends one command and reads one reply.
+- A one-shot client (the CLI) sends one command and reads one reply. It is
+  never sent a delta, so the first line after the handshake is always its
+  reply.
 - A live client sends `subscribe` after `hello`. It receives exactly one
-  `snapshot`, then deltas until it disconnects. A second concurrent subscriber
-  gets the same snapshot and its own copy of every delta.
+  `snapshot`, then deltas until it disconnects; no delta is written before
+  that snapshot. A second concurrent subscriber gets the same snapshot and its
+  own copy of every delta.
+- `quit` stops the Host core. The window's footer Quit sends it, waits for the
+  `reply`, and closes the window; the CLI has no `quit` subcommand.
 - Field names are `camelCase`. `kind` values and enum names are `snake_case`.
 
 ## Snapshot

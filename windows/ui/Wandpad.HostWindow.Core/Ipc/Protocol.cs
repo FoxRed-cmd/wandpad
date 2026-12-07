@@ -1,0 +1,367 @@
+using System.Text.Json;
+
+namespace Wandpad.HostWindow.Core.Ipc;
+
+/// <summary>The channel protocol version this window speaks.</summary>
+public static class ProtocolVersion
+{
+    public const int Current = 1;
+}
+
+/// <summary>
+/// A machine-readable notice: a stable code, the core's English fallback and
+/// any values a translated string needs.
+/// </summary>
+public sealed record Notice(string Code, string Message, Dictionary<string, string>? Params)
+{
+    /// <summary>A notice whose text has no parameters.</summary>
+    public static Notice Plain(string code, string message) => new(code, message, null);
+
+    /// <summary>The value of one parameter, or <c>null</c> when it is absent.</summary>
+    public string? Param(string name) =>
+        Params is not null && Params.TryGetValue(name, out var value) ? value : null;
+}
+
+/// <summary>The listener and its relationship to the saved port.</summary>
+public sealed record ListenerState(
+    int Port,
+    bool Listening,
+    int ConfiguredPort,
+    string PortSource,
+    bool RestartRequired,
+    int? OverridePort);
+
+/// <summary>The active Session as the Host window shows it.</summary>
+public sealed record SessionState(
+    int Count,
+    string Summary,
+    string? ActiveClient,
+    string? ActivePairingId);
+
+/// <summary>The full-text state for the banner.</summary>
+public sealed record TextStateView(
+    string State,
+    string Label,
+    Notice? Notice,
+    bool TextFull,
+    bool CanRestore);
+
+/// <summary>One saved Pairing without its secret.</summary>
+public sealed record PairingView(
+    string Id,
+    string Name,
+    List<string> Capabilities,
+    bool Connected);
+
+/// <summary>The live six-digit/QR offer.</summary>
+public sealed record PairingOfferView(
+    string Uri,
+    string Code,
+    string CodeDisplay,
+    string Host,
+    int Port,
+    long ExpiresInSecs,
+    long ExpiresAtUnixMs);
+
+/// <summary>A Client waiting for pairing consent.</summary>
+public sealed record PendingPairingView(string Id, string ClientName, string Remote);
+
+/// <summary>A Client waiting for takeover consent.</summary>
+public sealed record TakeoverPendingView(
+    string Id,
+    string Requester,
+    string ActiveClient,
+    string Remote,
+    long ExpiresInSecs,
+    long ExpiresAtUnixMs);
+
+/// <summary>Remembered autostart choice and the system change's progress.</summary>
+public sealed record AutostartView(bool Enabled, string State, string? Message);
+
+/// <summary>The accepted settings, as the core sees them.</summary>
+public sealed record ConfigView(
+    int Port,
+    double Sensitivity,
+    string HostLayout,
+    bool Autostart,
+    bool StartMinimized);
+
+/// <summary>The complete truth the window displays.</summary>
+public sealed record HostSnapshot(
+    string Version,
+    ListenerState Listener,
+    string? Fingerprint,
+    SessionState Session,
+    TextStateView Text,
+    List<PairingView> Pairings,
+    PairingOfferView? PairingOffer,
+    PendingPairingView? PairingPending,
+    TakeoverPendingView? TakeoverPending,
+    AutostartView Autostart,
+    ConfigView Config,
+    Notice? ConfigWarning);
+
+/// <summary>A decision the core already made, kept for the next page that needs it.</summary>
+public sealed record PairingDecision(string Id, string ClientName, bool Approved, string? Reason);
+
+/// <summary>A takeover decision the core already made.</summary>
+public sealed record TakeoverDecision(string Id, string ClientName, bool Allowed, string? Reason);
+
+/// <summary>One message from the Host core.</summary>
+public abstract record HostMessage;
+
+/// <summary>A message that belongs to the live feed and therefore carries a revision.</summary>
+public abstract record RevisionedMessage(long Revision) : HostMessage;
+
+public sealed record HelloOkMessage(int Proto) : HostMessage;
+
+public sealed record ReplyMessage(int Proto, string Text) : HostMessage;
+
+public sealed record ErrorMessage(int Proto, string Code, string Message) : HostMessage;
+
+public sealed record SnapshotMessage(int Proto, long Revision, HostSnapshot State)
+    : RevisionedMessage(Revision);
+
+public sealed record ListenerChangedMessage(long Revision, ListenerState Listener)
+    : RevisionedMessage(Revision);
+
+public sealed record SessionChangedMessage(long Revision, SessionState Session)
+    : RevisionedMessage(Revision);
+
+public sealed record SessionEventMessage(
+    long Revision,
+    string Event,
+    string ClientName,
+    SessionState Session) : RevisionedMessage(Revision);
+
+public sealed record TextChangedMessage(long Revision, TextStateView Text)
+    : RevisionedMessage(Revision);
+
+public sealed record PairingsChangedMessage(long Revision, List<PairingView> Pairings)
+    : RevisionedMessage(Revision);
+
+public sealed record PairingOfferChangedMessage(long Revision, PairingOfferView? Offer)
+    : RevisionedMessage(Revision);
+
+public sealed record PairingPendingChangedMessage(long Revision, PendingPairingView? Pending)
+    : RevisionedMessage(Revision);
+
+public sealed record PairingDecidedMessage(
+    long Revision,
+    string Id,
+    string ClientName,
+    bool Approved,
+    string? Reason) : RevisionedMessage(Revision);
+
+public sealed record TakeoverPendingChangedMessage(long Revision, TakeoverPendingView? Pending)
+    : RevisionedMessage(Revision);
+
+public sealed record TakeoverDecidedMessage(
+    long Revision,
+    string Id,
+    string ClientName,
+    bool Allowed,
+    string? Reason) : RevisionedMessage(Revision);
+
+public sealed record AutostartChangedMessage(long Revision, AutostartView Autostart)
+    : RevisionedMessage(Revision);
+
+public sealed record ConfigChangedMessage(long Revision, ConfigView Config)
+    : RevisionedMessage(Revision);
+
+public sealed record ConfigWarningChangedMessage(long Revision, Notice? Warning)
+    : RevisionedMessage(Revision);
+
+/// <summary>The accepted value of this client's <c>set</c>, with the whole config.</summary>
+public sealed record SetAckMessage(int Proto, string Field, JsonElement Value, ConfigView Config)
+    : HostMessage;
+
+/// <summary>A config write failure. The accepted value is still in memory.</summary>
+public sealed record ConfigErrorMessage(int Proto, string? Field, string Code, string Message)
+    : HostMessage;
+
+/// <summary>One message from a client, used by the fixture tests.</summary>
+public sealed record ClientMessage(string Kind, int Proto, string? Field, JsonElement? Value);
+
+/// <summary>Parses the Host's newline-delimited JSON messages.</summary>
+public static class HostMessageParser
+{
+    private static readonly JsonSerializerOptions Options =
+        new(JsonSerializerDefaults.Web) { PropertyNameCaseInsensitive = true };
+
+    /// <summary>Parse one line into a typed Host message.</summary>
+    public static HostMessage Parse(string line)
+    {
+        using var document = JsonDocument.Parse(line);
+        var root = document.RootElement;
+        var kind = RequiredString(root, "kind");
+        return kind switch
+        {
+            "hello_ok" => new HelloOkMessage(RequiredInt(root, "proto")),
+            "reply" => new ReplyMessage(RequiredInt(root, "proto"), RequiredString(root, "text")),
+            "error" => new ErrorMessage(
+                RequiredInt(root, "proto"),
+                RequiredString(root, "code"),
+                RequiredString(root, "message")),
+            "snapshot" => new SnapshotMessage(
+                RequiredInt(root, "proto"),
+                RequiredLong(root, "revision"),
+                Deserialize<HostSnapshot>(root, "state")),
+            "listener_changed" => new ListenerChangedMessage(
+                RequiredLong(root, "revision"),
+                Deserialize<ListenerState>(root, "listener")),
+            "session_changed" => new SessionChangedMessage(
+                RequiredLong(root, "revision"),
+                Deserialize<SessionState>(root, "session")),
+            "session_event" => new SessionEventMessage(
+                RequiredLong(root, "revision"),
+                RequiredString(root, "event"),
+                RequiredString(root, "clientName"),
+                Deserialize<SessionState>(root, "session")),
+            "text_changed" => new TextChangedMessage(
+                RequiredLong(root, "revision"),
+                Deserialize<TextStateView>(root, "text")),
+            "pairings_changed" => new PairingsChangedMessage(
+                RequiredLong(root, "revision"),
+                Deserialize<List<PairingView>>(root, "pairings")),
+            "pairing_offer_changed" => new PairingOfferChangedMessage(
+                RequiredLong(root, "revision"),
+                Optional<PairingOfferView>(root, "offer")),
+            "pairing_pending_changed" => new PairingPendingChangedMessage(
+                RequiredLong(root, "revision"),
+                Optional<PendingPairingView>(root, "pending")),
+            "pairing_decided" => new PairingDecidedMessage(
+                RequiredLong(root, "revision"),
+                RequiredString(root, "id"),
+                RequiredString(root, "clientName"),
+                RequiredBool(root, "approved"),
+                OptionalString(root, "reason")),
+            "takeover_pending_changed" => new TakeoverPendingChangedMessage(
+                RequiredLong(root, "revision"),
+                Optional<TakeoverPendingView>(root, "pending")),
+            "takeover_decided" => new TakeoverDecidedMessage(
+                RequiredLong(root, "revision"),
+                RequiredString(root, "id"),
+                RequiredString(root, "clientName"),
+                RequiredBool(root, "allowed"),
+                OptionalString(root, "reason")),
+            "autostart_changed" => new AutostartChangedMessage(
+                RequiredLong(root, "revision"),
+                Deserialize<AutostartView>(root, "autostart")),
+            "config_changed" => new ConfigChangedMessage(
+                RequiredLong(root, "revision"),
+                Deserialize<ConfigView>(root, "config")),
+            "config_warning_changed" => new ConfigWarningChangedMessage(
+                RequiredLong(root, "revision"),
+                Optional<Notice>(root, "warning")),
+            "set_ack" => new SetAckMessage(
+                RequiredInt(root, "proto"),
+                RequiredString(root, "field"),
+                RequiredProperty(root, "value").Clone(),
+                Deserialize<ConfigView>(root, "config")),
+            "config_error" => new ConfigErrorMessage(
+                RequiredInt(root, "proto"),
+                OptionalString(root, "field"),
+                RequiredString(root, "code"),
+                RequiredString(root, "message")),
+            _ => throw new FormatException($"unknown Host message kind: {kind}"),
+        };
+    }
+
+    internal static T Deserialize<T>(JsonElement root, string property) =>
+        RequiredProperty(root, property).Deserialize<T>(Options)
+        ?? throw new FormatException($"the {property} value is null");
+
+    internal static T? Optional<T>(JsonElement root, string property)
+        where T : class
+    {
+        var value = RequiredProperty(root, property);
+        return value.ValueKind == JsonValueKind.Null ? null : value.Deserialize<T>(Options);
+    }
+
+    internal static string RequiredString(JsonElement element, string property) =>
+        RequiredProperty(element, property).GetString()
+        ?? throw new FormatException($"the {property} value is not a string");
+
+    internal static string? OptionalString(JsonElement element, string property) =>
+        element.TryGetProperty(property, out var value) && value.ValueKind == JsonValueKind.String
+            ? value.GetString()
+            : null;
+
+    internal static int RequiredInt(JsonElement element, string property) =>
+        RequiredProperty(element, property).GetInt32();
+
+    internal static long RequiredLong(JsonElement element, string property) =>
+        RequiredProperty(element, property).GetInt64();
+
+    internal static bool RequiredBool(JsonElement element, string property) =>
+        RequiredProperty(element, property).GetBoolean();
+
+    internal static JsonElement RequiredProperty(JsonElement element, string property)
+    {
+        if (!element.TryGetProperty(property, out var value))
+        {
+            throw new FormatException($"the message has no \"{property}\"");
+        }
+        return value;
+    }
+}
+
+/// <summary>Parses a client message; used to check the shared client fixtures.</summary>
+public static class ClientMessageParser
+{
+    private static readonly HashSet<string> Kinds =
+    [
+        "hello",
+        "subscribe",
+        "set",
+        "show",
+        "status",
+        "pair",
+        "disconnect",
+        "quit",
+    ];
+
+    /// <summary>Parse one client line, refusing an unknown kind.</summary>
+    public static ClientMessage Parse(string line)
+    {
+        using var document = JsonDocument.Parse(line);
+        var root = document.RootElement;
+        var kind = HostMessageParser.RequiredString(root, "kind");
+        if (!Kinds.Contains(kind))
+        {
+            throw new FormatException($"unknown client message kind: {kind}");
+        }
+        var field = HostMessageParser.OptionalString(root, "field");
+        JsonElement? value = root.TryGetProperty("value", out var element)
+            ? element.Clone()
+            : null;
+        if (kind == "set" && (field is null || value is null))
+        {
+            throw new FormatException("a set needs a field and a value");
+        }
+        return new ClientMessage(
+            kind,
+            HostMessageParser.RequiredInt(root, "proto"),
+            field,
+            value);
+    }
+}
+
+/// <summary>The JSON lines this window sends.</summary>
+public static class ClientMessages
+{
+    private static readonly JsonSerializerOptions Options = new(JsonSerializerDefaults.Web);
+
+    /// <summary>A one-word command for the current protocol version.</summary>
+    public static string Command(string kind) =>
+        JsonSerializer.Serialize(new CommandLine(ProtocolVersion.Current, kind), Options);
+
+    /// <summary>A field-level <c>set</c> for the current protocol version.</summary>
+    public static string Set(string field, object? value) =>
+        JsonSerializer.Serialize(new SetLine(ProtocolVersion.Current, "set", field, value), Options);
+
+    private sealed record CommandLine(int Proto, string Kind);
+
+    private sealed record SetLine(int Proto, string Kind, string Field, object? Value);
+}

@@ -1,13 +1,26 @@
 # Windows Host window
 
 The native Windows frontend for the Wandpad Host: a WinUI 3 (Windows App SDK)
-desktop app that is published **unpackaged** and **self-contained**, so it needs
-neither the .NET runtime nor the Windows App SDK installed and asks for no
-administrator rights (ADR-0007).
+desktop app published **unpackaged** and **self-contained**, so it needs neither
+the .NET runtime nor the Windows App SDK installed and asks for no administrator
+rights (ADR-0007).
 
-This is the deliverable of ticket #24 and the skeleton ticket #27 builds the real
-pages on. It currently shows a static, Status-shaped page and does not talk to
-the Host core yet: no IPC, no product pages, no Rust dependency.
+Ticket #27 made this a real window: it opens on a live Status page fed by the
+Host core over the local channel, and the footer carries Disconnect, About and
+Quit. The window is a projection: it keeps no authoritative state and writes no
+config.
+
+## Layout
+
+| Path | What it is |
+| --- | --- |
+| `Wandpad.HostWindow/` | The WinUI 3 app: shell, pages, dialogs and the `.resw` string table. |
+| `Wandpad.HostWindow.Core/` | UI-free class library: IPC models and parsers, named-pipe transport, bridge, state projection, view models and code-to-resource mapping. |
+| `Wandpad.HostWindow.Core.Tests/` | xUnit tests for the core. They replay the shared fixtures in `protocol/ipc/fixtures/`, instantiate no XAML and need no WinUI runtime. |
+
+The app references the core library; the core library references neither WinUI
+nor the Windows App SDK. This is what lets CI run the view-model tests on a
+Windows runner while the Rust jobs stay free of any UI toolkit.
 
 ## Requirements
 
@@ -37,6 +50,27 @@ them keeps the payload smaller. **Keep the two package versions equal.**
 ```powershell
 dotnet build windows/ui/Wandpad.HostWindow/Wandpad.HostWindow.csproj -warnaserror
 ```
+
+## Test
+
+```powershell
+dotnet test windows/ui/Wandpad.HostWindow.Core.Tests/Wandpad.HostWindow.Core.Tests.csproj -warnaserror
+```
+
+The tests cover the bridge and view models, not rendering:
+
+- every shared `protocol/ipc` fixture parses in its declared direction;
+- a snapshot populates the Status projection (port, listener, fingerprint,
+  Session, full-text state);
+- a delta sequence - pending pairing, Session started, grant lost, autostart
+  failure, Session ended - moves the view models;
+- a stale delta is dropped after a snapshot, and a delta before the snapshot is
+  ignored (a `config_error` can legally arrive there);
+- an accepted `set_ack` replaces an optimistic settings edit;
+- a closed pipe produces the "Host has stopped" state, and a missing pipe the
+  "Host not running" state;
+- `disconnect` and `quit` are written as protocol lines; Quit waits for the
+  Host's reply and gives up cleanly when there is none.
 
 ## Publish
 
@@ -72,6 +106,38 @@ pwsh -File windows/ui/scripts/run-published.ps1
 ```
 
 Or start `windows/ui/artifacts/publish/win-x64/Wandpad.HostWindow.exe` directly.
+The window connects to the running Host core; start `wandpad.exe` first (or let
+a later ticket start it on demand).
+
+## The local channel
+
+The bridge mirrors the Rust core's rules exactly:
+
+- Pipe name `wandpad-host-v1-<user>`, where `<user>` is `USERNAME` with ASCII
+  letters and digits lowercased and everything else replaced by `_` (an empty
+  name becomes `unknown`), or `WANDPAD_INSTANCE_NAME` when set for tests.
+- UTF-8 JSON lines, `camelCase` fields, snake-case `kind` and enum names,
+  `proto: 1`.
+- Flow: `hello` -> `hello_ok` -> `subscribe` -> one `snapshot` -> deltas.
+- Every `snapshot` replaces the whole projection. A delta whose `revision` is
+  not newer than the applied snapshot is dropped; a replaced snapshot is a
+  resync. A delta that arrives before the first snapshot is ignored, because
+  the snapshot is the truth the window starts from.
+- `disconnect` is sent immediately and has no confirmation. `quit` is sent,
+  waited on for up to two seconds, then the window closes whether or not the
+  reply arrived.
+- A missing pipe is the "Host not running" state; a pipe that closes while the
+  window is open is "Host has stopped"; either offers Close and leaves the
+  window process running. Reconnecting and relaunching the core are #28.
+
+## Strings
+
+Every user-visible string is in `Strings/en-US/Resources.resw` and is applied
+with `x:Uid`. The core exposes stable codes (`text_restore_failed`,
+`config_write_failed`, `host_stopped`, ...); the view layer maps a code to a
+resource key (`ResourceKeys` in the core library) and falls back to the core's
+English `message` for an unknown code. Only English ships in this cycle
+(ADR-0007), but the plumbing is data, not code.
 
 ## Publish settings that mattered
 
@@ -81,7 +147,7 @@ Or start `windows/ui/artifacts/publish/win-x64/Wandpad.HostWindow.exe` directly.
 | `WindowsAppSDKSelfContained` | `true` | Copies the Windows App SDK runtime next to the exe. |
 | `SelfContained` | `true` | Copies the .NET runtime next to the exe. |
 | `RuntimeIdentifier` | `win-x64` | Windows x64 only, matching the Host build. |
-| `EnableMsixTooling` | `true` | **Required for publish**, even though the app stays unpackaged: it generates and copies the app PRI and XBF files. Without it `dotnet publish` silently omits them and the published exe crashes at startup (`0xC000027B`). It does not add package identity or an `AppxManifest.xml`. |
+| `EnableMsixTooling` | `true` | **Required for publish**, even though the app stays unpackaged: it generates and copies the app PRI and XBF files. Without it `dotnet publish` silently omits them and the published exe crashes at startup (`0xC000027B`). It does not add package identity or an `AppxManifest.xml`. Do not replace it with an explicit `PRIResource` item: the SDK already includes `Strings\**\*.resw` by default and a duplicate fails the build. |
 | `PublishTrimmed` | `false` | WinUI/XAML is unsafe to trim (ADR-0007). |
 | `PublishSingleFile` | `false` | The installer carries a folder; single-file extraction adds first-run cost. |
 | `PublishReadyToRun` | `true` | Faster startup; costs about 2 MB. |
@@ -94,22 +160,20 @@ mixed-scaling monitors), Windows 10 compatibility ID, and
 ## Measured payload
 
 - Windows 11 Enterprise LTSC 24H2, build 26100, x64.
-- Release publish, settings above.
-- **452 files, 226,504,801 bytes (216 MiB / 226.5 MB)**.
+- Release publish with the settings above, after #27.
+- **454 files, 216.4 MB** (the core DLL and the app PRI add about 2.5 MB of
+  resources; the size moves slightly with the Windows App SDK payload).
+- The NSIS installer compresses this payload; measure the compressed installer
+  when packaging lands.
 
-This is larger than the 100–150 MB estimate in ADR-0007 because the current
-Windows App SDK carries its full runtime and Windows SDK projections
-(`Microsoft.Windows.SDK.NET.dll` alone is about 56 MB). The Windows App SDK's
-localised resource folders account for only a few MB. The NSIS installer
-compresses this payload; measure the compressed installer when packaging lands.
+The original #24 measurement was 452 files and 216 MiB; the difference is the
+core assembly and the compiled string table, not a new runtime.
 
-## Tests
-
-Automated (this machine, no VM):
+## Automated checks on this machine
 
 ```powershell
 pwsh -File windows/ui/tests/Test-PublishedApp.ps1   # artifact/metadata
-pwsh -File windows/ui/tests/Test-WindowLaunch.ps1    # launches published exe
+pwsh -File windows/ui/tests/Test-WindowLaunch.ps1    # launches the published exe
 ```
 
 `Test-PublishedApp.ps1` checks the source settings and the published folder:
@@ -129,31 +193,43 @@ The same test sets `WANDPAD_HOSTWINDOW_FORCE_NO_MICA=1` for a second launch to
 exercise the Windows 10 fallback path on this Windows 11 machine: no system
 backdrop, solid `ApplicationPageBackgroundThemeBrush` root.
 
-Both probe variables are inert unless set and are a manual/CI verification aid;
-ticket #27 can keep or remove them.
+Both probe variables are inert unless set. `WANDPAD_HOSTWINDOW_CRASHLOG` is the
+same kind of aid: it names a file that receives the exception text of an
+unhandled XAML error, which would otherwise only be a silent `0xC000027B` exit.
 
-## What has been verified on this machine
+## End-to-end smoke verified for #27
 
-- Clean build with `-warnaserror`: 0 warnings, 0 errors, no Visual Studio
-  workload step.
-- `dotnet publish -c Release` produces a runnable folder.
-- Published exe opens a window with title `Wandpad`, no elevation prompt, and
-  closes cleanly.
-- Windows 11 26100: `MicaController.IsSupported() = true` and the window uses
-  `Microsoft.UI.Xaml.Media.MicaBackdrop`.
-- System dark theme followed at startup; changing Windows to light while the
-  window was open switched the UI live. Accent colour observed as `#0078D4`
-  (the system accent) on the accent bar, the accent button and the copied
-  confirmation.
-- Window is PerMonitorV2 DPI aware at runtime; initial size is DPI-scaled
-  (980×720 DIPs) and rendered at 96 DPI / 100% on this monitor.
-- Windows 10 fallback branch forced: no backdrop, solid system page colour.
+On Windows 11 26100 with an isolated real core (`--input fake --port 0`, a
+temporary `APPDATA` and `WANDPAD_INSTANCE_NAME`, so no real Host was touched):
+
+- The published window opened on Status and showed the live ephemeral port and
+  the Host fingerprint; the fingerprint matched `wandpad status` exactly.
+- The fingerprint was selectable and the Copy button put exactly that value on
+  the clipboard.
+- About opened a `ContentDialog` with the window version, the Host version and
+  Close; every page switched through the `NavigationView`.
+- A scripted pipe Host proved live deltas with no user action (a Session ended
+  and full text was lost while the window stayed open), that Disconnect wrote
+  `{"proto":1,"kind":"disconnect"}` immediately, and that Quit wrote
+  `{"proto":1,"kind":"quit"}` and closed the window after the reply.
+- Closing the window left the core process and its pipe alive; killing the
+  window process externally did too; reopening reconnected and showed current
+  state.
+- Quit on a real core stopped the core and closed the window (`wandpad status`
+  then reported `not running`).
+- Stopping the core under an open window produced "Host has stopped" with a
+  Close window action; a window started with no core produced "Host not
+  running".
+
+Not verified here: a clean Windows 10 VM, offline/non-administrator install,
+150%/200% scaling, two monitors, Narrator, and a phone Session driven from a
+real Client. See the pending list below.
 
 ## Still pending a clean-VM / manual check
 
 No Windows 10 or clean Windows 11 VM is available in this environment. These
-acceptance criteria are **not** verified and must be recorded on ticket #24 when
-someone runs them:
+acceptance criteria are **not** verified and must be recorded on the relevant
+ticket when someone runs them:
 
 - Running the published folder on a clean Windows 10 22H2 VM and a clean
   Windows 11 VM with neither .NET nor the Windows App SDK installed.
@@ -163,6 +239,9 @@ someone runs them:
 - 150% and 200% display scaling, and dragging between two monitors with
   different scaling. Only 100% on one monitor was observable here.
 - Installer integration (per-user NSIS payload, first-run antivirus scan).
+- Narrator reading the Status page, and a keyboard-only pass with Tab/Enter.
+- A phone Session ending and a Takeover request arriving while the window is
+  closed (needs the consent tickets).
 
 Use the probe on the VM to report the actual values:
 
@@ -172,16 +251,18 @@ $env:WANDPAD_HOSTWINDOW_PROBE = "$env:TEMP\wandpad-probe.json"
 Get-Content "$env:TEMP\wandpad-probe.json"
 ```
 
-## Notes for ticket #27
+## What later tickets inherit
 
-- Add the bridge, view models and pages next to `Views/`; bound pages should
-  receive state from the core, not own it (ADR-0006).
-- `MainWindow` is the shell: `TitleBar` + root `Frame`. A `NavigationView` with
-  Status / Pair / Clients / Settings replaces the single-frame navigation.
-- Keep `Background` unset on the page root, `Frame` and `NavigationView` so Mica
-  shows through on Windows 11; use the layered card brushes for content.
-- Keep `EnableMsixTooling=true` even though the app is unpackaged, or publish
-  will omit XBF/PRI again.
-- Keep `PublishTrimmed=false`; do not add Native AOT.
-- The UI tests in #27 should not instantiate XAML; test the bridge and view
-  models. The two scripts here cover the artifact and the real window.
+- **#28** owns starting the core when the window finds none, relaunching it
+  after it stops, and the reconnect/backoff loop. The bridge already reports
+  `host_not_running`, `host_stopped` and a refused handshake as displayable
+  states, and `Quit` already waits briefly for the reply.
+- **#29 / #30** add the Pairing and Takeover consent dialogs. The snapshot
+  already carries `pairingPending` and `takeoverPending`, and the view models
+  expose them, so the dialogs bind to data rather than polling.
+- **#31** adds the Restore/Grant action to the full-text `InfoBar`. The
+  snapshot has `canRestore`, but the contract still has no command, so #27
+  deliberately renders the explanation with no button instead of a dead one.
+- **#31 / #32** add the Settings and Clients pages. `SettingsViewModel` already
+  demonstrates the optimistic edit replaced by the core's `set_ack` echo; the
+  snapshot already carries Pairings and config.

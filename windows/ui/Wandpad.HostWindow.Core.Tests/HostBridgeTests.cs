@@ -1,0 +1,215 @@
+using Wandpad.HostWindow.Core.State;
+using Xunit;
+
+namespace Wandpad.HostWindow.Core.Tests;
+
+public sealed class HostBridgeTests
+{
+    [Fact]
+    public async Task The_bridge_sends_hello_then_subscribes()
+    {
+        await using var harness = BridgeHarness.Start();
+
+        await Wait.UntilAsync(() => harness.Transport.Written.Count >= 1);
+        Assert.Equal("hello", KindOf(harness.Transport.Written[0]));
+
+        harness.Transport.Push(Fixtures.Read("hello_ok.json"));
+        await Wait.UntilAsync(() => harness.Transport.Written.Count >= 2);
+        Assert.Equal("subscribe", KindOf(harness.Transport.Written[1]));
+    }
+
+    [Fact]
+    public async Task A_snapshot_populates_the_status_view_model()
+    {
+        await using var harness = BridgeHarness.Start();
+
+        await harness.ConnectAndSnapshotAsync();
+
+        Assert.True(harness.Status.IsConnected);
+        Assert.True(harness.Status.IsListening);
+        Assert.Equal(17321, harness.Status.Port);
+        Assert.Equal("AA:BB:CC", harness.Status.Fingerprint);
+        Assert.True(harness.Status.HasFingerprint);
+        Assert.Equal("1 active Session", harness.Status.SessionSummary);
+        Assert.Equal("Phone A", harness.Status.ActiveClient);
+        Assert.True(harness.Status.HasActiveClient);
+        Assert.True(harness.Status.TextFull);
+        Assert.Equal("granted", harness.Status.TextStateCode);
+        Assert.False(harness.Status.ShowFullTextNotice);
+    }
+
+    [Fact]
+    public async Task A_delta_sequence_moves_the_status_view_model()
+    {
+        await using var harness = BridgeHarness.Start();
+        await harness.ConnectAndSnapshotAsync();
+
+        harness.Transport.Push(Fixtures.Read("session_event.json"));
+        await Wait.UntilAsync(() => harness.Status.ActiveClient == "Phone A");
+
+        harness.Transport.Push(Fixtures.Read("text_changed.json"));
+        await Wait.UntilAsync(() => !harness.Status.TextFull);
+        Assert.Equal("restore_failed", harness.Status.TextStateCode);
+        Assert.Equal("text_restore_failed", harness.Status.TextNotice?.Code);
+        Assert.True(harness.Status.ShowFullTextNotice);
+        Assert.True(harness.Status.CanRestore);
+
+        harness.Transport.Push(Fixtures.Read("pairing_pending_changed.json"));
+        await Wait.UntilAsync(() => harness.Status.HasPairingPending);
+        Assert.Equal("Phone B", harness.Status.PairingPending!.ClientName);
+
+        harness.Transport.Push(Fixtures.Read("autostart_changed.json"));
+        await Wait.UntilAsync(() => harness.Status.HasAutostartFailure);
+        Assert.Equal(
+            "could not write the HKCU Run value: access denied",
+            harness.Status.AutostartFailureMessage);
+
+        harness.Transport.Push(Fixtures.WithRevision("session_changed.json", 19));
+        await Wait.UntilAsync(() => harness.Status.SessionSummary == "no active Session");
+        Assert.False(harness.Status.HasActiveClient);
+        Assert.Equal(0, harness.Status.State.Session?.Count);
+    }
+
+    [Fact]
+    public async Task A_snapshot_mid_stream_resynchronises_the_state()
+    {
+        await using var harness = BridgeHarness.Start();
+        await harness.ConnectAndSnapshotAsync();
+
+        var resync = Fixtures.WithRevision("snapshot.json", 40);
+        harness.Transport.Push(resync);
+        await Wait.UntilAsync(() => harness.Status.State.Revision == 40);
+
+        // A delta older than the resync but newer than the first snapshot is
+        // now stale and must not overwrite it.
+        harness.Transport.Push(Fixtures.WithRevision("listener_changed.json", 20));
+        await Task.Delay(50);
+        Assert.False(harness.Status.RestartRequired);
+        Assert.Equal(40, harness.Status.State.Revision);
+    }
+
+    [Fact]
+    public async Task A_delta_before_the_snapshot_is_ignored()
+    {
+        // The review of #26 found that a non-revisioned `config_error` can be
+        // written between `hello_ok` and `snapshot`. The bridge must survive
+        // that and let the snapshot be the truth.
+        await using var harness = BridgeHarness.Start();
+        harness.Transport.Push(Fixtures.Read("hello_ok.json"));
+        await Wait.UntilAsync(() => harness.Transport.Written.Any(line => line.Contains("\"subscribe\"")));
+
+        harness.Transport.Push(Fixtures.Read("config_error.json"));
+        harness.Transport.Push(Fixtures.WithRevision("listener_changed.json", 99));
+        harness.Transport.Push(Fixtures.Read("snapshot.json"));
+
+        await Wait.UntilAsync(() => harness.Status.HasSnapshot);
+        Assert.Null(harness.Status.ConfigError);
+        Assert.False(harness.Status.RestartRequired);
+        Assert.Equal(17321, harness.Status.Port);
+        Assert.Equal(7, harness.Status.State.Revision);
+    }
+
+    [Fact]
+    public async Task A_protocol_refusal_is_a_displayable_state()
+    {
+        await using var harness = BridgeHarness.Start();
+        harness.Transport.Push(Fixtures.Read("hello_ok.json"));
+        harness.Transport.Push(Fixtures.Read("error.json"));
+
+        await harness.Run;
+
+        Assert.True(harness.Status.IsConnectionRefused);
+        Assert.Equal("unknown_command", harness.Status.ConnectionCode);
+        Assert.Equal("unknown request: bogus", harness.Status.ConnectionMessage);
+        Assert.True(harness.Status.OffersClose);
+    }
+
+    [Fact]
+    public async Task A_closed_pipe_produces_the_documented_stopped_state()
+    {
+        await using var harness = BridgeHarness.Start();
+        await harness.ConnectAndSnapshotAsync();
+
+        harness.Transport.Close();
+        await Wait.UntilAsync(() => harness.Status.IsHostStopped);
+        await harness.Run;
+
+        Assert.True(harness.Status.IsHostStopped);
+        Assert.Equal("host_stopped", harness.Status.ConnectionCode);
+        Assert.True(harness.Status.OffersClose);
+        Assert.False(harness.Status.IsConnected);
+    }
+
+    [Fact]
+    public async Task A_missing_host_produces_the_host_not_running_state()
+    {
+        await using var harness = BridgeHarness.Start(
+            new IOException("there is no pipe by that name"));
+
+        await harness.Run;
+
+        Assert.True(harness.Status.IsHostStopped);
+        Assert.Equal("host_not_running", harness.Status.ConnectionCode);
+        Assert.True(harness.Status.OffersClose);
+    }
+
+    [Fact]
+    public async Task Disconnect_is_sent_immediately_as_a_protocol_line()
+    {
+        await using var harness = BridgeHarness.Start();
+        await harness.ConnectAndSnapshotAsync();
+
+        Assert.True(await harness.Bridge.DisconnectAsync());
+
+        Assert.Contains(
+            harness.Transport.Written,
+            line => KindOf(line) == "disconnect");
+    }
+
+    [Fact]
+    public async Task Quit_waits_for_the_hosts_reply()
+    {
+        await using var harness = BridgeHarness.Start();
+        await harness.ConnectAndSnapshotAsync();
+
+        var quit = harness.Bridge.QuitAsync(TimeSpan.FromSeconds(2));
+        await Wait.UntilAsync(() => harness.Transport.Written.Any(line => KindOf(line) == "quit"));
+
+        harness.Transport.Push("""{"proto":1,"kind":"reply","text":"quitting"}""");
+
+        Assert.True(await quit);
+    }
+
+    [Fact]
+    public async Task Quit_gives_up_when_no_reply_arrives()
+    {
+        await using var harness = BridgeHarness.Start();
+        await harness.ConnectAndSnapshotAsync();
+
+        var quit = await harness.Bridge.QuitAsync(TimeSpan.FromMilliseconds(50));
+
+        Assert.False(quit);
+    }
+
+    [Fact]
+    public async Task Connecting_to_a_missing_pipe_times_out_instead_of_hanging()
+    {
+        var name = $"wandpad-missing-{Guid.NewGuid():N}";
+        await using var transport = new Wandpad.HostWindow.Core.Ipc.NamedPipeTransport(
+            name,
+            TimeSpan.FromMilliseconds(100));
+
+        var started = DateTime.UtcNow;
+        await Assert.ThrowsAnyAsync<Exception>(() => transport.ConnectAsync(CancellationToken.None));
+        Assert.True(
+            DateTime.UtcNow - started < TimeSpan.FromSeconds(5),
+            "a missing Host must produce a stopped state, not a hang");
+    }
+
+    private static string KindOf(string line)
+    {
+        using var document = System.Text.Json.JsonDocument.Parse(line);
+        return document.RootElement.GetProperty("kind").GetString()
+            ?? throw new FormatException("a command has no kind");
+    }
+}

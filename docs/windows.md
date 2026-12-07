@@ -92,6 +92,47 @@ network protection → Allow an app through firewall → Change settings**, find
 Wandpad and allow it on the Private profile. The Host only needs the one TCP
 port shown in its window.
 
+## Host window (WinUI 3) checks
+
+The native Host window lives in `windows/ui/` and is built separately from the
+Rust core. It is unpackaged and self-contained, so it needs no installer and no
+prerequisites to try:
+
+```powershell
+dotnet build windows/ui/Wandpad.HostWindow/Wandpad.HostWindow.csproj -warnaserror
+dotnet test windows/ui/Wandpad.HostWindow.Core.Tests/Wandpad.HostWindow.Core.Tests.csproj -warnaserror
+pwsh -File windows/ui/scripts/publish.ps1
+pwsh -File windows/ui/scripts/run-published.ps1
+```
+
+The window connects to the running Host core over the per-user local channel.
+Start `wandpad.exe` first; if it is not running, the window says **Host not
+running** and offers to close. The packaging tickets still have to carry and
+launch the window from the installer, so a release install does not start it
+yet.
+
+Status page checks on a real desktop (ticket #27):
+
+- The listener row shows the port the Host is actually bound to, and says
+  **Listening** only while it is.
+- The Host fingerprint matches `wandpad status`; it can be selected and
+  **Copy fingerprint** puts it on the clipboard.
+- The current Session row follows the live Session: starting, reconnecting,
+  taking over and ending update without any click.
+- Full text shows its state; when it is limited, an information bar explains
+  why and carries **no** Restore/Grant button until the contract has that
+  command (#31).
+- **Disconnect** in the footer ends the active Session immediately, with no
+  confirmation. **About** opens a dialog. **Quit** stops the Host and closes
+  the window.
+- Closing the window (or killing its process) leaves `wandpad.exe`, the tray
+  and the phone Session alive. Reopening reconnects.
+
+Still pending a clean VM: the same checks on Windows 10 22H2, at 150% and 200%
+scaling, on two monitors with different scaling, with Narrator, and with a real
+phone Session. `windows/ui/README.md` lists the probe variables and the
+automated artifact checks.
+
 ## SmartScreen
 
 Release builds are not code signed. Windows SmartScreen may warn that the
