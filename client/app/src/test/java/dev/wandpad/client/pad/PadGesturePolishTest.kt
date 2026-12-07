@@ -436,7 +436,7 @@ class PadGesturePolishTest {
         val move = crossed[moveIndex] as PadCommand.Move
         assertTrue(
             "the escape move must clear the Host double-click rectangle, got ${move.dx}",
-            move.dx >= PadGesture.DOUBLE_CLICK_ESCAPE_DP,
+            move.dx >= PadGesture.DOUBLE_CLICK_ESCAPE_PX,
         )
 
         val held = pad.oneFingerMove(260, x = 150f).buttons()
@@ -476,10 +476,10 @@ class PadGesturePolishTest {
         pad.tap(0)
         assertEquals(emptyList<PadCommand>(), pad.downOne(200, x = 101f))
 
-        // Hold well past the tap timeout without moving: no press until the
-        // user either moves (a drag) or releases (a double click).
+        // Hold for 400 ms without moving: still a second click because it is
+        // inside the double-tap hold window.
         assertEquals(emptyList<PadCommand>(), pad.oneFingerMove(600, x = 101f))
-        val release = pad.finalUp(900, point(0, 101f, 100f))
+        val release = pad.finalUp(600, point(0, 101f, 100f))
         assertEquals(
             listOf(
                 PadCommand.Button(MouseButton.LEFT, down = true),
@@ -487,6 +487,17 @@ class PadGesturePolishTest {
             ),
             release.buttons(),
         )
+    }
+
+    @Test
+    fun aVeryLongSecondHoldWithoutMovementDoesNotClick() {
+        val pad = PadGesture()
+
+        pad.tap(0)
+        assertEquals(emptyList<PadCommand>(), pad.downOne(200, x = 101f))
+        assertEquals(emptyList<PadCommand>(), pad.oneFingerMove(1_200, x = 101f))
+
+        assertEquals(emptyList<PadCommand>(), pad.finalUp(1_200, point(0, 101f, 100f)))
     }
 
     @Test

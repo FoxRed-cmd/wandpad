@@ -54,6 +54,14 @@ data class PadThresholds(
     val threeFingerSlopDp: Float get() = tapSlopDp * 2f
 
     /**
+     * Longest second tap that can still complete a double click.
+     *
+     * A drag may start after a longer hold, but releasing a second tap that
+     * sat still this long must not produce a surprise lone click.
+     */
+    val doubleTapHoldTimeoutMs: Long get() = tapTimeoutMs * 2
+
+    /**
      * Longest three-finger contact that still counts as a tap.
      *
      * Three fingers land and lift less in unison than one, especially with

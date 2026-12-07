@@ -126,7 +126,7 @@ private val DarkAccents = WandpadAccents(
 /** Whether the resolved palette is dark; used by the theme button. */
 val LocalWandpadDark = staticCompositionLocalOf { false }
 
-/** Status colours for the connection dot and the saved-Hosts states. */
+/** Status colours for the status dot and the saved-Hosts states. */
 val LocalWandpadAccents = staticCompositionLocalOf { LightAccents }
 
 /** The warm light/dark theme, plus the system-bar icon appearance. */
@@ -154,7 +154,7 @@ fun WandpadTheme(
                 // API 26 has no light navigation-bar icons; keep that one
                 // legacy bar dark so the icons stay readable.
                 @Suppress("DEPRECATION")
-                window.navigationBarColor = Color(0xFF1B1613).toArgb()
+                window.navigationBarColor = WarmDarkColors.background.toArgb()
             }
         }
     }

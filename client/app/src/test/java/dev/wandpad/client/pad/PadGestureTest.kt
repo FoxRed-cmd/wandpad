@@ -284,6 +284,64 @@ class PadGestureTest {
     }
 
     @Test
+    fun aThreeFingerTwistIsNotAMiddleClick() {
+        val pad = PadGesture()
+
+        pad.onDown(
+            frame(0, point(0, 100f, 100f), point(1, 200f, 100f), point(2, 300f, 100f)),
+        )
+        // The two outer fingers swap inward, so the centroid never moves.
+        pad.onMove(
+            listOf(
+                frame(20, point(0, 140f, 100f), point(1, 200f, 100f), point(2, 260f, 100f)),
+            ),
+        )
+
+        assertEquals(
+            emptyList<PadCommand>(),
+            pad.pointerUp(
+                120,
+                point(0, 140f, 100f),
+                point(1, 200f, 100f),
+                point(2, 260f, 100f),
+            ),
+        )
+        assertEquals(emptyList<PadCommand>(), pad.finalUp(150, point(0, 140f, 100f)))
+    }
+
+    @Test
+    fun aThirdFingerDuringAScrollIsNotAMiddleClick() {
+        val pad = PadGesture()
+
+        pad.downOne(0)
+        pad.secondFinger(5)
+        pad.twoFingerMove(15, 100f, 100f, 200f, 100f)
+        pad.twoFingerMove(25, 100f, 145f, 200f, 145f)
+
+        val joined = pad.onDown(
+            frame(
+                30,
+                point(0, 100f, 145f),
+                point(1, 200f, 145f),
+                point(2, 300f, 145f),
+            ),
+        )
+        val finish = joined.filterIsInstance<PadCommand.Scroll>().single()
+        assertTrue("the interrupted scroll must finish", finish.finish)
+
+        assertEquals(
+            emptyList<PadCommand>(),
+            pad.pointerUp(
+                140,
+                point(0, 100f, 145f),
+                point(1, 200f, 145f),
+                point(2, 300f, 145f),
+            ),
+        )
+        assertEquals(emptyList<PadCommand>(), pad.finalUp(150, point(0, 100f, 145f)))
+    }
+
+    @Test
     fun fourFingersAreIgnored() {
         val pad = PadGesture()
 

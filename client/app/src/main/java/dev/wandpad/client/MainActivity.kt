@@ -208,7 +208,7 @@ class MainActivity : ComponentActivity() {
                 hosts = runCatching { store.list() }.getOrDefault(emptyList())
                 currentId = runCatching { store.currentId() }.getOrNull()
             }
-            val themeSettings = remember { ThemeSettings(applicationContext) }
+            val themeSettings = remember { ThemeSettings.from(applicationContext) }
             var themeMode by remember { mutableStateOf(themeSettings.load()) }
             WandpadTheme(mode = themeMode) {
                 Surface(modifier = Modifier.fillMaxSize()) {
@@ -556,7 +556,7 @@ fun SessionScreen(
         }
     }
     // A busy Host needs a decision, so it takes over the content once; the
-    // Hosts button in the status row still lets the user go back deliberately.
+    // status line still lets the user go back deliberately.
     LaunchedEffect(state is SessionState.Busy) {
         if (state is SessionState.Busy) {
             showHosts = false
@@ -1110,7 +1110,7 @@ private fun StatusRow(
     state: SessionState,
     onHosts: (() -> Unit)? = null,
     onCancel: (() -> Unit)? = null,
-    onThemeChange: ((ThemeMode) -> Unit)? = null,
+    onThemeChange: (ThemeMode) -> Unit,
     compact: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
@@ -1141,7 +1141,7 @@ private fun StatusRow(
         ButtonDefaults.TextButtonContentPadding
     }
 
-    // The connection line itself is the way back to the saved-Hosts screen;
+    // The status line itself is the way back to the saved-Hosts screen;
     // the separate Hosts button is gone.
     Row(
         modifier = modifier
@@ -1198,23 +1198,21 @@ private fun StatusRow(
                 )
             }
         }
-        if (onThemeChange != null) {
-            val dark = LocalWandpadDark.current
-            IconButton(
-                onClick = {
-                    onThemeChange(if (dark) ThemeMode.LIGHT else ThemeMode.DARK)
-                },
-                modifier = Modifier.size(if (compact) 34.dp else 40.dp),
-            ) {
-                Icon(
-                    imageVector = if (dark) Icons.Filled.LightMode else Icons.Filled.DarkMode,
-                    contentDescription = stringResource(
-                        if (dark) R.string.theme_light else R.string.theme_dark,
-                    ),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(if (compact) 18.dp else 20.dp),
-                )
-            }
+        val dark = LocalWandpadDark.current
+        IconButton(
+            onClick = {
+                onThemeChange(if (dark) ThemeMode.LIGHT else ThemeMode.DARK)
+            },
+            modifier = Modifier.size(if (compact) 34.dp else 40.dp),
+        ) {
+            Icon(
+                imageVector = if (dark) Icons.Filled.LightMode else Icons.Filled.DarkMode,
+                contentDescription = stringResource(
+                    if (dark) R.string.theme_light else R.string.theme_dark,
+                ),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(if (compact) 18.dp else 20.dp),
+            )
         }
         if (onCancel != null) {
             TextButton(
