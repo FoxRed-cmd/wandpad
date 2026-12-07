@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>Wandpad.HostWindow.Core</RootNamespace>
+    <AssemblyName>Wandpad.HostWindow.Core</AssemblyName>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <!-- This library is deliberately UI-free: it must never reference WinUI,
+         the Windows App SDK or XAML, so its tests run without a window. -->
+    <IsAotCompatible>false</IsAotCompatible>
+  </PropertyGroup>
+</Project>

@@ -1,0 +1,61 @@
+namespace Wandpad.HostWindow.Core.ViewModels;
+
+/// <summary>
+/// Maps the core's stable codes to `.resw` keys. The keys, not the English
+/// sentences, are the contract between the view models and the view layer; an
+/// unknown code returns <c>null</c> so the view can fall back to the core's
+/// English message.
+/// </summary>
+public static class ResourceKeys
+{
+    /// <summary>The resource key for a full-text state code.</summary>
+    public static string? TextState(string? state) => state switch
+    {
+        "unavailable" => "TextStateUnavailable",
+        "needs_grant" => "TextStateNeedsGrant",
+        "granted" => "TextStateGranted",
+        "restore_failed" => "TextStateRestoreFailed",
+        "native" => "TextStateNative",
+        "clipboard" => "TextStateClipboard",
+        _ => null,
+    };
+
+    /// <summary>The resource key for a notice/error code.</summary>
+    public static string? Notice(string? code) => code switch
+    {
+        "text_unavailable" => "NoticeTextUnavailable",
+        "text_needs_grant" => "NoticeTextNeedsGrant",
+        "text_granted" => "NoticeTextGranted",
+        "text_restore_failed" => "NoticeTextRestoreFailed",
+        "text_native" => "NoticeTextNative",
+        "text_clipboard" => "NoticeTextClipboard",
+        "config_invalid" => "NoticeConfigInvalid",
+        "config_write_failed" => "NoticeConfigWriteFailed",
+        "protocol_mismatch" => "NoticeProtocolMismatch",
+        "handshake_required" => "NoticeHandshakeRequired",
+        "unknown_command" => "NoticeUnknownCommand",
+        "unknown_field" => "NoticeUnknownField",
+        "invalid_value" => "NoticeInvalidValue",
+        "bad_request" => "NoticeBadRequest",
+        "forbidden" => "NoticeForbidden",
+        "host_not_running" => "ConnectionHostNotRunningMessage",
+        "host_stopped" => "ConnectionHostStoppedMessage",
+        _ => null,
+    };
+
+    /// <summary>The header of the connection bar for a connection code.</summary>
+    public static string ConnectionTitle(string? code) => code switch
+    {
+        "host_not_running" => "ConnectionHostNotRunningTitle",
+        "host_stopped" => "ConnectionHostStoppedTitle",
+        _ => "ConnectionProtocolTitle",
+    };
+
+    /// <summary>The body of the connection bar; a refused Host supplies its own.</summary>
+    public static string? ConnectionMessage(string? code) => code switch
+    {
+        "host_not_running" => "ConnectionHostNotRunningMessage",
+        "host_stopped" => "ConnectionHostStoppedMessage",
+        _ => null,
+    };
+}
