@@ -31,7 +31,7 @@ Android Client                         Host (Rust)
 ┌───────────────┐   TLS 1.3 + WS    ┌─────────────────────────┐
 │ Compose UI    │◄─────────────────►│ net (axum/rustls)       │
 │ Pad │ Keyboard│   JSON Commands   │ pairing + capabilities  │
-│ Media │ Hosts│                   │ session / takeover      │
+│ Hosts         │                   │ session / takeover      │
 │ Foreground svc│                   │ input backend           │
 └───────────────┘                   │  Windows │ X11 │ uinput │
                                     │ egui window + tray      │
@@ -122,15 +122,15 @@ libei/EIS is not a v1 backend (ADR-0001); the portal is used only for keysym tex
 
 ## 7. Client UX
 
-Screens: **Hosts** (saved list, connect, add via QR or manual), **Session** (Pad + toolbar), **Keyboard**, **Media**.
+Screens: **Hosts** (saved list, connect, add via QR or manual) and the control surface with a two-item navigation: **Pad** and **Keyboard**. The app opens on Hosts while the last Host connects in the background; a successful connection is shown in the list and **Open controls** enters the Session. Media has no screen of its own: its six Material icon keys sit in one compact row at the top of the Pad screen, and the four arrow keys sit in one compact row at the bottom. A single settings line carries the sensitivity slider and lit haptics/inertia toggles so the touchpad gets the rest of the height. In landscape the connection status and the Pad controls move into a left column, the tab switcher stays in a compact bottom bar, and the touchpad fills the right side.
 
-Pad: a custom `View` inside `AndroidView`, not Compose `pointerInput`, to keep `getHistoricalX/Y` and precise multi-touch. One finger moves; tap = left click; two-finger tap = right; three-finger tap = middle; two-finger drag = scroll with inertia; double-tap-and-hold = drag; pinch = Ctrl+wheel; touches with a large `touchMajor` are palm-rejected. Edge dead zones plus `setSystemGestureExclusionRects` for Android's back gestures. Light haptic on clicks.
+Pad: a custom `View` inside `AndroidView`, not Compose `pointerInput`, to keep `getHistoricalX/Y` and precise multi-touch. One finger moves; tap = left click; two-finger tap = right; three-finger tap = middle; two-finger drag = scroll with inertia; double-tap-and-hold = drag; pinch = Ctrl+wheel; touches with a large `touchMajor` are palm-rejected. Edge dead zones plus `setSystemGestureExclusionRects` for Android's back gestures. Light haptic on clicks. The compact arrow row sends the same evdev arrow codes as the Keyboard and repeats while held.
 
 Keyboard: an in-app Compose keyboard with RU/EN layouts, Ctrl/Alt/Shift/Win, arrows and F-keys, plus a text field with **Send** that emits one `text` Command. When the Host reports `text_full: false`, the field warns that only the Host layout is available. No `InputMethodService` in v1.
 
-Media: play/pause, next/prev, volume ±, mute. Media keys only; no OS volume APIs in v1.
+Media: play/pause, next/prev, volume ±, mute as icon-only round keys. Media keys only; no OS volume APIs in v1.
 
-Session lifecycle: foreground service with `foregroundServiceType="connectedDevice"`, notification with Disconnect, `WifiLock(WIFI_MODE_FULL_HIGH_PERF)`. Auto-connect to the last Host on launch. Saved Pairings in DataStore, secrets encrypted with Keystore. Localization RU/EN.
+Session lifecycle: foreground service with `foregroundServiceType="connectedDevice"`, notification with Disconnect, `WifiLock(WIFI_MODE_FULL_HIGH_PERF)`. The app opens on Hosts and auto-connects the last Host in the background for at most three attempts (0.5 s and 1 s apart); after the third failure it stops and waits for the user, and a Cancel action ends an attempt in progress. Reconnect or selecting a Host starts a fresh budget, and pressing Disconnect keeps the Session stopped until the user asks again. Saved Pairings in DataStore, secrets encrypted with Keystore. Localization RU/EN.
 
 `targetSdk 36` deliberately; when bumping to 37, add the `ACCESS_LOCAL_NETWORK` runtime request (noted, not implemented in v1).
 

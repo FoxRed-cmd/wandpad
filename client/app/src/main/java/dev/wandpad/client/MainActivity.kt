@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -15,25 +16,48 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Keyboard
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowLeft
+import androidx.compose.material.icons.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.Swipe
+import androidx.compose.material.icons.filled.TouchApp
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.Vibration
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.IconToggleButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -51,11 +75,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -64,20 +94,23 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
+import dev.wandpad.client.keyboard.KeyCap
 import dev.wandpad.client.keyboard.KeyboardController
+import dev.wandpad.client.keyboard.KeyboardLayouts
 import dev.wandpad.client.keyboard.KeyboardLocale
 import dev.wandpad.client.keyboard.KeyboardPanel
 import dev.wandpad.client.keyboard.KeyboardSettings
 import dev.wandpad.client.keyboard.LockedModifierBar
 import dev.wandpad.client.keyboard.TextFieldState
 import dev.wandpad.client.keyboard.TextSend
-import dev.wandpad.client.media.MediaPanel
+import dev.wandpad.client.media.CompactMediaControls
 import dev.wandpad.client.media.MediaScreenState
 import dev.wandpad.client.pad.PadCommand
 import dev.wandpad.client.pad.PadPreferences
 import dev.wandpad.client.pad.PadSettings
 import dev.wandpad.client.pad.PadView
 import dev.wandpad.client.protocol.Capability
+import dev.wandpad.client.protocol.MediaAction
 import dev.wandpad.client.session.AndroidKeystoreSecretStore
 import dev.wandpad.client.session.DataStorePairingStorage
 import dev.wandpad.client.session.HostAddress
@@ -208,10 +241,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startSession() {
-        // The button is only shown once a Pairing exists; resume starts the
-        // foreground Session and connects. The bound service already owns the
-        // saved credential.
-        sessionBinder?.resume()
+        // The button is only shown once a Pairing exists; reconnect starts the
+        // foreground Session with a fresh attempt budget. The bound service
+        // already owns the saved credential.
+        sessionBinder?.reconnect()
     }
 
     private fun scan() {
@@ -272,40 +305,104 @@ class MainActivity : ComponentActivity() {
 private enum class SessionMode {
     PAD,
     KEYBOARD,
-    MEDIA,
 }
 
+/** A compact bottom navigation: Pad and Keyboard, nothing else. */
 @Composable
-private fun SessionModeToggle(
+private fun SessionBottomBar(
     mode: SessionMode,
     keyboardAvailable: Boolean,
     onModeChange: (SessionMode) -> Unit,
+    compact: Boolean = false,
 ) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    val barHeight = if (compact) 52.dp else 64.dp
+    val sidePadding = if (compact) 12.dp else 16.dp
+    val verticalPadding = if (compact) 6.dp else 8.dp
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        tonalElevation = 3.dp,
     ) {
-        val tabs = buildList {
-            add(SessionMode.PAD to R.string.keyboard_tab_pad)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(barHeight)
+                .padding(horizontal = sidePadding, vertical = verticalPadding),
+            horizontalArrangement = Arrangement.spacedBy(if (compact) 6.dp else 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            SessionBarItem(
+                selected = mode == SessionMode.PAD,
+                icon = Icons.Filled.TouchApp,
+                label = stringResource(R.string.keyboard_tab_pad),
+                onClick = { onModeChange(SessionMode.PAD) },
+                compact = compact,
+                modifier = Modifier.weight(1f),
+            )
             if (keyboardAvailable) {
-                add(SessionMode.KEYBOARD to R.string.keyboard_tab_keyboard)
-            }
-            // The Media tab stays visible without the Capability: its screen
-            // explains why the controls are disabled.
-            add(SessionMode.MEDIA to R.string.media_tab)
-        }
-        for ((value, label) in tabs) {
-            TextButton(onClick = { onModeChange(value) }) {
-                Text(
-                    text = stringResource(label),
-                    fontWeight = if (mode == value) FontWeight.Bold else FontWeight.Normal,
+                SessionBarItem(
+                    selected = mode == SessionMode.KEYBOARD,
+                    icon = Icons.Filled.Keyboard,
+                    label = stringResource(R.string.keyboard_tab_keyboard),
+                    onClick = { onModeChange(SessionMode.KEYBOARD) },
+                    compact = compact,
+                    modifier = Modifier.weight(1f),
                 )
             }
         }
     }
 }
+
+@Composable
+private fun SessionBarItem(
+    selected: Boolean,
+    icon: ImageVector,
+    label: String,
+    onClick: () -> Unit,
+    compact: Boolean = false,
+    modifier: Modifier = Modifier,
+) {
+    val container = if (selected) {
+        MaterialTheme.colorScheme.primaryContainer
+    } else {
+        Color.Transparent
+    }
+    val content = if (selected) {
+        MaterialTheme.colorScheme.onPrimaryContainer
+    } else {
+        MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    val itemHeight = if (compact) 40.dp else 48.dp
+    Row(
+        modifier = modifier
+            .height(itemHeight)
+            .clip(RoundedCornerShape(itemHeight / 2))
+            .background(container)
+            .selectable(selected = selected, onClick = onClick, role = Role.Tab)
+            .padding(horizontal = if (compact) 10.dp else 12.dp),
+        horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = content,
+            modifier = Modifier.size(if (compact) 20.dp else 22.dp),
+        )
+        Spacer(Modifier.width(if (compact) 6.dp else 8.dp))
+        Text(
+            text = label,
+            color = content,
+            style = if (compact) {
+                MaterialTheme.typography.labelMedium
+            } else {
+                MaterialTheme.typography.labelLarge
+            },
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            maxLines = 1,
+        )
+    }
+}
+
 
 @Composable
 fun SessionScreen(
@@ -325,7 +422,9 @@ fun SessionScreen(
     } else {
         binder.sessionState.collectAsState().value
     }
-    var showHosts by rememberSaveable { mutableStateOf(false) }
+    // The app opens on the saved-Hosts list while the current Host connects in
+    // the background. Tapping a Host or "Open controls" enters the Session.
+    var showHosts by rememberSaveable { mutableStateOf(true) }
     val hasPaired = hosts.isNotEmpty() || currentId != null
     var mode by rememberSaveable { mutableStateOf(SessionMode.PAD) }
     val context = LocalContext.current
@@ -381,18 +480,21 @@ fun SessionScreen(
         },
         onForget = onForgetHost,
         onReconnect = onReconnect,
+        onOpenControls = { showHosts = false },
     )
     val hostsView: @Composable (
         isConnected: Boolean,
+        isConnecting: Boolean,
         message: String?,
         canReconnect: Boolean,
         onBack: (() -> Unit)?,
-    ) -> Unit = { isConnected, message, canReconnect, onBack ->
+    ) -> Unit = { isConnected, isConnecting, message, canReconnect, onBack ->
         HostsScreen(
             state = HostsScreenState(
                 hosts = hosts,
                 currentId = currentId,
                 isConnected = isConnected,
+                isConnecting = isConnecting,
                 pairingMessage = pairingMessage,
                 message = message,
                 canReconnect = canReconnect,
@@ -432,20 +534,55 @@ fun SessionScreen(
             textField = textField.errorResolved()
         }
     }
+    // A busy Host needs a decision, so it takes over the content once; the
+    // Hosts button in the status row still lets the user go back deliberately.
+    LaunchedEffect(state is SessionState.Busy) {
+        if (state is SessionState.Busy) {
+            showHosts = false
+        }
+    }
+
+    val configuration = LocalConfiguration.current
+    val landscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE &&
+        configuration.screenWidthDp >= 600
+    val sessionActive = state is SessionState.Connected && !showHosts
+    val keyboardAvailable = connected?.let { Capability.KEYBOARD in it.capabilities } == true
+    val effectiveMode = if (mode == SessionMode.KEYBOARD && !keyboardAvailable) {
+        SessionMode.PAD
+    } else {
+        mode
+    }
+    val changeMode: (SessionMode) -> Unit = { next ->
+        if (mode == SessionMode.KEYBOARD && next != SessionMode.KEYBOARD) {
+            // Keep a locked modifier down for Shift+click, but do not leave a
+            // held letter behind.
+            keyboardController.releaseTemporary()
+        }
+        mode = next
+    }
+
+    val landscapePadStatus = sessionActive && landscape && effectiveMode == SessionMode.PAD
 
     Column(
         modifier = modifier
             .fillMaxSize()
             .systemBarsPadding(),
     ) {
-        StatusRow(
-            state,
-            onHosts = if (state is SessionState.Connected || state is SessionState.Busy) {
-                { showHosts = true }
-            } else {
-                null
-            },
-        )
+        if (!landscapePadStatus) {
+            StatusRow(
+                state,
+                onHosts = if (state is SessionState.Connected || state is SessionState.Busy) {
+                    { showHosts = true }
+                } else {
+                    null
+                },
+                onCancel = if (state is SessionState.Connecting) {
+                    { binder?.disconnect() }
+                } else {
+                    null
+                },
+            )
+        }
         updateNotice?.let { notice ->
             UpdateBanner(
                 notice = notice,
@@ -479,170 +616,141 @@ fun SessionScreen(
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
             )
         }
-        when (state) {
-            is SessionState.Connected -> if (showHosts) {
-                hostsView(true, null, false, { showHosts = false })
-            } else {
-                val keyboardAvailable = Capability.KEYBOARD in state.capabilities
-                val mediaState = MediaScreenState.from(state.capabilities)
-                val effectiveMode = if (mode == SessionMode.KEYBOARD && !keyboardAvailable) {
-                    SessionMode.PAD
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+        ) {
+            when (state) {
+                is SessionState.Connected -> if (showHosts) {
+                    hostsView(true, false, null, false, { showHosts = false })
                 } else {
-                    mode
-                }
-                SessionModeToggle(
-                    mode = effectiveMode,
-                    keyboardAvailable = keyboardAvailable,
-                    onModeChange = { next ->
-                        if (effectiveMode == SessionMode.KEYBOARD && next != SessionMode.KEYBOARD) {
-                            // Keep a locked modifier down for Shift+click,
-                            // but do not leave a held letter behind.
-                            keyboardController.releaseTemporary()
-                        }
-                        mode = next
-                    },
-                )
-                when {
-                    effectiveMode == SessionMode.KEYBOARD -> KeyboardPanel(
-                        locale = keyboardLocale,
-                        onLocaleChange = { locale ->
-                            keyboardLocale = locale
-                            keyboardSettings.saveLocale(locale)
-                        },
-                        controller = keyboardController,
-                        textField = textField,
-                        onTextChange = { textField = textField.edit(it) },
-                        onSend = {
-                            val (next, result) = textField.submit()
-                            textField = next
-                            if (result is TextSend.Send) {
-                                binder?.sendText(result.text)
-                            }
-                        },
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxWidth(),
-                    )
-
-                    effectiveMode == SessionMode.MEDIA -> {
-                        // A modifier locked on the keyboard stays down, so the
-                        // Media screen must expose the same bar that lets a tap
-                        // lift it; otherwise it is stranded at the Host.
-                        LockedModifierBar(controller = keyboardController)
-                        MediaPanel(
-                            state = mediaState,
-                            onAction = { binder?.sendMedia(it) },
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxWidth(),
+                    val mediaState = MediaScreenState.from(state.capabilities)
+                    if (effectiveMode == SessionMode.KEYBOARD) {
+                        KeyboardPanel(
+                            locale = keyboardLocale,
+                            onLocaleChange = { locale ->
+                                keyboardLocale = locale
+                                keyboardSettings.saveLocale(locale)
+                            },
+                            controller = keyboardController,
+                            textField = textField,
+                            onTextChange = { textField = textField.edit(it) },
+                            onSend = {
+                                val (next, result) = textField.submit()
+                                textField = next
+                                if (result is TextSend.Send) {
+                                    binder?.sendText(result.text)
+                                }
+                            },
+                            modifier = Modifier.fillMaxSize(),
                         )
-                    }
-
-                    else -> {
-                        // A modifier locked on the keyboard stays down for
-                        // Shift+click, so the Pad must show it and let a tap
-                        // lift it; otherwise every Pad click is silently
-                        // modified.
-                        LockedModifierBar(controller = keyboardController)
-                        PadSurface(
+                    } else {
+                        PadScreen(
+                            state = state,
+                            mediaState = mediaState,
                             preferences = padPreferences,
                             keyboardAvailable = keyboardAvailable,
+                            onShowHosts = { showHosts = true },
                             onPreferencesChange = { updated ->
                                 padPreferences = updated
                                 padSettings.save(updated)
                             },
+                            onMedia = { binder?.sendMedia(it) },
                             onCommand = { binder?.send(it) },
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxWidth()
-                                .padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
+                            controller = keyboardController,
+                            landscape = landscape,
+                            modifier = Modifier.fillMaxSize(),
                         )
                     }
                 }
-            }
 
-            is SessionState.Connecting -> Centered {
-                CircularProgressIndicator()
-                Text(
-                    text = stringResource(R.string.session_connecting),
-                    style = MaterialTheme.typography.bodyLarge,
+                is SessionState.Connecting -> hostsView(false, true, null, false, null)
+
+                is SessionState.Busy -> if (showHosts) {
+                    hostsView(false, false, null, false, { showHosts = false })
+                } else {
+                    Centered {
+                        Text(
+                            text = stringResource(R.string.session_busy_title, state.hostName),
+                            style = MaterialTheme.typography.titleMedium,
+                            textAlign = TextAlign.Center,
+                        )
+                        Text(
+                            text = stringResource(R.string.session_busy_reason, state.reason),
+                            style = MaterialTheme.typography.bodyMedium,
+                            textAlign = TextAlign.Center,
+                        )
+                        if (state.phase == TakeoverPhase.DENIED) {
+                            Text(
+                                text = stringResource(R.string.session_busy_denied),
+                                color = MaterialTheme.colorScheme.error,
+                                style = MaterialTheme.typography.bodySmall,
+                                textAlign = TextAlign.Center,
+                            )
+                        }
+                        if (state.phase == TakeoverPhase.REQUESTING) {
+                            CircularProgressIndicator()
+                            Text(
+                                text = stringResource(R.string.session_busy_requesting),
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        } else {
+                            // IN_USE and DENIED both allow another attempt.
+                            Button(onClick = { binder?.requestTakeover() }) {
+                                Text(stringResource(R.string.session_busy_request))
+                            }
+                        }
+                        TextButton(onClick = { showHosts = true }) {
+                            Text(stringResource(R.string.session_hosts_button))
+                        }
+                    }
+                }
+
+                is SessionState.Disconnected -> hostsView(
+                    false,
+                    false,
+                    state.message,
+                    hasPaired && state.end != SessionEnd.REJECTED,
+                    null,
                 )
-            }
 
-            is SessionState.Busy -> if (showHosts) {
-                hostsView(false, null, false, { showHosts = false })
-            } else {
-                Centered {
+                is SessionState.ConfirmIdentity -> Centered {
                     Text(
-                        text = stringResource(R.string.session_busy_title, state.hostName),
+                        text = stringResource(R.string.pair_identity_title, state.hostName),
                         style = MaterialTheme.typography.titleMedium,
                         textAlign = TextAlign.Center,
                     )
                     Text(
-                        text = stringResource(R.string.session_busy_reason, state.reason),
+                        text = state.fingerprint.display,
                         style = MaterialTheme.typography.bodyMedium,
+                        fontFamily = FontFamily.Monospace,
                         textAlign = TextAlign.Center,
                     )
-                    if (state.phase == TakeoverPhase.DENIED) {
-                        Text(
-                            text = stringResource(R.string.session_busy_denied),
-                            color = MaterialTheme.colorScheme.error,
-                            style = MaterialTheme.typography.bodySmall,
-                            textAlign = TextAlign.Center,
-                        )
+                    Text(
+                        text = stringResource(R.string.pair_identity_warning),
+                        style = MaterialTheme.typography.bodySmall,
+                        textAlign = TextAlign.Center,
+                    )
+                    Button(
+                        onClick = { binder?.confirmPairing() },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(stringResource(R.string.pair_identity_confirm))
                     }
-                    if (state.phase == TakeoverPhase.REQUESTING) {
-                        CircularProgressIndicator()
-                        Text(
-                            text = stringResource(R.string.session_busy_requesting),
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                    } else {
-                        // IN_USE and DENIED both allow another attempt.
-                        Button(onClick = { binder?.requestTakeover() }) {
-                            Text(stringResource(R.string.session_busy_request))
-                        }
-                    }
-                    TextButton(onClick = { showHosts = true }) {
-                        Text(stringResource(R.string.session_hosts_button))
+                    TextButton(onClick = { binder?.cancelPairing() }) {
+                        Text(stringResource(R.string.pair_identity_cancel))
                     }
                 }
             }
-
-            is SessionState.Disconnected -> hostsView(
-                false,
-                state.message,
-                hasPaired && state.end != SessionEnd.REJECTED,
-                null,
+        }
+        if (sessionActive) {
+            SessionBottomBar(
+                mode = effectiveMode,
+                keyboardAvailable = keyboardAvailable,
+                onModeChange = changeMode,
+                compact = landscape,
             )
-
-            is SessionState.ConfirmIdentity -> Centered {
-                Text(
-                    text = stringResource(R.string.pair_identity_title, state.hostName),
-                    style = MaterialTheme.typography.titleMedium,
-                    textAlign = TextAlign.Center,
-                )
-                Text(
-                    text = state.fingerprint.display,
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontFamily = FontFamily.Monospace,
-                    textAlign = TextAlign.Center,
-                )
-                Text(
-                    text = stringResource(R.string.pair_identity_warning),
-                    style = MaterialTheme.typography.bodySmall,
-                    textAlign = TextAlign.Center,
-                )
-                Button(
-                    onClick = { binder?.confirmPairing() },
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text(stringResource(R.string.pair_identity_confirm))
-                }
-                TextButton(onClick = { binder?.cancelPairing() }) {
-                    Text(stringResource(R.string.pair_identity_cancel))
-                }
-            }
         }
     }
 }
@@ -652,6 +760,7 @@ private data class HostsScreenState(
     val hosts: List<PairingMetadata>,
     val currentId: String?,
     val isConnected: Boolean,
+    val isConnecting: Boolean = false,
     val pairingMessage: String?,
     val message: String? = null,
     val canReconnect: Boolean = false,
@@ -664,6 +773,7 @@ private data class HostsScreenActions(
     val onSelect: (String) -> Unit,
     val onForget: (String) -> Unit,
     val onReconnect: () -> Unit = {},
+    val onOpenControls: () -> Unit = {},
     val onBack: (() -> Unit)? = null,
 )
 
@@ -680,6 +790,7 @@ private fun HostsScreen(
     val hosts = state.hosts
     val currentId = state.currentId
     val isConnected = state.isConnected
+    val isConnecting = state.isConnecting
     val pairingMessage = state.pairingMessage
     val message = state.message
     val canReconnect = state.canReconnect
@@ -688,6 +799,7 @@ private fun HostsScreen(
     val onSelect = actions.onSelect
     val onForget = actions.onForget
     val onReconnect = actions.onReconnect
+    val onOpenControls = actions.onOpenControls
     val onBack = actions.onBack
 
     val now = System.currentTimeMillis()
@@ -709,7 +821,7 @@ private fun HostsScreen(
             Spacer(Modifier.weight(1f))
             if (onBack != null) {
                 TextButton(onClick = onBack) {
-                    Text(stringResource(R.string.pair_identity_cancel))
+                    Text(stringResource(R.string.session_back))
                 }
             }
         }
@@ -734,6 +846,7 @@ private fun HostsScreen(
         }
         for (host in hosts) {
             val connected = isConnected && host.pairingId == currentId
+            val connecting = isConnecting && host.pairingId == currentId
             Column(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(2.dp),
@@ -749,6 +862,11 @@ private fun HostsScreen(
                         connected -> Text(
                             text = stringResource(R.string.hosts_connected),
                             color = Color(0xFF3DDC84),
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        connecting -> Text(
+                            text = stringResource(R.string.hosts_connecting),
+                            color = Color(0xFFFFB300),
                             style = MaterialTheme.typography.bodySmall,
                         )
                         host.pairingId == currentId -> Text(
@@ -775,12 +893,22 @@ private fun HostsScreen(
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     Button(
-                        onClick = { onSelect(host.pairingId) },
-                        enabled = !connected,
+                        onClick = {
+                            if (connected) {
+                                onOpenControls()
+                            } else {
+                                onSelect(host.pairingId)
+                            }
+                        },
+                        enabled = connected || !connecting,
                     ) {
                         Text(
                             stringResource(
-                                if (connected) R.string.hosts_connected else R.string.hosts_connect,
+                                when {
+                                    connected -> R.string.hosts_open_controls
+                                    connecting -> R.string.hosts_connecting
+                                    else -> R.string.hosts_connect
+                                },
                             ),
                         )
                     }
@@ -932,7 +1060,13 @@ private fun UpdateBanner(
 }
 
 @Composable
-private fun StatusRow(state: SessionState, onHosts: (() -> Unit)? = null) {
+private fun StatusRow(
+    state: SessionState,
+    onHosts: (() -> Unit)? = null,
+    onCancel: (() -> Unit)? = null,
+    compact: Boolean = false,
+    modifier: Modifier = Modifier,
+) {
     val color = when (state) {
         is SessionState.Connected -> Color(0xFF3DDC84)
         is SessionState.Connecting -> Color(0xFFFFB300)
@@ -954,132 +1088,393 @@ private fun StatusRow(state: SessionState, onHosts: (() -> Unit)? = null) {
     }
 
     Row(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 12.dp),
+            .padding(
+                horizontal = if (compact) 8.dp else 16.dp,
+                vertical = if (compact) 2.dp else 12.dp,
+            ),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(if (compact) 6.dp else 8.dp),
     ) {
         Box(
             modifier = Modifier
-                .size(10.dp)
+                .size(if (compact) 8.dp else 10.dp)
                 .clip(CircleShape)
                 .background(color),
         )
-        Text(text = text, style = MaterialTheme.typography.bodyMedium)
+        Text(
+            text = text,
+            style = if (compact) {
+                MaterialTheme.typography.labelMedium
+            } else {
+                MaterialTheme.typography.bodyMedium
+            },
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        if (onCancel != null) {
+            TextButton(
+                onClick = onCancel,
+                contentPadding = if (compact) {
+                    PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                } else {
+                    ButtonDefaults.TextButtonContentPadding
+                },
+            ) {
+                Text(stringResource(R.string.session_cancel_connection))
+            }
+        }
         if (onHosts != null) {
-            Spacer(Modifier.weight(1f))
-            TextButton(onClick = onHosts) {
+            TextButton(
+                onClick = onHosts,
+                contentPadding = if (compact) {
+                    PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                } else {
+                    ButtonDefaults.TextButtonContentPadding
+                },
+            ) {
                 Text(stringResource(R.string.session_hosts_button))
             }
         }
     }
 }
 
+/** The four pad arrows, in [KeyboardLayouts.arrowRow] order. */
+private val ARROW_ICONS = listOf(
+    Icons.Filled.KeyboardArrowLeft,
+    Icons.Filled.KeyboardArrowUp,
+    Icons.Filled.KeyboardArrowDown,
+    Icons.Filled.KeyboardArrowRight,
+)
+
+/**
+ * The Pad surface: media, pad settings and arrows around the touch surface.
+ *
+ * In portrait the strip runs across the top and the arrows sit under the
+ * touchpad. In landscape the controls move into a narrow column on the left
+ * and the touchpad takes the rest of the screen, which is the space a thumb
+ * actually needs.
+ */
 @Composable
-private fun PadSurface(
+private fun PadScreen(
+    state: SessionState.Connected,
+    mediaState: MediaScreenState,
     preferences: PadPreferences,
     keyboardAvailable: Boolean,
+    onShowHosts: () -> Unit,
     onPreferencesChange: (PadPreferences) -> Unit,
+    onMedia: (MediaAction) -> Unit,
     onCommand: (PadCommand) -> Unit,
+    controller: KeyboardController,
+    landscape: Boolean,
     modifier: Modifier = Modifier,
 ) {
-    Column(modifier = modifier) {
-        PadControls(preferences = preferences, onPreferencesChange = onPreferencesChange)
-        Box(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(24.dp))
-                .background(MaterialTheme.colorScheme.surfaceVariant),
-        ) {
-            AndroidView(
-                factory = { context ->
-                    PadView(context).also { view ->
-                        view.updatePreferences(preferences)
-                        view.pinchEnabled = keyboardAvailable
-                        view.onCommand = onCommand
-                    }
-                },
-                update = { view ->
-                    view.updatePreferences(preferences)
-                    view.pinchEnabled = keyboardAvailable
-                    view.onCommand = onCommand
-                },
+    if (landscape) {
+        BoxWithConstraints(modifier = modifier.padding(8.dp)) {
+            val controlsWidth = (maxWidth * 0.38f).coerceIn(260.dp, 330.dp)
+            Row(
                 modifier = Modifier.fillMaxSize(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .width(controlsWidth)
+                        .fillMaxHeight(),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    // In landscape the status lives here instead of a full-width
+                    // top bar, so the touchpad can use the whole height.
+                    StatusRow(
+                        state = state,
+                        onHosts = onShowHosts,
+                        compact = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    CompactMediaControls(
+                        state = mediaState,
+                        onAction = onMedia,
+                        modifier = Modifier.fillMaxWidth(),
+                        columns = 3,
+                    )
+                    // A modifier locked on the keyboard stays down for
+                    // Shift+click, so the Pad must show it and let a tap lift
+                    // it; otherwise every Pad click is silently modified.
+                    LockedModifierBar(controller = controller)
+                    PadSettingsBar(
+                        preferences = preferences,
+                        onPreferencesChange = onPreferencesChange,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Spacer(Modifier.weight(1f))
+                    PadArrowRow(controller = controller, modifier = Modifier.fillMaxWidth())
+                }
+                Touchpad(
+                    preferences = preferences,
+                    keyboardAvailable = keyboardAvailable,
+                    onCommand = onCommand,
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight(),
+                )
+            }
+        }
+    } else {
+        Column(modifier = modifier.padding(horizontal = 8.dp)) {
+            CompactMediaControls(
+                state = mediaState,
+                onAction = onMedia,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 4.dp, bottom = 2.dp),
+            )
+            LockedModifierBar(controller = controller)
+            PadSettingsBar(
+                preferences = preferences,
+                onPreferencesChange = onPreferencesChange,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Touchpad(
+                preferences = preferences,
+                keyboardAvailable = keyboardAvailable,
+                onCommand = onCommand,
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .padding(vertical = 4.dp),
+            )
+            PadArrowRow(
+                controller = controller,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 4.dp),
             )
         }
     }
 }
 
+/** The large touch surface, with only the corner radius and background around it. */
 @Composable
-private fun PadControls(
+private fun Touchpad(
+    preferences: PadPreferences,
+    keyboardAvailable: Boolean,
+    onCommand: (PadCommand) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(20.dp))
+            .background(MaterialTheme.colorScheme.surfaceVariant),
+    ) {
+        AndroidView(
+            factory = { context ->
+                PadView(context).also { view ->
+                    view.updatePreferences(preferences)
+                    view.pinchEnabled = keyboardAvailable
+                    view.onCommand = onCommand
+                }
+            },
+            update = { view ->
+                view.updatePreferences(preferences)
+                view.pinchEnabled = keyboardAvailable
+                view.onCommand = onCommand
+            },
+            modifier = Modifier.fillMaxSize(),
+        )
+    }
+}
+
+/**
+ * One compact line for Pad tuning: a slider with its value and two lit icon
+ * toggles. The old text buttons did not fit a phone width and hid inertia
+ * entirely; icons keep every control visible and give on/off a clear state.
+ */
+@Composable
+private fun PadSettingsBar(
     preferences: PadPreferences,
     onPreferencesChange: (PadPreferences) -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 4.dp),
+        modifier = modifier.padding(horizontal = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(2.dp),
     ) {
-        TextButton(
-            onClick = { onPreferencesChange(preferences.withSensitivityDelta(-1)) },
-            contentPadding = PaddingValues(horizontal = 4.dp),
-        ) {
-            Text(stringResource(R.string.pad_sensitivity_decrease))
-        }
-        Text(
-            text = stringResource(
-                R.string.pad_sensitivity,
-                (preferences.sensitivity * 100).roundToInt(),
-            ),
-            style = MaterialTheme.typography.bodySmall,
+        SensitivityRow(
+            preferences = preferences,
+            onPreferencesChange = onPreferencesChange,
+            modifier = Modifier.weight(1f),
         )
-        TextButton(
-            onClick = { onPreferencesChange(preferences.withSensitivityDelta(1)) },
-            contentPadding = PaddingValues(horizontal = 4.dp),
-        ) {
-            Text(stringResource(R.string.pad_sensitivity_increase))
-        }
-        Spacer(Modifier.weight(1f))
-        TextButton(
-            onClick = {
+        PadToggles(
+            preferences = preferences,
+            onPreferencesChange = onPreferencesChange,
+        )
+    }
+}
+
+/**
+ * The slider and its percentage. The thumb and track are customised because
+ * the default expressive slider is too heavy for a single control line.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SensitivityRow(
+    preferences: PadPreferences,
+    onPreferencesChange: (PadPreferences) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val percent = (preferences.sensitivity * 100).roundToInt()
+    val sensitivityLabel = stringResource(R.string.pad_sensitivity, percent)
+    Row(
+        modifier = modifier,
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        Icon(
+            imageVector = Icons.Filled.Tune,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(18.dp),
+        )
+        Slider(
+            value = preferences.sensitivity,
+            onValueChange = { value ->
+                // Rounding keeps the stored value at one decimal instead of a
+                // binary fraction.
+                val tenths = (value * 10f).roundToInt()
                 onPreferencesChange(
-                    preferences.copy(hapticsEnabled = !preferences.hapticsEnabled),
+                    preferences.copy(
+                        sensitivity = (tenths / 10f).coerceIn(
+                            PadPreferences.MIN_SENSITIVITY,
+                            PadPreferences.MAX_SENSITIVITY,
+                        ),
+                    ),
                 )
             },
-            contentPadding = PaddingValues(horizontal = 4.dp),
-        ) {
-            Text(
-                stringResource(
-                    if (preferences.hapticsEnabled) {
-                        R.string.pad_haptics_on
-                    } else {
-                        R.string.pad_haptics_off
-                    },
-                ),
-                style = MaterialTheme.typography.bodySmall,
-            )
-        }
-        TextButton(
-            onClick = {
-                onPreferencesChange(
-                    preferences.copy(inertiaEnabled = !preferences.inertiaEnabled),
+            valueRange = PadPreferences.MIN_SENSITIVITY..PadPreferences.MAX_SENSITIVITY,
+            modifier = Modifier
+                .weight(1f)
+                .semantics { contentDescription = sensitivityLabel },
+            thumb = {
+                // A plain round thumb reads better at this small size than the
+                // tall expressive bar the default theme draws.
+                Box(
+                    modifier = Modifier
+                        .size(18.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.primary),
                 )
             },
-            contentPadding = PaddingValues(horizontal = 4.dp),
-        ) {
-            Text(
-                stringResource(
-                    if (preferences.inertiaEnabled) {
-                        R.string.pad_inertia_on
-                    } else {
-                        R.string.pad_inertia_off
-                    },
-                ),
-                style = MaterialTheme.typography.bodySmall,
+            track = { sliderState ->
+                SliderDefaults.Track(
+                    sliderState = sliderState,
+                    colors = SliderDefaults.colors(
+                        activeTrackColor = MaterialTheme.colorScheme.primary,
+                        inactiveTrackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                    ),
+                    drawStopIndicator = null,
+                )
+            },
+        )
+        Text(
+            text = "$percent%",
+            style = MaterialTheme.typography.labelMedium,
+            textAlign = TextAlign.End,
+            modifier = Modifier.width(42.dp),
+        )
+    }
+}
+
+@Composable
+private fun PadToggles(
+    preferences: PadPreferences,
+    onPreferencesChange: (PadPreferences) -> Unit,
+) {
+    Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+        PadToggle(
+            icon = Icons.Filled.Vibration,
+            checked = preferences.hapticsEnabled,
+            label = stringResource(
+                if (preferences.hapticsEnabled) {
+                    R.string.pad_haptics_on
+                } else {
+                    R.string.pad_haptics_off
+                },
+            ),
+            onCheckedChange = { enabled ->
+                onPreferencesChange(preferences.copy(hapticsEnabled = enabled))
+            },
+        )
+        PadToggle(
+            icon = Icons.Filled.Swipe,
+            checked = preferences.inertiaEnabled,
+            label = stringResource(
+                if (preferences.inertiaEnabled) {
+                    R.string.pad_inertia_on
+                } else {
+                    R.string.pad_inertia_off
+                },
+            ),
+            onCheckedChange = { enabled ->
+                onPreferencesChange(preferences.copy(inertiaEnabled = enabled))
+            },
+        )
+    }
+}
+
+/** A 40 dp icon toggle that is filled while on and bare while off. */
+@Composable
+private fun PadToggle(
+    icon: ImageVector,
+    checked: Boolean,
+    label: String,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    IconToggleButton(
+        checked = checked,
+        onCheckedChange = onCheckedChange,
+        modifier = Modifier.size(40.dp),
+        colors = IconButtonDefaults.iconToggleButtonColors(
+            containerColor = Color.Transparent,
+            contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+            checkedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+            checkedContentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+        ),
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = label,
+            modifier = Modifier.size(20.dp),
+        )
+    }
+}
+
+@Composable
+private fun PadArrowRow(
+    controller: KeyboardController,
+    modifier: Modifier = Modifier,
+) {
+    val descriptions = listOf(
+        R.string.pad_arrow_left,
+        R.string.pad_arrow_up,
+        R.string.pad_arrow_down,
+        R.string.pad_arrow_right,
+    )
+    Row(
+        modifier = modifier,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        KeyboardLayouts.arrowRow().forEachIndexed { index, key ->
+            KeyCap(
+                key = key,
+                controller = controller,
+                modifier = Modifier.weight(1f),
+                height = 44.dp,
+                corner = 12.dp,
+                contentDescription = stringResource(descriptions[index]),
+                icon = ARROW_ICONS[index],
             )
         }
     }

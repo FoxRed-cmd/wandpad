@@ -73,6 +73,9 @@ class SessionService : Service() {
     /** Main-confined: every mutation happens in [onStartCommand], [publish] or [stopSession]. */
     private var stopping = false
 
+    /** The user pressed Disconnect: reopening the app must not reconnect by itself. */
+    private var userStopped = false
+
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
@@ -110,14 +113,29 @@ class SessionService : Service() {
     }
 
     /**
-     * The bound Activity resumed: connect a stored Pairing, or show the
-     * Pairing form without ever starting a foreground service.
+     * The bound Activity resumed. Connect the stored Pairing only when no
+     * budget was spent and the user did not stop the Session on purpose.
      */
     fun resume() {
         if (pairingConnection != null) {
             return
         }
+        if (userStopped || reconnectPolicy.exhausted()) {
+            return
+        }
         // Returning to the app should not wait out a backoff timer.
+        cancelReconnect()
+        stopping = false
+        scope.launch { connectStored() }
+    }
+
+    /** An explicit Connect/Reconnect tap: start a fresh three-attempt budget. */
+    fun reconnect() {
+        if (pairingConnection != null) {
+            return
+        }
+        userStopped = false
+        reconnectPolicy.onConnected()
         cancelReconnect()
         stopping = false
         scope.launch { connectStored() }
@@ -226,10 +244,20 @@ class SessionService : Service() {
                 } else {
                     // A rejected, evicted or busy Session must not leave a
                     // half-open connection that makes a later resume think it
-                    // is already running.
+                    // is already running. The same is true after the bounded
+                    // auto-connect budget runs out: stop and let the user
+                    // choose a Host or press Reconnect.
                     connection?.close()
                     connection = null
                     cancelReconnect()
+                    if (next.end == SessionEnd.TRANSIENT && reconnectPolicy.exhausted()) {
+                        _state.value = next.copy(
+                            message = getString(
+                                R.string.session_connect_failed,
+                                reconnectPolicy.failures(),
+                            ),
+                        )
+                    }
                     stopSession()
                 }
             }
@@ -278,6 +306,7 @@ class SessionService : Service() {
 
     /** User asked to end the Session from the notification or the UI. */
     fun disconnect() {
+        userStopped = true
         cancelReconnect()
         reconnectPolicy.onConnected()
         connection?.releaseHeldKeys()
@@ -314,6 +343,7 @@ class SessionService : Service() {
             cancelReconnect()
             reconnectPolicy.onConnected()
             stopping = false
+            userStopped = false
             connection?.releaseHeldKeys()
             connection?.close()
             connection = null
@@ -389,6 +419,8 @@ class SessionService : Service() {
         }
 
         cancelReconnect()
+        reconnectPolicy.onConnected()
+        userStopped = false
         connection?.close()
         connection = null
         hostPairing = null
@@ -467,6 +499,7 @@ class SessionService : Service() {
                 // Pairing is done; authenticate the new credential now.
                 lifecycle.destroyed()
                 lifecycle.start()
+                reconnectPolicy.onConnected()
                 _state.value = SessionState.Connecting
                 updateNotification(getString(R.string.session_notification_connecting))
                 if (ensureConnection(outcome.credentials)) {
@@ -643,6 +676,9 @@ class SessionService : Service() {
 
         /** Connect a stored Pairing, or show the Pairing form without a service. */
         fun resume() = this@SessionService.resume()
+
+        /** Explicit Connect/Reconnect tap: start over after a failure. */
+        fun reconnect() = this@SessionService.reconnect()
 
         fun confirmPairing() = this@SessionService.confirmPairing()
 

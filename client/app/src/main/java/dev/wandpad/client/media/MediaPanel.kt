@@ -9,9 +9,16 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.SkipNext
+import androidx.compose.material.icons.filled.SkipPrevious
+import androidx.compose.material.icons.filled.VolumeDown
+import androidx.compose.material.icons.filled.VolumeOff
+import androidx.compose.material.icons.filled.VolumeUp
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -23,6 +30,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
@@ -32,16 +40,24 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import dev.wandpad.client.R
 import dev.wandpad.client.protocol.MediaAction
 import dev.wandpad.client.ui.holdRepeat
 
+/** The order the six controls appear in, one row on phones and a grid on wide screens. */
+private val MEDIA_ORDER = listOf(
+    MediaControl.PREV,
+    MediaControl.PLAY_PAUSE,
+    MediaControl.NEXT,
+    MediaControl.VOLUME_DOWN,
+    MediaControl.MUTE,
+    MediaControl.VOLUME_UP,
+)
+
 /**
- * The Media screen: six OS media keys, nothing else.
+ * The compact Media strip on the Pad screen: round icon-only keys.
  *
  * A completed tap sends exactly one `media` Command. The volume steps send
  * immediately on press and then repeat while held after
@@ -53,58 +69,46 @@ import dev.wandpad.client.ui.holdRepeat
  * cannot send media right now. That set comes from `auth_ok`, which is the
  * stored Pairing intersected with the Host backend, so it covers both a Pairing
  * without media and a Host whose backend cannot inject media keys. The Host
- * would reject such a Command and close the Session, so the screen never sends
+ * would reject such a Command and close the Session, so the strip never sends
  * one.
  */
 @Composable
-fun MediaPanel(
+fun CompactMediaControls(
     state: MediaScreenState,
     onAction: (MediaAction) -> Unit,
     modifier: Modifier = Modifier,
+    columns: Int = MEDIA_ORDER.size,
 ) {
     val hold = remember { MediaHoldController() }
     Column(
-        modifier = modifier.padding(horizontal = 12.dp, vertical = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        modifier = modifier,
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
+        MEDIA_ORDER.chunked(columns).forEach { row ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                for (control in row) {
+                    MediaKey(control, state.available, hold, onAction)
+                }
+            }
+        }
         if (!state.available) {
             Text(
-                text = stringResource(R.string.media_not_granted),
+                text = stringResource(R.string.media_unavailable),
                 color = MaterialTheme.colorScheme.error,
-                style = MaterialTheme.typography.bodyMedium,
+                style = MaterialTheme.typography.labelSmall,
+                textAlign = TextAlign.Center,
             )
         }
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            MediaKey(MediaControl.PREV, state.available, hold, onAction, Modifier.weight(1f))
-            MediaKey(MediaControl.PLAY_PAUSE, state.available, hold, onAction, Modifier.weight(1f))
-            MediaKey(MediaControl.NEXT, state.available, hold, onAction, Modifier.weight(1f))
-        }
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            MediaKey(MediaControl.VOLUME_DOWN, state.available, hold, onAction, Modifier.weight(1f))
-            MediaKey(MediaControl.MUTE, state.available, hold, onAction, Modifier.weight(1f))
-            MediaKey(MediaControl.VOLUME_UP, state.available, hold, onAction, Modifier.weight(1f))
-        }
-        Text(
-            text = stringResource(R.string.media_volume_hint),
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        Text(
-            text = stringResource(R.string.media_keys_only),
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
     }
 }
 
 /**
- * The panel's one hold state, lifted out of the individual buttons.
+ * The strip's one hold state, lifted out of the individual buttons.
  *
  * Sharing it is what makes a second finger cancel the first control: the
  * controller only remembers one held control, and the replaced button's ticks
@@ -133,26 +137,24 @@ private fun MediaKey(
     enabled: Boolean,
     hold: MediaHoldController,
     onAction: (MediaAction) -> Unit,
-    modifier: Modifier = Modifier,
 ) {
     val view = LocalView.current
     val latestAction by rememberUpdatedState(onAction)
     val label = stringResource(control.labelRes)
-    val symbol = stringResource(control.symbolRes)
     val container = if (enabled) {
-        MaterialTheme.colorScheme.surfaceVariant
+        MaterialTheme.colorScheme.surfaceContainerHighest
     } else {
-        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f)
+        MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.4f)
     }
     val content = if (enabled) {
-        MaterialTheme.colorScheme.onSurfaceVariant
+        MaterialTheme.colorScheme.onSurface
     } else {
-        MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
+        MaterialTheme.colorScheme.onSurface.copy(alpha = 0.35f)
     }
     Box(
-        modifier = modifier
-            .heightIn(min = 84.dp)
-            .clip(RoundedCornerShape(14.dp))
+        modifier = Modifier
+            .size(44.dp)
+            .clip(CircleShape)
             .background(container)
             .clearAndSetSemantics {
                 role = Role.Button
@@ -195,28 +197,25 @@ private fun MediaKey(
                         )
                     },
                 )
-            }
-            .padding(horizontal = 6.dp, vertical = 10.dp),
+            },
         contentAlignment = Alignment.Center,
     ) {
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            Text(
-                text = symbol,
-                color = content,
-                fontSize = 24.sp,
-                maxLines = 1,
-            )
-            Text(
-                text = label,
-                color = content,
-                fontWeight = FontWeight.SemiBold,
-                fontSize = 12.sp,
-                maxLines = 1,
-                textAlign = TextAlign.Center,
-            )
-        }
+        Icon(
+            imageVector = control.icon,
+            contentDescription = null,
+            tint = content,
+            modifier = Modifier.size(22.dp),
+        )
     }
 }
+
+/** The Material icon that matches each transport or volume action. */
+private val MediaControl.icon: ImageVector
+    get() = when (this) {
+        MediaControl.PREV -> Icons.Filled.SkipPrevious
+        MediaControl.PLAY_PAUSE -> Icons.Filled.PlayArrow
+        MediaControl.NEXT -> Icons.Filled.SkipNext
+        MediaControl.VOLUME_DOWN -> Icons.Filled.VolumeDown
+        MediaControl.MUTE -> Icons.Filled.VolumeOff
+        MediaControl.VOLUME_UP -> Icons.Filled.VolumeUp
+    }

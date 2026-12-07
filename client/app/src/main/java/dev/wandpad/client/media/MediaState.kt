@@ -6,44 +6,37 @@ import dev.wandpad.client.protocol.Capability
 import dev.wandpad.client.protocol.MediaAction
 
 /**
- * The six controls on the Media screen, with the icon and label they show.
+ * The six controls on the Media strip, with the label they announce.
  *
  * Only the volume steps repeat while held; transport and mute send one action
  * when the tap completes, exactly like a physical media key.
  */
 enum class MediaControl(
     val action: MediaAction,
-    @StringRes val symbolRes: Int,
     @StringRes val labelRes: Int,
 ) {
     PLAY_PAUSE(
         MediaAction.PLAY_PAUSE,
-        R.string.media_symbol_play_pause,
         R.string.media_play_pause,
     ),
     PREV(
         MediaAction.PREV,
-        R.string.media_symbol_prev,
         R.string.media_prev,
     ),
     NEXT(
         MediaAction.NEXT,
-        R.string.media_symbol_next,
         R.string.media_next,
     ),
     VOLUME_DOWN(
         MediaAction.VOLUME_DOWN,
-        R.string.media_symbol_volume_down,
         R.string.media_volume_down,
     ),
     MUTE(
         MediaAction.MUTE,
-        R.string.media_symbol_mute,
         R.string.media_mute,
     ),
     VOLUME_UP(
         MediaAction.VOLUME_UP,
-        R.string.media_symbol_volume_up,
         R.string.media_volume_up,
     ),
     ;

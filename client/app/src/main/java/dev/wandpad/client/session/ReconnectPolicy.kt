@@ -19,48 +19,59 @@ enum class SessionEnd {
 }
 
 /**
- * Auto-connect backoff: 0.5 s, 1 s, 2 s, 4 s, then a 5 s ceiling.
+ * Bounded auto-connect: at most [maxAttempts] connection attempts in a row,
+ * with a 0.5 s, 1 s, 2 s, 4 s, then 5 s ceiling between them.
  *
- * A temporary Wi-Fi loss therefore produces a handful of spaced retries
- * instead of a tight loop. A Host that rejects the Pairing or a Session that
- * was taken over is not retried automatically; the user decides.
+ * A phone that opens the app to a Host that is off must not spin forever:
+ * three failed attempts are enough, then the Hosts screen waits for the user.
+ * A rejected Pairing or a Session that was taken over is not retried
+ * automatically at all; the user decides.
+ *
+ * The policy counts *failed* attempts. The first connection made by the
+ * service is attempt one, so [shouldRetry] answers for the failure of that
+ * attempt and [failures] reports how many have failed.
  */
 class ReconnectPolicy(
     private val baseMs: Long = 500L,
     private val maxMs: Long = 5_000L,
+    private val maxAttempts: Int = 3,
 ) {
-    private var attempt = 0
-
-    /** The delay before the next transient retry, then count it. */
-    fun nextDelay(): Long {
-        val shift = attempt.coerceAtMost(MAX_SHIFT)
-        val delay = (baseMs shl shift).coerceAtMost(maxMs)
-        attempt = (attempt + 1).coerceAtMost(MAX_SHIFT)
-        return delay
-    }
-
-    /** A live Session resets the schedule for the next loss. */
-    fun onConnected() {
-        attempt = 0
-    }
+    private var failures = 0
 
     /**
      * Whether this end should reconnect on its own.
      *
-     * Eviction is deliberately suppressed: retrying while the other Client
-     * owns the Host would be a takeover race, and the user can press
-     * Reconnect if they still want it.
+     * A [SessionEnd.TRANSIENT] failure consumes one attempt; anything else
+     * resets the budget because the next attempt will be user-initiated.
      */
     fun shouldRetry(end: SessionEnd): Boolean = when (end) {
-        SessionEnd.TRANSIENT -> true
+        SessionEnd.TRANSIENT -> {
+            failures += 1
+            failures < maxAttempts
+        }
+
         SessionEnd.REJECTED, SessionEnd.EVICTED, SessionEnd.BUSY, SessionEnd.USER -> {
-            attempt = 0
+            failures = 0
             false
         }
     }
 
-    /** The number of transient failures already scheduled. */
-    fun failures(): Int = attempt
+    /** The delay before the next transient retry, based on failed attempts. */
+    fun nextDelay(): Long {
+        val shift = (failures - 1).coerceIn(0, MAX_SHIFT)
+        return (baseMs shl shift).coerceAtMost(maxMs)
+    }
+
+    /** A live Session, a manual connect or a fresh app start resets the budget. */
+    fun onConnected() {
+        failures = 0
+    }
+
+    /** The number of consecutive failed attempts in the current budget. */
+    fun failures(): Int = failures
+
+    /** True after [maxAttempts] consecutive failures; no auto-retry remains. */
+    fun exhausted(): Boolean = failures >= maxAttempts
 
     private companion object {
         const val MAX_SHIFT = 10

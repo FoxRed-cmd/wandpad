@@ -19,7 +19,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -32,7 +31,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.wandpad.client.R
-import dev.wandpad.client.ui.holdRepeat
 
 /**
  * The in-app keyboard panel.
@@ -260,45 +258,6 @@ private fun KeyRow(keys: List<KeyboardKey>, controller: KeyboardController) {
         for (key in keys) {
             KeyCap(key, controller, Modifier.weight(1f))
         }
-    }
-}
-
-@Composable
-private fun KeyCap(
-    key: KeyboardKey,
-    controller: KeyboardController,
-    modifier: Modifier = Modifier,
-) {
-    val latest = rememberUpdatedState(key)
-    Box(
-        modifier = modifier
-            .height(42.dp)
-            .clip(RoundedCornerShape(7.dp))
-            .background(MaterialTheme.colorScheme.surfaceVariant)
-            .pointerInput(key.code, key.repeatable) {
-                detectTapGestures(
-                    onPress = {
-                        val current = latest.value
-                        holdRepeat(
-                            initialDelayMs = KeyboardRepeat.INITIAL_DELAY_MS,
-                            intervalMs = KeyboardRepeat.INTERVAL_MS,
-                            repeat = current.repeatable,
-                            onPress = { controller.press(current) },
-                            onRepeat = { controller.repeat(current) },
-                            onRelease = { controller.release(current.code) },
-                        )
-                    },
-                )
-            },
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            text = key.label,
-            fontSize = 12.sp,
-            maxLines = 1,
-            textAlign = TextAlign.Center,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
     }
 }
 

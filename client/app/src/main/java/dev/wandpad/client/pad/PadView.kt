@@ -131,7 +131,7 @@ class PadView @JvmOverloads constructor(
 
     /**
      * Map the real system-back insets to Pad-local dead strips. The Pad sits
-     * 12 dp inside the window, so only the overlap with the system strip is
+     * 8 dp inside the window, so only the overlap with the system strip is
      * dead; before API 30 (or when the inset is unreported) both sides use
      * the 24 dp fallback.
      */

@@ -5,25 +5,52 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** The 0.5–5 s auto-connect schedule and what must not be retried. */
+/** The bounded auto-connect schedule and what must not be retried. */
 class ReconnectPolicyTest {
     @Test
-    fun transientLossBacksOffToFiveSecondsAndStaysThere() {
+    fun aTransientLossIsRetriedTwiceAndThenStops() {
         val policy = ReconnectPolicy()
 
-        assertEquals(
-            listOf(500L, 1_000L, 2_000L, 4_000L, 5_000L, 5_000L),
-            List(6) { policy.nextDelay() },
+        assertTrue(
+            "the first failed attempt may be retried",
+            policy.shouldRetry(SessionEnd.TRANSIENT),
         )
+        assertEquals(500L, policy.nextDelay())
+        assertTrue(
+            "the second failed attempt may be retried",
+            policy.shouldRetry(SessionEnd.TRANSIENT),
+        )
+        assertEquals(1_000L, policy.nextDelay())
+        assertFalse(
+            "three automatic attempts are enough; the user decides after that",
+            policy.shouldRetry(SessionEnd.TRANSIENT),
+        )
+        assertEquals(3, policy.failures())
+        assertTrue(policy.exhausted())
+    }
+
+    @Test
+    fun backoffGrowsToFiveSecondsWhenMoreAttemptsAreAllowed() {
+        val policy = ReconnectPolicy(maxAttempts = 6)
+        val delays = mutableListOf<Long>()
+
+        while (policy.shouldRetry(SessionEnd.TRANSIENT)) {
+            delays += policy.nextDelay()
+        }
+
+        assertEquals(listOf(500L, 1_000L, 2_000L, 4_000L, 5_000L), delays)
     }
 
     @Test
     fun aLiveSessionResetsTheSchedule() {
         val policy = ReconnectPolicy()
-        repeat(4) { policy.nextDelay() }
+        policy.shouldRetry(SessionEnd.TRANSIENT)
+        policy.nextDelay()
 
         policy.onConnected()
 
+        assertFalse(policy.exhausted())
+        assertTrue(policy.shouldRetry(SessionEnd.TRANSIENT))
         assertEquals(500L, policy.nextDelay())
     }
 
@@ -35,6 +62,7 @@ class ReconnectPolicyTest {
     @Test
     fun evictionSuppressesAutomaticRetries() {
         val policy = ReconnectPolicy()
+        policy.shouldRetry(SessionEnd.TRANSIENT)
         policy.nextDelay()
 
         assertFalse(
