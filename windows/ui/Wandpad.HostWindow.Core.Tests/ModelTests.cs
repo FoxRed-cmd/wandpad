@@ -176,6 +176,16 @@ public sealed class HostPipeNameTests
     [Fact]
     public void The_pipe_name_is_the_core_prefix_plus_the_user()
     {
-        Assert.StartsWith($"{HostPipeName.Prefix}-", HostPipeName.ForCurrentUser());
+        Assert.Equal(
+            $"{HostPipeName.Prefix}-kirill_blinov",
+            HostPipeName.Build("Kirill.Blinov", null));
+    }
+
+    [Fact]
+    public void The_test_override_replaces_the_whole_pipe_name()
+    {
+        Assert.Equal(
+            "wandpad-test-channel",
+            HostPipeName.Build("Kirill.Blinov", "wandpad-test-channel"));
     }
 }

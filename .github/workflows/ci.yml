@@ -37,6 +37,29 @@ jobs:
       - name: Test
         run: cargo test --workspace
 
+  window:
+    name: Windows Host window
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v5
+
+      - name: Set up .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      # The WinUI app project stays outside the Rust workspace: `cargo build`
+      # and `cargo test` on Windows must never need a UI toolkit.
+      - name: Build the Host window with warnings as errors
+        run: dotnet build windows/ui/Wandpad.HostWindow/Wandpad.HostWindow.csproj -warnaserror
+
+      # UI-free: these tests replay the shared IPC fixtures through the bridge
+      # and view models and instantiate no XAML.
+      - name: Run the Host window view-model tests
+        run: dotnet test windows/ui/Wandpad.HostWindow.Core.Tests/Wandpad.HostWindow.Core.Tests.csproj -warnaserror
+
   client:
     name: Client
     runs-on: ubuntu-latest

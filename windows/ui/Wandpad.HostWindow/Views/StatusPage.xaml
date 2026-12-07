@@ -7,26 +7,35 @@
     xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
     mc:Ignorable="d">
 
-    <!-- Static Status-shaped content for the delivery spike (#24). Ticket #27
-         binds these rows to the Host channel; the layout is already the shape
-         the live page will keep. -->
+    <!-- A projection of the core's state. Every value here is driven by the
+         bridge; the page owns no data. -->
     <ScrollViewer HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
-        <StackPanel MaxWidth="880" Padding="32,24,32,32" Spacing="24">
+        <StackPanel MaxWidth="880" Padding="32,24,32,32" Spacing="20">
 
             <StackPanel Spacing="6">
                 <Border Width="44" Height="4" CornerRadius="2"
                         HorizontalAlignment="Left"
                         Background="{ThemeResource AccentFillColorDefaultBrush}" />
-                <TextBlock Text="Status" Style="{StaticResource TitleTextBlockStyle}" />
-                <TextBlock Style="{StaticResource BodyTextBlockStyle}"
+                <TextBlock x:Uid="StatusTitle" Style="{StaticResource TitleTextBlockStyle}" />
+                <TextBlock x:Uid="StatusSubtitle"
+                           Style="{StaticResource BodyTextBlockStyle}"
                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                           TextWrapping="Wrap"
-                           Text="Everything the person at the Host needs to tell whether Wandpad is healthy." />
+                           TextWrapping="Wrap" />
             </StackPanel>
 
-            <InfoBar IsOpen="True" IsClosable="False" Severity="Informational"
-                     Title="Static preview"
-                     Message="These values are placeholders. The live Host channel and view models arrive in ticket #27." />
+            <InfoBar x:Name="ConnectionBar" IsOpen="False" IsClosable="False"
+                     Severity="Error">
+                <InfoBar.ActionButton>
+                    <Button x:Name="CloseWindowButton" Click="CloseWindow_Click"
+                            Visibility="Collapsed" />
+                </InfoBar.ActionButton>
+            </InfoBar>
+
+            <InfoBar x:Uid="FullTextBar" x:Name="FullTextBar" IsOpen="False"
+                     IsClosable="False" Severity="Warning" />
+
+            <InfoBar x:Uid="ConfigWarningBar" x:Name="ConfigWarningBar" IsOpen="False"
+                     IsClosable="False" Severity="Warning" />
 
             <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
                     BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
@@ -38,12 +47,12 @@
                             <ColumnDefinition Width="180" />
                             <ColumnDefinition Width="*" />
                         </Grid.ColumnDefinitions>
-                        <TextBlock Text="Listener"
+                        <TextBlock x:Uid="StatusListenerLabel"
                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                         <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
-                            <Ellipse Width="8" Height="8" VerticalAlignment="Center"
-                                     Fill="{ThemeResource SystemFillColorSuccessBrush}" />
-                            <TextBlock Text="Listening on port 17321" />
+                            <Ellipse x:Name="ListenerDot" Width="8" Height="8"
+                                     VerticalAlignment="Center" />
+                            <TextBlock x:Name="ListenerText" TextWrapping="Wrap" />
                         </StackPanel>
                     </Grid>
 
@@ -54,21 +63,22 @@
                             <ColumnDefinition Width="180" />
                             <ColumnDefinition Width="*" />
                         </Grid.ColumnDefinitions>
-                        <TextBlock Text="Host fingerprint"
+                        <TextBlock x:Uid="StatusFingerprintLabel"
                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                    VerticalAlignment="Top" />
                         <StackPanel Grid.Column="1" Spacing="8">
-                            <TextBlock x:Name="FingerprintText"
-                                       FontFamily="Consolas"
-                                       TextWrapping="Wrap"
-                                       IsTextSelectionEnabled="True" />
+                            <TextBox x:Name="FingerprintBox"
+                                     IsReadOnly="True"
+                                     AcceptsReturn="False"
+                                     FontFamily="Consolas"
+                                     TextWrapping="Wrap" />
                             <StackPanel Orientation="Horizontal" Spacing="12">
-                                <Button Content="Copy fingerprint"
+                                <Button x:Uid="FingerprintCopy"
+                                        x:Name="CopyFingerprintButton"
                                         Style="{StaticResource AccentButtonStyle}"
-                                        Click="CopyFingerprint_Click"
-                                        AutomationProperties.Name="Copy Host fingerprint" />
-                                <TextBlock x:Name="CopyStatusText"
-                                           Text="Copied"
+                                        Click="CopyFingerprint_Click" />
+                                <TextBlock x:Uid="FingerprintCopied"
+                                           x:Name="CopyStatusText"
                                            VerticalAlignment="Center"
                                            Visibility="Collapsed"
                                            Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
@@ -83,9 +93,15 @@
                             <ColumnDefinition Width="180" />
                             <ColumnDefinition Width="*" />
                         </Grid.ColumnDefinitions>
-                        <TextBlock Text="Current Session"
+                        <TextBlock x:Uid="StatusSessionLabel"
                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                        <TextBlock Grid.Column="1" Text="No active Session" />
+                        <StackPanel Grid.Column="1" Spacing="4">
+                            <TextBlock x:Name="SessionSummaryText" TextWrapping="Wrap" />
+                            <TextBlock x:Name="ActiveClientText"
+                                       Style="{StaticResource CaptionTextBlockStyle}"
+                                       Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                       Visibility="Collapsed" />
+                        </StackPanel>
                     </Grid>
 
                     <Rectangle Height="1" Fill="{ThemeResource DividerStrokeColorDefaultBrush}" />
@@ -95,17 +111,17 @@
                             <ColumnDefinition Width="180" />
                             <ColumnDefinition Width="*" />
                         </Grid.ColumnDefinitions>
-                        <TextBlock Text="Full-text input"
+                        <TextBlock x:Uid="StatusFullTextLabel"
                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                        <TextBlock Grid.Column="1" Text="Available" />
+                        <TextBlock x:Name="FullTextValueText" TextWrapping="Wrap" />
                     </Grid>
 
                 </StackPanel>
             </Border>
 
-            <TextBlock Style="{StaticResource CaptionTextBlockStyle}"
-                       Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                       Text="Wandpad Host window · WinUI 3 delivery spike (#24)" />
+            <TextBlock x:Uid="StatusFooter"
+                       Style="{StaticResource CaptionTextBlockStyle}"
+                       Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
         </StackPanel>
     </ScrollViewer>
 </Page>

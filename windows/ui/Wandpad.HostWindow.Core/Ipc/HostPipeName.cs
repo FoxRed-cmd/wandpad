@@ -15,15 +15,16 @@ public static class HostPipeName
     public const string OverrideVariable = "WANDPAD_INSTANCE_NAME";
 
     /// <summary>The pipe the current OS user's Host core listens on.</summary>
-    public static string ForCurrentUser()
-    {
-        var overrideName = Environment.GetEnvironmentVariable(OverrideVariable);
-        if (!string.IsNullOrEmpty(overrideName))
-        {
-            return overrideName;
-        }
-        return $"{Prefix}-{SanitizeUser(Environment.GetEnvironmentVariable("USERNAME"))}";
-    }
+    public static string ForCurrentUser() =>
+        Build(
+            Environment.GetEnvironmentVariable("USERNAME"),
+            Environment.GetEnvironmentVariable(OverrideVariable));
+
+    /// <summary>The pure rule, so it can be tested without touching the environment.</summary>
+    public static string Build(string? userName, string? overrideName) =>
+        string.IsNullOrEmpty(overrideName)
+            ? $"{Prefix}-{SanitizeUser(userName)}"
+            : overrideName;
 
     /// <summary>
     /// ASCII letters and digits lowercased, every other Unicode scalar replaced

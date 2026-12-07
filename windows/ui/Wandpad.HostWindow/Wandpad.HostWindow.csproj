@@ -43,6 +43,15 @@
     <Manifest Include="$(ApplicationManifest)" />
   </ItemGroup>
 
+  <!-- Every user-visible string lives in the resource table (ADR-0007). The
+       SDK's default PRI glob picks up Strings\en-US\Resources.resw; adding it
+       explicitly would be a duplicate item. -->
+
+  <ItemGroup>
+    <!-- The UI-free core: IPC models, bridge, view models and code mapping. -->
+    <ProjectReference Include="..\Wandpad.HostWindow.Core\Wandpad.HostWindow.Core.csproj" />
+  </ItemGroup>
+
   <ItemGroup>
     <!-- Modular Windows App SDK references: WinUI plus the self-contained
          runtime payload. Avoids the metapackage's AI/ML/Search/Widgets

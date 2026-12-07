@@ -1,31 +1,181 @@
+using System.ComponentModel;
+using Microsoft.UI;
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
+using Wandpad.HostWindow.Core.ViewModels;
 using Windows.ApplicationModel.DataTransfer;
 
 namespace Wandpad.HostWindow.Views;
 
 /// <summary>
-/// Static Status-shaped page. The values are placeholders until the Host
-/// channel lands in #27; the copy action is real so the accent-coloured control
-/// is exercised by the delivery spike.
+/// The live Status page. It reads the shared <see cref="StatusViewModel"/> and
+/// re-renders on every change; it never invents a value.
 /// </summary>
 public sealed partial class StatusPage : Page
 {
-    private const string PlaceholderFingerprint =
-        "00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:" +
-        "00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF";
+    private static readonly TimeSpan CopiedMessageDuration = TimeSpan.FromSeconds(2);
+
+    private readonly StatusViewModel _status = ((App)Application.Current).Status;
+    private DispatcherQueueTimer? _copiedTimer;
 
     public StatusPage()
     {
         InitializeComponent();
-        FingerprintText.Text = PlaceholderFingerprint;
+        Loaded += OnLoaded;
+        Unloaded += OnUnloaded;
+    }
+
+    private void OnLoaded(object sender, RoutedEventArgs e)
+    {
+        _status.PropertyChanged += OnStatusChanged;
+        Render();
+    }
+
+    private void OnUnloaded(object sender, RoutedEventArgs e)
+    {
+        _status.PropertyChanged -= OnStatusChanged;
+        _copiedTimer?.Stop();
+    }
+
+    private void OnStatusChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (DispatcherQueue.HasThreadAccess)
+        {
+            Render();
+        }
+        else
+        {
+            DispatcherQueue.TryEnqueue(Render);
+        }
+    }
+
+    private void Render()
+    {
+        RenderConnection();
+        RenderListener();
+        RenderFingerprint();
+        RenderSession();
+        RenderFullText();
+        RenderConfigWarning();
+    }
+
+    private void RenderConnection()
+    {
+        if (!_status.IsConnectionProblem)
+        {
+            ConnectionBar.IsOpen = false;
+            return;
+        }
+
+        ConnectionBar.Title = ResourceText.Get(
+            ResourceKeys.ConnectionTitle(_status.ConnectionCode));
+        ConnectionBar.Message = ResourceKeys.ConnectionMessage(_status.ConnectionCode)
+            is { } messageKey
+            ? ResourceText.Get(messageKey)
+            : _status.ConnectionMessage ?? ResourceText.Get("ConnectionProtocolTitle");
+        ConnectionBar.IsOpen = true;
+
+        CloseWindowButton.Content = ResourceText.Get("ConnectionClose");
+        CloseWindowButton.Visibility = _status.OffersClose
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+    }
+
+    private void RenderListener()
+    {
+        ListenerText.Text = _status.IsListening
+            ? ResourceText.Format("StatusListenerListening", _status.Port)
+            : ResourceText.Get("StatusListenerStopped");
+        ListenerDot.Fill = ThemeBrush(
+            _status.IsListening ? "SystemFillColorSuccessBrush" : "SystemFillColorCriticalBrush");
+    }
+
+    private void RenderFingerprint()
+    {
+        FingerprintBox.Text = _status.HasFingerprint
+            ? _status.Fingerprint
+            : ResourceText.Get("StatusFingerprintUnavailable");
+        CopyFingerprintButton.IsEnabled = _status.HasFingerprint;
+    }
+
+    private void RenderSession()
+    {
+        SessionSummaryText.Text = _status.SessionSummary;
+        ActiveClientText.Text = _status.HasActiveClient
+            ? ResourceText.Format("StatusActiveClient", _status.ActiveClient)
+            : string.Empty;
+        ActiveClientText.Visibility = _status.HasActiveClient
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+    }
+
+    private void RenderFullText()
+    {
+        FullTextValueText.Text = ResourceKeys.TextState(_status.TextStateCode) is { } stateKey
+            ? ResourceText.Get(stateKey)
+            : _status.TextLabel;
+
+        var notice = _status.TextNotice;
+        FullTextBar.Message = notice is null
+            ? FullTextValueText.Text
+            : ResourceText.GetOr(ResourceKeys.Notice(notice.Code), notice.Message);
+        FullTextBar.Severity = _status.TextFull
+            ? InfoBarSeverity.Informational
+            : InfoBarSeverity.Warning;
+        // #31 adds the Restore/Grant action once the contract exposes the
+        // command. Until then the bar only explains the limitation; a button
+        // with nothing behind it would lie.
+        //
+        // When the Host is gone, the stale limitation is hidden so the only
+        // message is the connection state.
+        FullTextBar.IsOpen = _status.IsConnected && _status.ShowFullTextNotice;
+    }
+
+    private void RenderConfigWarning()
+    {
+        if (_status.ConfigWarning is not { } warning)
+        {
+            ConfigWarningBar.IsOpen = false;
+            return;
+        }
+
+        ConfigWarningBar.Message = ResourceText.GetOr(
+            ResourceKeys.Notice(warning.Code),
+            warning.Message);
+        ConfigWarningBar.IsOpen = _status.IsConnected;
     }
 
     private void CopyFingerprint_Click(object sender, RoutedEventArgs e)
     {
+        if (_status.Fingerprint is not { Length: > 0 } fingerprint)
+        {
+            return;
+        }
+
         var package = new DataPackage();
-        package.SetText(PlaceholderFingerprint);
+        package.SetText(fingerprint);
         Clipboard.SetContent(package);
+
         CopyStatusText.Visibility = Visibility.Visible;
+        _copiedTimer ??= DispatcherQueue.CreateTimer();
+        _copiedTimer.Interval = CopiedMessageDuration;
+        _copiedTimer.IsRepeating = false;
+        _copiedTimer.Tick -= HideCopiedMessage;
+        _copiedTimer.Tick += HideCopiedMessage;
+        _copiedTimer.Stop();
+        _copiedTimer.Start();
     }
+
+    private void HideCopiedMessage(DispatcherQueueTimer sender, object args) =>
+        CopyStatusText.Visibility = Visibility.Collapsed;
+
+    private void CloseWindow_Click(object sender, RoutedEventArgs e) =>
+        ((App)Application.Current).MainWindow?.Close();
+
+    private static Brush ThemeBrush(string key) =>
+        Application.Current.Resources.TryGetValue(key, out var value) && value is Brush brush
+            ? brush
+            : new SolidColorBrush(Colors.Gray);
 }
