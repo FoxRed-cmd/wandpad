@@ -170,6 +170,52 @@ pub struct PairingInfo {
     pub capabilities: Vec<Capability>,
 }
 
+/// A stable code for why the Host ended a pending request.
+///
+/// The window translates these codes; the sentence sent to the phone is the
+/// English fallback. They are part of the local-channel contract.
+pub mod reason {
+    /// A new offer replaced the request.
+    pub const SUPERSEDED: &str = "superseded";
+    /// The Host cancelled the offer.
+    pub const CANCELLED: &str = "cancelled";
+    /// The 120-second offer expired.
+    pub const EXPIRED: &str = "expired";
+    /// The pairing store could not be written.
+    pub const STORE_FAILED: &str = "store_failed";
+    /// The person at the Host pressed Deny.
+    pub const DENIED_BY_USER: &str = "denied_by_user";
+    /// The request was approved.
+    pub const APPROVED: &str = "approved";
+    /// The Client disconnected before a decision.
+    pub const CLIENT_LEFT: &str = "client_left";
+    /// A caller supplied free-form text rather than a known code.
+    pub const DENIED: &str = "denied";
+}
+
+/// The canonical code and English sentence for a known reason code.
+pub fn known_reason(code: &str) -> Option<(&'static str, &'static str)> {
+    match code {
+        reason::SUPERSEDED => Some((reason::SUPERSEDED, "the Host started a new pairing offer")),
+        reason::CANCELLED => Some((reason::CANCELLED, "the Host cancelled the pairing request")),
+        reason::EXPIRED => Some((reason::EXPIRED, "the pairing offer expired")),
+        reason::STORE_FAILED => {
+            Some((reason::STORE_FAILED, "the Host could not store the pairing"))
+        }
+        reason::DENIED_BY_USER => Some((
+            reason::DENIED_BY_USER,
+            "the Host denied the pairing request",
+        )),
+        reason::CLIENT_LEFT => Some((reason::CLIENT_LEFT, "the Client disconnected")),
+        _ => None,
+    }
+}
+
+/// The English sentence a Client shows for a known reason code.
+pub fn reason_sentence(code: &str) -> Option<&'static str> {
+    known_reason(code).map(|(_, sentence)| sentence)
+}
+
 /// A pairing state change a subscriber may push without polling.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PairingEvent {
@@ -182,6 +228,8 @@ pub enum PairingEvent {
         id: String,
         client_name: String,
         approved: bool,
+        /// A stable code such as `denied_by_user` or `expired`.
+        reason_code: String,
         reason: Option<String>,
     },
     /// The saved Pairing list or its capabilities changed.
@@ -371,6 +419,7 @@ impl PairingManager {
                 id,
                 client_name,
                 approved: false,
+                reason_code: reason::SUPERSEDED.to_owned(),
                 reason: Some("the Host started a new pairing offer".to_owned()),
             });
         }
@@ -412,6 +461,7 @@ impl PairingManager {
                 id,
                 client_name,
                 approved: false,
+                reason_code: reason::CANCELLED.to_owned(),
                 reason: Some("the Host cancelled the pairing request".to_owned()),
             });
         }
@@ -446,6 +496,10 @@ impl PairingManager {
             state.offer_attempts += 1;
             if state.offer_attempts >= MAX_OFFER_ATTEMPTS {
                 state.offer = None;
+                drop(state);
+                // The window must see the offer disappear immediately; waiting
+                // for the original 120-second deadline would show a dead code.
+                self.publish(PairingEvent::OfferChanged);
                 return PairSubmission::Rejected(
                     "too many incorrect codes; the offer expired".to_owned(),
                 );
@@ -494,12 +548,14 @@ impl PairingManager {
         let mut state = self.lock();
         self.prune_locked(&mut state, now);
         let Some(pending) = state.pending.as_ref() else {
-            return Err(PairingError::new(
+            return Err(PairingError::with_code(
+                PairingErrorCode::NotWaiting,
                 "the pairing request is no longer waiting",
             ));
         };
         if pending.id != pending_id {
-            return Err(PairingError::new(
+            return Err(PairingError::with_code(
+                PairingErrorCode::NotWaiting,
                 "the pairing request is no longer waiting",
             ));
         }
@@ -516,10 +572,14 @@ impl PairingManager {
                 id: pending_id.to_owned(),
                 client_name,
                 approved: false,
+                reason_code: reason::EXPIRED.to_owned(),
                 reason: Some("the pairing offer expired".to_owned()),
             });
             self.publish(PairingEvent::OfferChanged);
-            return Err(PairingError::new("the pairing offer expired"));
+            return Err(PairingError::with_code(
+                PairingErrorCode::OfferExpired,
+                "the pairing offer expired",
+            ));
         }
 
         let secret = random_hex(SECRET_BYTES);
@@ -544,10 +604,14 @@ impl PairingManager {
                 id: pending_id.to_owned(),
                 client_name,
                 approved: false,
+                reason_code: reason::STORE_FAILED.to_owned(),
                 reason: Some("the Host could not store the pairing".to_owned()),
             });
             self.publish(PairingEvent::OfferChanged);
-            return Err(error);
+            return Err(PairingError::with_code(
+                PairingErrorCode::StoreFailed,
+                error.message(),
+            ));
         }
 
         let result = PairResult {
@@ -570,6 +634,7 @@ impl PairingManager {
             id: pending_id.to_owned(),
             client_name,
             approved: true,
+            reason_code: reason::APPROVED.to_owned(),
             reason: None,
         });
         self.publish(PairingEvent::OfferChanged);
@@ -579,6 +644,11 @@ impl PairingManager {
 
     /// Deny a request; nothing is stored and the offer is consumed.
     pub fn deny(&self, pending_id: &str, reason: &str) -> bool {
+        self.deny_coded(pending_id, reason::DENIED_BY_USER, reason)
+    }
+
+    /// Deny a request with a stable reason code for the window and the phone.
+    pub fn deny_coded(&self, pending_id: &str, reason_code: &str, reason: &str) -> bool {
         let mut state = self.lock();
         let Some(pending) = state.pending.take() else {
             return false;
@@ -590,7 +660,7 @@ impl PairingManager {
         let client_name = pending.client_name.clone();
         let reason = reason.trim();
         let reason = if reason.is_empty() {
-            "the Host denied the pairing request"
+            reason_sentence(reason_code).unwrap_or("the Host denied the pairing request")
         } else {
             reason
         };
@@ -605,6 +675,7 @@ impl PairingManager {
             id: pending_id.to_owned(),
             client_name,
             approved: false,
+            reason_code: reason_code.to_owned(),
             reason: Some(reason.to_owned()),
         });
         self.publish(PairingEvent::OfferChanged);
@@ -612,7 +683,7 @@ impl PairingManager {
     }
 
     /// Expire a waiting request without storing anything.
-    pub fn expire_pending(&self, pending_id: &str, reason: &str) {
+    pub fn expire_pending(&self, pending_id: &str, reason_code: &str, reason: &str) {
         let mut state = self.lock();
         let Some(pending) = state.pending.take() else {
             return;
@@ -633,6 +704,7 @@ impl PairingManager {
             id: pending_id.to_owned(),
             client_name,
             approved: false,
+            reason_code: reason_code.to_owned(),
             reason: Some(reason.to_owned()),
         });
         self.publish(PairingEvent::OfferChanged);
@@ -662,6 +734,7 @@ impl PairingManager {
             id: pending_id.to_owned(),
             client_name,
             approved: false,
+            reason_code: reason::CLIENT_LEFT.to_owned(),
             reason: Some("the Client disconnected".to_owned()),
         });
     }
@@ -837,6 +910,7 @@ impl PairingManager {
                 id,
                 client_name,
                 approved: false,
+                reason_code: reason::EXPIRED.to_owned(),
                 reason: Some("the pairing offer expired".to_owned()),
             });
         }
@@ -1008,17 +1082,56 @@ pub fn discover_lan_address() -> String {
     discovered.unwrap_or_else(|| "127.0.0.1".to_owned())
 }
 
+/// A stable machine-readable category for a pairing failure.
+///
+/// The local channel maps these to its own codes so the window can render its
+/// own wording; [`PairingError::message`] is always the English fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairingErrorCode {
+    /// The 120-second offer expired before the decision.
+    OfferExpired,
+    /// The request is no longer waiting: stale, already decided or withdrawn.
+    NotWaiting,
+    /// The pairing store could not be written.
+    StoreFailed,
+    /// Any other pairing failure, such as a malformed store at startup.
+    Other,
+}
+
+impl PairingErrorCode {
+    /// The stable string code used by the local channel.
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::OfferExpired => "pairing_offer_expired",
+            Self::NotWaiting => "pairing_not_waiting",
+            Self::StoreFailed => "pairing_store_failed",
+            Self::Other => "pairing_failed",
+        }
+    }
+}
+
 /// A pairing problem; the message is safe to show to the user.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PairingError {
+    code: PairingErrorCode,
     message: String,
 }
 
 impl PairingError {
     fn new(message: impl Into<String>) -> Self {
+        Self::with_code(PairingErrorCode::Other, message)
+    }
+
+    fn with_code(code: PairingErrorCode, message: impl Into<String>) -> Self {
         Self {
+            code,
             message: message.into(),
         }
+    }
+
+    /// The stable category for this failure.
+    pub fn code(&self) -> PairingErrorCode {
+        self.code
     }
 
     /// The human-readable reason.
@@ -1492,6 +1605,57 @@ mod tests {
             manager.submit_pair(&offer.code, "Pixel", remote(), now),
             PairSubmission::Pending { .. }
         ));
+    }
+
+    #[test]
+    fn a_denial_carries_a_stable_reason_code_and_the_phone_sentence() {
+        let manager = manager();
+        let now = Instant::now();
+        let offer = manager.start_pairing(now);
+        let PairSubmission::Pending { id, .. } =
+            manager.submit_pair(&offer.code, "Pixel", remote(), now)
+        else {
+            panic!("pending");
+        };
+        let mut events = manager.subscribe_changes();
+
+        assert!(manager.deny_coded(&id, reason::DENIED_BY_USER, ""));
+
+        let decided = std::iter::from_fn(|| events.try_recv().ok())
+            .find_map(|event| match event {
+                PairingEvent::PendingDecided {
+                    reason_code,
+                    reason,
+                    ..
+                } => Some((reason_code, reason)),
+                _ => None,
+            })
+            .expect("a decision is published");
+        assert_eq!(decided.0, reason::DENIED_BY_USER);
+        assert_eq!(
+            decided.1.as_deref(),
+            Some("the Host denied the pairing request")
+        );
+    }
+
+    #[test]
+    fn every_known_reason_code_maps_to_its_existing_sentence() {
+        assert_eq!(
+            known_reason(reason::EXPIRED),
+            Some((reason::EXPIRED, "the pairing offer expired"))
+        );
+        assert_eq!(
+            known_reason(reason::CANCELLED),
+            Some((reason::CANCELLED, "the Host cancelled the pairing request"))
+        );
+        assert_eq!(
+            known_reason(reason::DENIED_BY_USER),
+            Some((
+                reason::DENIED_BY_USER,
+                "the Host denied the pairing request"
+            ))
+        );
+        assert!(known_reason("future_reason").is_none());
     }
 
     #[cfg(unix)]

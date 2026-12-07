@@ -164,6 +164,7 @@ fn the_snapshot_fixture_has_every_displayed_section() {
         "version",
         "listener",
         "fingerprint",
+        "advertisement",
         "session",
         "text",
         "pairings",

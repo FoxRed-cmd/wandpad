@@ -1172,12 +1172,16 @@ async fn await_pairing_decision(
         tokio::select! {
             decision = pairing.wait_for_decision(pending_id) => return Some(decision),
             _ = sleep_until(tokio::time::Instant::from_std(expires_at)) => {
-                pairing.expire_pending(pending_id, "the pairing offer expired");
+                pairing.expire_pending(pending_id, crate::pairing::reason::EXPIRED, "the pairing offer expired");
                 return Some(PairDecision::Denied("the pairing offer expired".to_owned()));
             }
             signal = disconnect.recv() => {
                 if signal.is_ok() {
-                    pairing.expire_pending(pending_id, "the Host cancelled the pairing request");
+                    pairing.expire_pending(
+                        pending_id,
+                        crate::pairing::reason::CANCELLED,
+                        "the Host cancelled the pairing request",
+                    );
                     return Some(PairDecision::Denied(
                         "the Host cancelled the pairing request".to_owned(),
                     ));
