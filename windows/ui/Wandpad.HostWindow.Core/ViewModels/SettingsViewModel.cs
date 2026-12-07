@@ -61,23 +61,23 @@ public sealed class SettingsViewModel : INotifyPropertyChanged, IHostMessageSink
 
     public ConfigView? Accepted => _accepted;
 
-    public int DisplayedPort => PendingInt("port") ?? _accepted?.Port ?? 0;
+    public int DisplayedPort => PendingInt(ConfigFields.Port) ?? _accepted?.Port ?? 0;
 
     public double DisplayedSensitivity =>
-        _sensitivityDraft ?? PendingDouble("sensitivity") ?? _accepted?.Sensitivity ?? 0;
+        _sensitivityDraft ?? PendingDouble(ConfigFields.Sensitivity) ?? _accepted?.Sensitivity ?? 0;
 
     public string DisplayedHostLayout =>
-        PendingString("host_layout") ?? _accepted?.HostLayout ?? string.Empty;
+        PendingString(ConfigFields.HostLayout) ?? _accepted?.HostLayout ?? string.Empty;
 
     /// <summary>
     /// The switch reads the autostart section, not the ack: a failed login
     /// entry reverts there before the window's own <c>set</c> reply may arrive.
     /// </summary>
     public bool DisplayedAutostart =>
-        PendingBool("autostart") ?? _autostart?.Enabled ?? _accepted?.Autostart ?? false;
+        PendingBool(ConfigFields.Autostart) ?? _autostart?.Enabled ?? _accepted?.Autostart ?? false;
 
     public bool DisplayedStartMinimized =>
-        PendingBool("start_minimized") ?? _accepted?.StartMinimized ?? false;
+        PendingBool(ConfigFields.StartMinimized) ?? _accepted?.StartMinimized ?? false;
 
     /// <summary>The port the listener is using right now.</summary>
     public int LivePort => _listener?.Port ?? _accepted?.Port ?? 0;
@@ -208,24 +208,24 @@ public sealed class SettingsViewModel : INotifyPropertyChanged, IHostMessageSink
     public void SetPortOptimistic(int port)
     {
         using var document = JsonDocument.Parse(port.ToString(System.Globalization.CultureInfo.InvariantCulture));
-        SetOptimistic("port", document.RootElement.Clone());
+        SetOptimistic(ConfigFields.Port, document.RootElement.Clone());
     }
 
     public void SetSensitivityOptimistic(double sensitivity)
     {
         using var document = JsonDocument.Parse(
             sensitivity.ToString("R", System.Globalization.CultureInfo.InvariantCulture));
-        SetOptimistic("sensitivity", document.RootElement.Clone());
+        SetOptimistic(ConfigFields.Sensitivity, document.RootElement.Clone());
     }
 
     public void SetHostLayoutOptimistic(string layout) =>
-        SetOptimistic("host_layout", JsonSerializer.SerializeToElement(layout));
+        SetOptimistic(ConfigFields.HostLayout, JsonSerializer.SerializeToElement(layout));
 
     public void SetAutostartOptimistic(bool enabled) =>
-        SetOptimistic("autostart", JsonSerializer.SerializeToElement(enabled));
+        SetOptimistic(ConfigFields.Autostart, JsonSerializer.SerializeToElement(enabled));
 
     public void SetStartMinimizedOptimistic(bool minimized) =>
-        SetOptimistic("start_minimized", JsonSerializer.SerializeToElement(minimized));
+        SetOptimistic(ConfigFields.StartMinimized, JsonSerializer.SerializeToElement(minimized));
 
     /// <summary>Remember a slider frame without sending anything.</summary>
     public void DraftSensitivity(double sensitivity)
@@ -249,7 +249,7 @@ public sealed class SettingsViewModel : INotifyPropertyChanged, IHostMessageSink
         _sensitivityDraft = null;
         cancellationToken.ThrowIfCancellationRequested();
         SetSensitivityOptimistic(sensitivity);
-        await send("sensitivity", sensitivity).ConfigureAwait(false);
+        await send(ConfigFields.Sensitivity, sensitivity).ConfigureAwait(false);
         return true;
     }
 
@@ -333,19 +333,19 @@ public sealed class SettingsViewModel : INotifyPropertyChanged, IHostMessageSink
     {
         switch (field)
         {
-            case "port":
+            case ConfigFields.Port:
                 Raise(nameof(DisplayedPort));
                 break;
-            case "sensitivity":
+            case ConfigFields.Sensitivity:
                 Raise(nameof(DisplayedSensitivity));
                 break;
-            case "host_layout":
+            case ConfigFields.HostLayout:
                 Raise(nameof(DisplayedHostLayout));
                 break;
-            case "autostart":
+            case ConfigFields.Autostart:
                 Raise(nameof(DisplayedAutostart));
                 break;
-            case "start_minimized":
+            case ConfigFields.StartMinimized:
                 Raise(nameof(DisplayedStartMinimized));
                 break;
             default:

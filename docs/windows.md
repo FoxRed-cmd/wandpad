@@ -121,6 +121,7 @@ The installer is per-user:
 | Uninstaller | `%LOCALAPPDATA%\Programs\Wandpad\uninstall.exe` |
 | Start Menu shortcut | `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Wandpad\Wandpad.lnk` |
 | Settings, Pairings, certificate | `%APPDATA%\Wandpad\` |
+| Window size, position and maximized state | `%LOCALAPPDATA%\Wandpad\window-placement.json` |
 
 The window is a self-contained WinUI 3 publish: its own `Wandpad.HostWindow.exe`,
 the .NET runtime and the Windows App SDK all live in `window\`, so there is no
@@ -244,6 +245,17 @@ installer ticket #32):
   waits behind it instead of stacking a second modal in the same XamlRoot.
 - Closing the window (or killing its process) leaves `wandpad.exe`, the tray
   and the phone Session alive. Reopening reconnects.
+- The window reopens with the size, position and maximized state it had when
+  it closed. It writes only `%LOCALAPPDATA%\Wandpad\window-placement.json`
+  (physical pixels plus the DPI it was saved at); `config.toml` stays core-owned
+  and is never written by the window. A placement from a monitor that is no
+  longer connected, or a corrupt file, falls back to a window centred on the
+  primary display instead of opening off-screen. On Windows 11 26100 this was
+  verified with the published build and a temporary Host instance: a window
+  moved and resized to 120,140 / 1111×777 reopened at exactly those bounds, a
+  placement saved at 50000,50000 was clamped into a work area, and a corrupt
+  file opened the centred default. Mixed-DPI two-monitor restore is still
+  pending.
 
 The list above is local evidence from this Windows 11 machine, not a clean-VM
 result. Still pending: the same checks on Windows 10 22H2 (including the solid
@@ -327,6 +339,9 @@ The uninstaller removes:
 
 It asks whether to delete `%APPDATA%\Wandpad` as well. The default is **No**:
 settings, saved Pairings and the Host certificate stay for a future reinstall.
+The window's own `%LOCALAPPDATA%\Wandpad\window-placement.json` is a tiny
+preference with no identity or secret and is left in place; delete that folder
+by hand to remove it.
 A silent uninstall (`uninstall.exe /S`) also keeps them. Choose **Yes** for a
 complete wipe; the Host then generates a new identity and the phone must pair
 again.

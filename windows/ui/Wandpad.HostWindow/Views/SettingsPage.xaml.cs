@@ -167,7 +167,7 @@ public sealed partial class SettingsPage : Page
         _settings.SetPortOptimistic(port);
         if (((App)Application.Current).Bridge is { } bridge)
         {
-            await bridge.SetAsync("port", port);
+            await bridge.SetAsync(ConfigFields.Port, port);
         }
     }
 
@@ -242,7 +242,7 @@ public sealed partial class SettingsPage : Page
         _settings.SetHostLayoutOptimistic(layout);
         if (((App)Application.Current).Bridge is { } bridge)
         {
-            await bridge.SetAsync("host_layout", layout);
+            await bridge.SetAsync(ConfigFields.HostLayout, layout);
         }
     }
 
@@ -257,7 +257,7 @@ public sealed partial class SettingsPage : Page
         AutostartSwitch.IsEnabled = false;
         if (((App)Application.Current).Bridge is { } bridge)
         {
-            await bridge.SetAsync("autostart", enabled);
+            await bridge.SetAsync(ConfigFields.Autostart, enabled);
         }
     }
 
@@ -271,7 +271,7 @@ public sealed partial class SettingsPage : Page
         _settings.SetStartMinimizedOptimistic(minimized);
         if (((App)Application.Current).Bridge is { } bridge)
         {
-            await bridge.SetAsync("start_minimized", minimized);
+            await bridge.SetAsync(ConfigFields.StartMinimized, minimized);
         }
     }
 }

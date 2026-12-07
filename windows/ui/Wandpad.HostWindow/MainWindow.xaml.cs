@@ -2,12 +2,14 @@ using System.ComponentModel;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using Microsoft.UI.Composition.SystemBackdrops;
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Wandpad.HostWindow.Core.Consent;
 using Wandpad.HostWindow.Core.Ipc;
+using Wandpad.HostWindow.Core.Placement;
 using Wandpad.HostWindow.Core.ViewModels;
 using Windows.Graphics;
 
@@ -26,11 +28,16 @@ public sealed partial class MainWindow : Window, IWindowCommandSink
     private const int InitialWidth = 980;
     private const int InitialHeight = 720;
     private const int SwShowNoActivate = 4;
+    private const uint MonitorInfoPrimary = 1;
 
     private readonly PairingViewModel _pairings = ((App)Application.Current).Pairings;
     private readonly TakeoverViewModel _takeovers = ((App)Application.Current).Takeovers;
     private readonly DialogCoordinator _dialogs = ((App)Application.Current).Dialogs;
+    private readonly WindowPlacementStore _placement = WindowPlacementStore.ForCurrentUser();
     private bool _dialogPumpRunning;
+    private bool _placementLoaded;
+    private WindowRectangle _lastBounds;
+    private DispatcherQueueTimer? _placementTimer;
     private ContentDialog? _openDialog;
     private DialogRequest? _openRequest;
 
@@ -42,7 +49,7 @@ public sealed partial class MainWindow : Window, IWindowCommandSink
         SetTitleBar(AppTitleBar);
 
         ApplyBackdrop();
-        var dpi = ResizeForCurrentDpi();
+        var dpi = RestorePlacement();
 
         Title = ResourceText.Get("AppTitle");
         AppTitleBar.Title = ResourceText.Get("AppTitle");
@@ -58,13 +65,7 @@ public sealed partial class MainWindow : Window, IWindowCommandSink
 
         VisibilityChanged += (_, _) => ReportVisibility();
         Activated += (_, _) => ReportVisibility();
-        AppWindow.Changed += (_, args) =>
-        {
-            if (args.DidVisibilityChange || args.DidPresenterChange)
-            {
-                ReportVisibility();
-            }
-        };
+        AppWindow.Changed += OnAppWindowChanged;
         App.Status.PropertyChanged += (_, args) =>
         {
             if (args.PropertyName == nameof(StatusViewModel.IsConnectionProblem)
@@ -78,7 +79,7 @@ public sealed partial class MainWindow : Window, IWindowCommandSink
                 ReportVisibility();
             }
         };
-        Closed += (_, _) => _ = App.ReportVisibilityAsync(false);
+        Closed += OnClosed;
     }
 
     private App App => (App)Application.Current;
@@ -179,15 +180,194 @@ public sealed partial class MainWindow : Window, IWindowCommandSink
         RootGrid.Background = (Brush)Application.Current.Resources["ApplicationPageBackgroundThemeBrush"];
     }
 
-    private uint ResizeForCurrentDpi()
+    /// <summary>
+    /// Restore the saved size and position, or centre the default window on the
+    /// primary display. The saved rectangle is physical pixels; the pure policy
+    /// rescales it when the target display's DPI differs, clamps it fully into a
+    /// work area that still exists, and falls back to the default for corrupt
+    /// data (#23, user story 10).
+    /// </summary>
+    private uint RestorePlacement()
     {
         var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
-        var dpi = GetDpiForWindow(hwnd);
-        var scale = dpi / 96.0;
-        AppWindow.Resize(new SizeInt32(
-            (int)(InitialWidth * scale),
-            (int)(InitialHeight * scale)));
-        return dpi;
+        var fallbackDpi = GetDpiForWindow(hwnd);
+        var displays = ReadDisplays(fallbackDpi);
+        var primary = displays.FirstOrDefault(display => display.IsPrimary);
+        if (primary.WorkArea.Width <= 0)
+        {
+            primary = displays.FirstOrDefault();
+        }
+
+        var defaultBounds = DefaultBounds(primary, fallbackDpi);
+        var restored = WindowPlacementPolicy.Restore(
+            _placement.Load(),
+            displays,
+            defaultBounds);
+        AppWindow.MoveAndResize(new RectInt32(
+            restored.Bounds.X,
+            restored.Bounds.Y,
+            restored.Bounds.Width,
+            restored.Bounds.Height));
+        _lastBounds = restored.Bounds;
+
+        if (restored.Maximized && AppWindow.Presenter is OverlappedPresenter presenter)
+        {
+            presenter.Maximize();
+        }
+
+        _placementLoaded = true;
+        return GetDpiForWindow(hwnd);
+    }
+
+    private WindowRectangle DefaultBounds(DisplayAreaInfo? primary, uint fallbackDpi)
+    {
+        var dpi = primary is { Dpi: >= 48 and <= 768 } ? primary.Value.Dpi : fallbackDpi;
+        if (dpi is < 48 or > 768)
+        {
+            dpi = 96;
+        }
+        var width = (int)Math.Round(InitialWidth * dpi / 96.0);
+        var height = (int)Math.Round(InitialHeight * dpi / 96.0);
+        var area = primary?.WorkArea ?? new WindowRectangle(0, 0, width, height);
+        return new WindowRectangle(
+            area.X + ((area.Width - width) / 2),
+            area.Y + ((area.Height - height) / 2),
+            width,
+            height);
+    }
+
+    /// <summary>
+    /// Every monitor's work area and effective DPI, in physical pixels. Win32
+    /// enumeration is used rather than <c>DisplayArea.FindAll</c>: the WinRT
+    /// projection throws on this unpackaged build, and the work area is what
+    /// the clamp needs anyway.
+    /// </summary>
+    private static List<DisplayAreaInfo> ReadDisplays(uint fallbackDpi)
+    {
+        var displays = new List<DisplayAreaInfo>();
+        MonitorEnumProc callback = (monitor, _, _, _) =>
+        {
+            var info = new MonitorInfo
+            {
+                Size = Marshal.SizeOf<MonitorInfo>(),
+            };
+            if (GetMonitorInfo(monitor, ref info))
+            {
+                var work = info.WorkArea;
+                displays.Add(new DisplayAreaInfo(
+                    new WindowRectangle(
+                        work.Left,
+                        work.Top,
+                        work.Right - work.Left,
+                        work.Bottom - work.Top),
+                    DpiForMonitor(monitor, fallbackDpi),
+                    (info.Flags & MonitorInfoPrimary) != 0));
+            }
+            return true;
+        };
+        EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, callback, IntPtr.Zero);
+        return displays;
+    }
+
+    private static uint DpiForMonitor(IntPtr monitor, uint fallbackDpi)
+    {
+        if (GetDpiForMonitor(monitor, MonitorDpiType.Effective, out var dpiX, out _) == 0
+            && dpiX is >= 48 and <= 768)
+        {
+            return dpiX;
+        }
+        return fallbackDpi;
+    }
+
+    private void OnAppWindowChanged(AppWindow sender, AppWindowChangedEventArgs args)
+    {
+        if (args.DidVisibilityChange || args.DidPresenterChange)
+        {
+            ReportVisibility();
+        }
+        if (args.DidSizeChange || args.DidPositionChange || args.DidPresenterChange)
+        {
+            SchedulePlacementSave();
+        }
+    }
+
+    private void SchedulePlacementSave()
+    {
+        if (!_placementLoaded)
+        {
+            return;
+        }
+        _placementTimer ??= CreatePlacementTimer();
+        // A drag produces many Changed events; one write after it settles is
+        // enough, and the close path writes the final value.
+        _placementTimer.Stop();
+        _placementTimer.Start();
+    }
+
+    private DispatcherQueueTimer CreatePlacementTimer()
+    {
+        var timer = DispatcherQueue.CreateTimer();
+        timer.Interval = TimeSpan.FromMilliseconds(500);
+        timer.IsRepeating = false;
+        timer.Tick += (_, _) => SavePlacement();
+        return timer;
+    }
+
+    private void SavePlacement()
+    {
+        if (!_placementLoaded)
+        {
+            return;
+        }
+
+        try
+        {
+            var presenter = AppWindow.Presenter as OverlappedPresenter;
+            if (presenter is { State: OverlappedPresenterState.Minimized })
+            {
+                // The minimized frame would restore as a tiny window.
+                return;
+            }
+
+            if (presenter is not { State: OverlappedPresenterState.Maximized })
+            {
+                var position = AppWindow.Position;
+                var size = AppWindow.Size;
+                if (size.Width >= WindowPlacementPolicy.MinimumDimension
+                    && size.Height >= WindowPlacementPolicy.MinimumDimension)
+                {
+                    _lastBounds = new WindowRectangle(
+                        position.X,
+                        position.Y,
+                        size.Width,
+                        size.Height);
+                }
+            }
+
+            var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
+            var placement = new WindowPlacement(
+                _lastBounds,
+                GetDpiForWindow(hwnd),
+                presenter is { State: OverlappedPresenterState.Maximized });
+            _placement.Save(placement);
+        }
+        catch (Exception error) when (error is IOException
+            or UnauthorizedAccessException
+            or InvalidOperationException
+            or ObjectDisposedException
+            or ArgumentException
+            or COMException)
+        {
+            // Remembering a preference is best effort and must never turn a
+            // close into a crash.
+        }
+    }
+
+    private void OnClosed(object sender, WindowEventArgs args)
+    {
+        _placementTimer?.Stop();
+        SavePlacement();
+        _ = App.ReportVisibilityAsync(false);
     }
 
     private void NavView_SelectionChanged(
@@ -607,4 +787,50 @@ public sealed partial class MainWindow : Window, IWindowCommandSink
 
     [DllImport("user32.dll")]
     private static extern bool ShowWindow(IntPtr hwnd, int command);
+
+    [DllImport("user32.dll")]
+    private static extern bool EnumDisplayMonitors(
+        IntPtr hdc,
+        IntPtr clip,
+        MonitorEnumProc callback,
+        IntPtr data);
+
+    [DllImport("user32.dll", CharSet = CharSet.Auto)]
+    private static extern bool GetMonitorInfo(IntPtr monitor, ref MonitorInfo info);
+
+    [DllImport("Shcore.dll")]
+    private static extern int GetDpiForMonitor(
+        IntPtr monitor,
+        MonitorDpiType dpiType,
+        out uint dpiX,
+        out uint dpiY);
+
+    private delegate bool MonitorEnumProc(
+        IntPtr monitor,
+        IntPtr deviceContext,
+        IntPtr monitorRect,
+        IntPtr data);
+
+    private enum MonitorDpiType
+    {
+        Effective = 0,
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeRectangle
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MonitorInfo
+    {
+        public int Size;
+        public NativeRectangle MonitorArea;
+        public NativeRectangle WorkArea;
+        public uint Flags;
+    }
 }

@@ -146,7 +146,9 @@ public sealed class HostBridge : IAsyncDisposable, IPairingCommands, ITakeoverCo
                         continue;
                     }
 
-                    if (error.Message.Contains("shutting down", StringComparison.OrdinalIgnoreCase))
+                    // The core's live feed ends with a typed code, never a
+                    // phrase: matching display prose would break on wording.
+                    if (error.Code == "host_stopping")
                     {
                         Publish(HostConnectionStatus.Stopped());
                         return HostRunResult.Ended;

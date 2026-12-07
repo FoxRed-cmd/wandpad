@@ -10,7 +10,7 @@ at the root) and it is not an HTTP surface.
   Linux. The name is `wandpad-host-v1-<user>`; `WANDPAD_INSTANCE_NAME` overrides
   it for tests.
 - Newline-delimited JSON. One complete message per line.
-- Every message repeats `proto`; `protocol` is `1`.
+- Every message repeats `proto`, which is `1`.
 - Every connection opens with `hello`.
 - A one-shot client (the CLI) sends one command and reads one reply. It is
   never sent a delta, so the first line after the handshake is always its
@@ -83,12 +83,17 @@ snapshot you applied (a resync can overtake an older delta).
 | `config_warning_changed` | `warning` | startup warning raised or cleared |
 | `set_ack` | `field`, `value`, `config` | this client's `set` was accepted |
 | `config_error` | `field`, `code`, `message` | the debounced config write failed |
+| `error` with `host_stopping` | `code`, `message` | the core is stopping; the feed is over |
 | `window_show` | `focus` | show the window; `false` raises without taking focus |
 | `window_navigate` | `page` (`status`/`pair`/`clients`/`settings`) | bring a page to the front |
 
 `window_show` and `window_navigate` are addressed to a live window, not to a
 one-shot CLI client. They are not revisioned: they carry no state, and a
 lagging window only needs the next one.
+
+The live feed ends with `error` and the typed code `host_stopping` when the
+core is quitting. A window keys off that code, never the English message, and
+offers to start the Host again; a rejected command keeps the feed open.
 
 ## Lifecycle
 
@@ -117,11 +122,13 @@ channel. No secret, token or pairing value is ever passed on a command line.
 {"proto":1,"kind":"set","field":"port","value":18000}
 ```
 
-Fields: `port`, `sensitivity`, `host_layout`, `autostart`,
-`start_minimized`. The core applies the value in memory, echoes the accepted
+Fields: `port`, `sensitivity`, `hostLayout`, `autostart`,
+`startMinimized`. The core applies the value in memory, echoes the accepted
 value in `set_ack` (and `config_changed` to other subscribers), and writes the
 file after the value has settled. An unknown field gets
-`unknown_field`; an invalid value gets `invalid_value`.
+`unknown_field`; an invalid value gets `invalid_value`. Field names are
+`camelCase` like the rest of the contract; only `kind` values, enum names and
+error codes are `snake_case`.
 
 ## Pairing commands
 

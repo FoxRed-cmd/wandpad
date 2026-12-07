@@ -17,7 +17,7 @@ use crate::settings::ConfigHandle;
 use crate::setup;
 use crate::single_instance::{
     self, Control, InstanceLock, IpcServer, REQUEST_DISCONNECT, REQUEST_PAIR, REQUEST_SHOW,
-    REQUEST_STATUS,
+    REQUEST_STATUS, RequestOutcome,
 };
 use crate::status::StatusHandle;
 use crate::text::{TextController, TokenStore};
@@ -103,35 +103,30 @@ fn status() -> ExitCode {
 
 /// Print exactly what the running Host answered.
 ///
-/// A fixed CLI request cannot normally produce `unknown request`, but matching
-/// the reply instead of assuming success keeps an older or newer Host from
-/// making this command lie.
-fn report_reply(reply: std::io::Result<String>) -> ExitCode {
-    match reply {
-        Ok(line) if line.starts_with("unknown request") => {
-            println!("{line}");
-            ExitCode::FAILURE
-        }
-        Ok(line) => {
-            println!("{line}");
-            ExitCode::SUCCESS
-        }
-        Err(_) => {
-            println!("not running");
-            ExitCode::FAILURE
-        }
-    }
+/// A typed protocol refusal (handshake mismatch, forbidden peer, bad request)
+/// is a failed command, not a successful one with a chatty reply. An unknown
+/// spelling is also a failure. Only a real reply exits zero; a missing Host
+/// keeps the existing `not running` wording and non-zero exit.
+fn report_reply(reply: std::io::Result<RequestOutcome>) -> ExitCode {
+    let (line, code) = match reply {
+        Ok(RequestOutcome::Reply(line)) => (line, ExitCode::SUCCESS),
+        Ok(RequestOutcome::Refused { message, .. }) => (message, ExitCode::FAILURE),
+        Ok(RequestOutcome::Unknown(line)) => (line, ExitCode::FAILURE),
+        Err(_) => ("not running".to_owned(), ExitCode::FAILURE),
+    };
+    println!("{line}");
+    code
 }
 
 fn disconnect() -> ExitCode {
-    report_reply(single_instance::request(
+    report_reply(single_instance::request_outcome(
         &single_instance::socket_name(),
         REQUEST_DISCONNECT,
     ))
 }
 
 fn pair() -> ExitCode {
-    report_reply(single_instance::request(
+    report_reply(single_instance::request_outcome(
         &single_instance::socket_name(),
         REQUEST_PAIR,
     ))
@@ -344,22 +339,12 @@ fn host(
 
     #[cfg(not(target_os = "linux"))]
     let window: std::io::Result<()> = {
-        // There is no in-process window on this platform yet. Keep the core,
-        // tray, listener, notifier and channel alive until the tray (or a
-        // future window command) asks to quit. A condition variable means this
-        // is a real sleep, not a poll.
-        let _ = (
-            config,
-            config_dir,
-            warning,
-            pairing,
-            arbiter,
-            backend_capabilities,
-            port_override,
-            text,
-            disconnects,
-            hidden,
-        );
+        // There is no in-process window on this platform: the Host window is a
+        // separate WinUI process. The core, tray, listener, notifier and
+        // channel stay alive until the tray or the window's Quit asks to stop.
+        // A condition variable means this is a real sleep, not a poll. The
+        // startup handles that the Linux `ui::run` moves are already owned by
+        // `server`, `ipc`, `tray` and `handles`, so nothing needs a dummy drop.
         control.wait_for_quit();
         Ok(())
     };
@@ -626,6 +611,41 @@ mod tests {
         assert_eq!(cli.input, BackendChoice::Auto);
         assert!(!cli.minimized);
         assert!(cli.command.is_none());
+    }
+
+    #[test]
+    fn only_a_real_reply_exits_zero() {
+        assert_eq!(
+            report_reply(Ok(RequestOutcome::Reply("disconnected".to_owned()))),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            report_reply(Ok(RequestOutcome::Refused {
+                code: crate::ipc_protocol::ErrorCode::ProtocolMismatch,
+                message: "protocol version 9 is not supported".to_owned(),
+            })),
+            ExitCode::FAILURE,
+            "a typed refusal must not look like success"
+        );
+        assert_eq!(
+            report_reply(Ok(RequestOutcome::Refused {
+                code: crate::ipc_protocol::ErrorCode::Forbidden,
+                message: "the peer user is not available".to_owned(),
+            })),
+            ExitCode::FAILURE
+        );
+        assert_eq!(
+            report_reply(Ok(RequestOutcome::Unknown(
+                "unknown request: bogus".to_owned()
+            ))),
+            ExitCode::FAILURE
+        );
+        assert_eq!(
+            report_reply(Err(std::io::Error::from(
+                std::io::ErrorKind::ConnectionRefused
+            ))),
+            ExitCode::FAILURE
+        );
     }
 
     #[test]
