@@ -16,9 +16,13 @@ clipboard and presses **Shift+Insert** through the existing uinput keyboard:
   which can own the selection from a background process.
 - wlroots compositors keep the in-process data-control path
   (`wl-clipboard-rs`).
-- The previous selection is read before the set and restored best effort after
-  a 150 ms settle window. Non-text and unreadable selections are left as the
-  pasted text rather than replaced with a guess.
+- Both the regular clipboard **and** the primary selection are set, and both
+  previous values are read before the set and restored best effort after a
+  150 ms settle window. Terminal emulators (GNOME Terminal/VTE, xterm) paste
+  PRIMARY on Shift+Insert, while browsers paste the regular clipboard, so one
+  keystroke needs both.
+- Non-text and unreadable selections are left as the pasted text rather than
+  replaced with a guess.
 - Shift+Insert is used instead of Ctrl+V because keycode 47 is `м` under a
   Russian layout. The dedicated Insert key is `Insert` in every XKB layout.
 - X11 and Windows are unchanged: temporary keysym remap and `SendInput`
@@ -32,9 +36,11 @@ the package depends on `wl-clipboard`, so normal installs use the clipboard.
 
 - Mixed-script text and emoji work without detecting or switching the Host
   layout, and without a portal grant.
-- The clipboard is replaced while the paste runs; a clipboard manager can race
-  the restore, and an application that ignores Shift+Insert cannot receive
-  pasted text.
+- Both selections are replaced while the paste runs; a clipboard manager can
+  race the restore, and an application that ignores Shift+Insert cannot receive
+  pasted text. A compositor without primary-selection support (older wlroots
+  data-control) still gets the regular clipboard, and its terminal then keeps
+  the old primary.
 - `wl-clipboard` becomes a runtime dependency on Linux.
 - The existing logind lock watch suspends the clipboard route at the lock
   screen; the bounded re-probe recovers it after a compositor restart.

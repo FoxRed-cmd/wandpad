@@ -2,10 +2,10 @@
 //!
 //! uinput only carries keycodes, so mixed-script strings and emoji are pasted
 //! through the system clipboard (`docs/spec.md` §4/§6, ADR-0009). GNOME/KDE use
-//! `wl-clipboard`, wlroots uses data-control; both inject Shift+Insert and
-//! restore the previous selection best effort. The RemoteDesktop portal keysym
-//! path remains a fallback when `wl-clipboard` is missing, with its restore
-//! token.
+//! `wl-clipboard`, wlroots uses data-control; both fill the regular clipboard
+//! and the primary selection, inject Shift+Insert and restore both previous
+//! selections best effort. The RemoteDesktop portal keysym path remains a
+//! fallback when `wl-clipboard` is missing, with its restore token.
 //!
 //! The module is split so the decisions are testable without a desktop:
 //!

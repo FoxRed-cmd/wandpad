@@ -189,13 +189,16 @@ The packaged binary is the same Linux build that uses:
 
 - **GNOME and KDE Wayland:** pointer, buttons, scroll, keys and media through
   uinput; arbitrary Unicode text through the regular `wl-copy`/`wl-paste`
-  clipboard, pasted with Shift+Insert; the previous clipboard is restored best
-  effort. No portal grant is needed. `wandpad status` reports `clipboard` and
-  `text_full: true` while the route is usable. This works under a Russian
-  layout because Insert is the same key in every XKB layout.
+  clipboard, pasted with Shift+Insert; both the previous clipboard and the
+  previous primary selection are restored best effort. Both selections are
+  filled because terminals paste the primary selection on Shift+Insert and
+  browsers paste the regular clipboard. No portal grant is needed.
+  `wandpad status` reports `clipboard` and `text_full: true` while the route is
+  usable. This works under a Russian layout because Insert is the same key in
+  every XKB layout.
 - **Sway, Hyprland and other wlroots compositors:** the same uinput input plus
   clipboard text through `wlr-data-control`/`ext-data-control`, with
-  Shift+Insert injected and the previous clipboard restored best effort.
+  Shift+Insert injected and both previous selections restored best effort.
 - **Portal fallback:** if `wl-clipboard` is missing, GNOME/KDE fall back to the
   RemoteDesktop portal. Its keysym lookup only finds characters in the active
   layout, so mixed-script text needs the clipboard package. The Wandpad window

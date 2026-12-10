@@ -10,9 +10,10 @@ no per-event IPC.
 The Host uses uinput only for input. Text is a separate problem: on GNOME and
 KDE Wayland full Unicode goes through the regular `wl-copy`/`wl-paste`
 clipboard; on wlroots-like compositors (Sway, Hyprland, …) it goes through
-data-control. Both paste with Shift+Insert. The RemoteDesktop portal keysym
-path remains a fallback when `wl-clipboard` is missing, and layout keycodes
-keep the Session usable when no clipboard route exists.
+data-control. Both fill the regular clipboard and the primary selection and
+paste with Shift+Insert. The RemoteDesktop portal keysym path remains a
+fallback when `wl-clipboard` is missing, and layout keycodes keep the Session
+usable when no clipboard route exists.
 
 ## Runtime selection
 
@@ -166,14 +167,17 @@ explicit non-goals of v1; it is unsupported.
 ## Text
 
 On Wayland the Host types arbitrary Unicode by pasting through the system
-clipboard: it writes the whole `text` Command, presses Shift+Insert through
-the virtual keyboard, waits for the focused application to fetch the
-selection, and restores the previous text best effort. GNOME and KDE use the
-regular `wl-copy`/`wl-paste` tools (`wl_data_device`); Sway, Hyprland and other
-wlroots-like compositors use `wlr-data-control`/`ext-data-control` in process
-(`wl-clipboard-rs`). uinput still owns pointer motion, buttons, scroll, plain
-keys and media; the clipboard is only a text injector (ADR-0001/0002,
-ADR-0009).
+clipboard: it writes the whole `text` Command to **both** the regular clipboard
+and the primary selection, presses Shift+Insert through the virtual keyboard,
+waits for the focused application to fetch the selection, and restores both
+previous selections best effort. Both are needed because terminal emulators
+(GNOME Terminal/VTE, GNOME Console, xterm) paste the primary selection on
+Shift+Insert, while browsers and most other applications paste the regular
+clipboard. GNOME and KDE use the regular `wl-copy`/`wl-paste` tools
+(`wl_data_device`); Sway, Hyprland and other wlroots-like compositors use
+`wlr-data-control`/`ext-data-control` in process (`wl-clipboard-rs`). uinput
+still owns pointer motion, buttons, scroll, plain keys and media; the clipboard
+is only a text injector (ADR-0001/0002, ADR-0009).
 
 The Insert key is chosen over Ctrl+V because keycode 47 is `м` under a Russian
 layout, so Ctrl+V is not the paste shortcut there. The dedicated Insert key is
@@ -187,7 +191,9 @@ instead of being written back as replacement characters. A selection with no
 text MIME (an image, a file list) or one that could not be read is left as the
 pasted text rather than cleared: the Host never captured it, so it does not
 write a guess back. An application that ignores Shift+Insert cannot receive
-pasted text.
+pasted text. The primary selection is a best-effort mirror: a compositor whose
+data-control cannot serve PRIMARY still gets the regular clipboard, so
+browsers paste normally and a terminal keeps its old primary.
 
 X11 and Windows do not use the clipboard: Windows sends UTF-16 code units
 through `KEYEVENTF_UNICODE`, and X11 remaps a spare keycode to the character's
@@ -339,7 +345,8 @@ device: play/pause, next, previous, volume up/down and mute.
   fallback.
 - `host/src/text/clipboard.rs` — the Wayland clipboard path: a pure
   compositor/route policy, restore decision and Shift+Insert order, a
-  `Clipboard` seam with a fake, the `ClipboardInjector` over the uinput key
+  `Clipboard` seam with a fake that captures the regular clipboard and the
+  primary selection separately, the `ClipboardInjector` over the uinput key
   path, and both the `wl-clipboard-rs` (data-control) and `wl-copy`/`wl-paste`
   adapters. The real compositor probe is an ignored test that is expected to
   fail on GNOME/KDE for data-control.
@@ -385,8 +392,8 @@ wlroots paste still need a human on the named desktop:
 - [ ] Sway/Hyprland clipboard text: type `Привет, hello 🎉` into a real
       application, confirm the mixed scripts and one emoji glyph arrive in
       order with RU and EN layouts active, and that the previous clipboard
-      text comes back afterwards. `wandpad status` should say `clipboard`
-      with `text_full: true`.
+      and primary selection text come back afterwards. `wandpad status` should
+      say `clipboard` with `text_full: true`.
 - [ ] Sway/Hyprland without data-control (for example a build without the
       protocol): confirm the startup warning, `text_full: false` and that
       layout keycodes still type.
@@ -413,8 +420,13 @@ wlroots paste still need a human on the named desktop:
       fallback and that a portal grant still types the layout's characters.
 - [ ] GNOME/KDE clipboard: focus a text editor, send mixed
       `Привет, мир! 🎉` from the Client, and confirm the whole string arrives
-      under both EN and RU Host layouts; check the previous clipboard is
-      restored and `wandpad status` says `clipboard`.
+      under both EN and RU Host layouts; check both the previous clipboard and
+      the previous primary selection are restored and `wandpad status` says
+      `clipboard`.
+- [ ] Terminal paste: focus a terminal (GNOME Terminal/VTE, GNOME Console,
+      xterm), send `echo Привет, hello` and confirm the command arrives.
+      These paste the primary selection on Shift+Insert, so the Host fills it
+      alongside the regular clipboard.
 - [ ] Portal fallback: on a scratch system without `wl-clipboard`, click
       **Grant full text…**, approve the dialog, type a same-layout string and
       confirm `wandpad status` says `granted`; mixed scripts are expected to
@@ -496,7 +508,8 @@ through this machine's existing `uaccess` ACL:
   restore rows below still need a human click.
 
 The regular `wl-copy`/`wl-paste` adapter was exercised on this GNOME session:
-set, read back and restore of the previous selection worked. The fake-clipboard
+set, read back and restore of the previous clipboard and primary selection
+worked. The fake-clipboard
 flow (text → set → Shift+Insert → restore, failure → layout fallback with a
 warning and `text_full: false`) is automated. The real paste into an
 application, the portal fallback grant and the wlroots data-control route still

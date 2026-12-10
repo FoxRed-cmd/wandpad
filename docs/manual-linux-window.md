@@ -187,10 +187,11 @@ Requires two paired phones.
 | H1 | Clipboard route is the default | On GNOME/KDE with `wl-clipboard` installed, start the Host and run `wandpad status`. Expected: it ends with `full text clipboard`, and there is no Grant/Restore banner. Settings shows the clipboard state. |
 | H2 | Mixed Russian, English and emoji | Focus a text editor and send `Привет, hello 🎉` from the Client's **Text** field. Expected: the whole string appears in order; no layout switch and no portal dialog. |
 | H3 | Paste works under a Russian layout | Switch the Host to the Russian layout (for example Super+Space), focus a text field, and send `Привет, hello`. Expected: both scripts arrive, because Shift+Insert is layout-independent. |
-| H4 | The previous clipboard is restored | Copy a known text in another application, send a Wandpad text Command, then paste manually. Expected: the previous text is back (best effort); an image or other non-text selection is left as the Wandpad text rather than cleared. |
-| H5 | Lock screen suspends text | Lock the session and send text from the Client. Expected: the Host falls back to layout keycodes and `wandpad status` reports `full text unavailable` while locked; unlock returns to `clipboard`. |
-| H6 | Portal fallback is truthful | On a scratch GNOME/KDE system without `wl-clipboard`, start the Host. Expected: the Grant/Restore banner appears, the portal keysym path is used, and mixed-script text is limited to characters in the current layout. Reinstall `wl-clipboard` to return to the clipboard route. |
-| H7 | X11 has no clipboard action | Repeat H1 on X11. Expected: the state is `native` with `wandpad status` ending in `full text native` and no Grant/Restore action; typing Unicode works through the native keysym path. Record a keymap that cannot carry the keys as `unavailable` with `full text unavailable`, if you can construct one. |
+| H4 | Terminals paste the text | Focus a terminal that pastes the primary selection on Shift+Insert (GNOME Terminal/VTE, GNOME Console, xterm), send `echo Привет, hello 🎉`, and press Enter. Expected: the command arrives in full; the Host fills the primary selection as well as the clipboard for this reason. |
+| H5 | The previous selections are restored | Copy or select a known text in another application, send a Wandpad text Command, then paste manually. Expected: the previous clipboard and primary selection are back (best effort); an image or other non-text selection is left as the Wandpad text rather than cleared. |
+| H6 | Lock screen suspends text | Lock the session and send text from the Client. Expected: the Host falls back to layout keycodes and `wandpad status` reports `full text unavailable` while locked; unlock returns to `clipboard`. |
+| H7 | Portal fallback is truthful | On a scratch GNOME/KDE system without `wl-clipboard`, start the Host. Expected: the Grant/Restore banner appears, the portal keysym path is used, and mixed-script text is limited to characters in the current layout. Reinstall `wl-clipboard` to return to the clipboard route. |
+| H8 | X11 has no clipboard action | Repeat H1 on X11. Expected: the state is `native` with `wandpad status` ending in `full text native` and no Grant/Restore action; typing Unicode works through the native keysym path. Record a keymap that cannot carry the keys as `unavailable` with `full text unavailable`, if you can construct one. |
 
 ### I. Desktop integration
 
@@ -272,6 +273,8 @@ Copy this table for each environment and fill every row. `P` = PASS,
 | H4 | | |
 | H5 | | |
 | H6 | | |
+| H7 | | |
+| H8 | | |
 | I1 | | |
 | I2 | | |
 | I3 | | |

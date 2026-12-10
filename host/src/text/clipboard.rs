@@ -4,9 +4,12 @@
 //! `wl-copy`/`wl-paste` tools own the selection through `wl_data_device`.
 //! Sway, Hyprland and other wlroots-like compositors use the in-process
 //! data-control path instead (`docs/spec.md` §6, ADR-0002). The Host sets the
-//! clipboard to the text, injects Shift+Insert through the existing uinput
-//! keyboard path, waits long enough for the focused application to fetch the
-//! selection, and restores the previous clipboard best effort.
+//! text as both the regular clipboard and the primary selection, injects
+//! Shift+Insert through the existing uinput keyboard path, waits long enough
+//! for the focused application to fetch the selection, and restores both
+//! previous selections best effort. Both are filled because terminal emulators
+//! (GNOME Terminal/VTE, xterm) paste PRIMARY on Shift+Insert while browsers
+//! and most other applications paste the regular clipboard.
 //!
 //! The RemoteDesktop portal remains the fallback when `wl-clipboard` is not
 //! installed: its `NotifyKeyboardKeysym` only finds keysyms that exist in the
@@ -20,7 +23,7 @@
 //!
 //! - [`Compositor`]/[`route`] choose between the clipboard, the portal and the
 //!   layout-keycode fallback;
-//! - [`restore_action`] decides what to do with the previous clipboard;
+//! - [`restore_action`] decides what to do with each previous selection;
 //! - [`paste_sequence`] is the exact Shift+Insert key order.
 //!
 //! [`ClipboardInjector`] realizes the same flow over a [`Clipboard`] seam, so
@@ -161,9 +164,9 @@ pub enum RestoreAction {
     Leave,
 }
 
-/// Decide the restore from the previous clipboard read.
+/// Decide the restore from one previous selection read.
 ///
-/// Best effort is deliberate: a clipboard manager can overwrite the selection
+/// Best effort is deliberate: a clipboard manager can overwrite a selection
 /// between our set and restore, and non-text selections cannot be captured
 /// through the text API. Only data that was actually read is restored:
 ///
@@ -248,6 +251,29 @@ impl fmt::Display for ClipboardError {
 
 impl std::error::Error for ClipboardError {}
 
+/// One of the two text selections the Host fills while pasting.
+///
+/// Terminal emulators paste the primary selection on Shift+Insert; browsers
+/// and most other applications paste the regular clipboard. Filling both makes
+/// the same keystroke work everywhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Selection {
+    /// The regular clipboard (Ctrl+C/Ctrl+V, middle of the desktop's menu).
+    Regular,
+    /// The primary selection (mouse selection, Shift+Insert in a terminal).
+    Primary,
+}
+
+impl Selection {
+    /// How the selection is called in logs and notices.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Regular => "clipboard",
+            Self::Primary => "primary selection",
+        }
+    }
+}
+
 /// The clipboard operations the injector needs.
 ///
 /// `get_text` returns:
@@ -259,10 +285,26 @@ impl std::error::Error for ClipboardError {}
 ///
 /// The distinction matters: [`restore_action`] clears only after an empty
 /// clipboard and leaves the pasted text in place when nothing was read.
+///
+/// Every method comes in a regular and a `primary` form. The primary methods
+/// may fail on a compositor that does not support the primary selection; the
+/// injector treats such a failure as best effort and still pastes through the
+/// regular clipboard.
 pub trait Clipboard: Send {
     fn get_text(&mut self) -> Result<Option<String>, ClipboardError>;
     fn set_text(&mut self, text: &str) -> Result<(), ClipboardError>;
     fn clear(&mut self) -> Result<(), ClipboardError>;
+
+    /// Read the primary selection; the same result values as [`get_text`].
+    ///
+    /// [`get_text`]: Clipboard::get_text
+    fn get_primary_text(&mut self) -> Result<Option<String>, ClipboardError>;
+
+    /// Replace the primary selection with `text`.
+    fn set_primary_text(&mut self, text: &str) -> Result<(), ClipboardError>;
+
+    /// Clear the primary selection.
+    fn clear_primary(&mut self) -> Result<(), ClipboardError>;
 }
 
 /// The injector that owns the clipboard and the paste keystrokes.
@@ -307,7 +349,44 @@ impl ClipboardInjector {
         InputError::new(message)
     }
 
-    /// The blocking body: read, set, Shift+Insert, wait, restore.
+    /// Read one selection before the paste. Failures are logged; the restore
+    /// decision for the regular clipboard then becomes `Leave`.
+    fn read_selection(&self, selection: Selection) -> Result<Option<String>, ClipboardError> {
+        let mut clipboard = self.clipboard.lock().expect("clipboard lock");
+        match selection {
+            Selection::Regular => clipboard.get_text(),
+            Selection::Primary => clipboard.get_primary_text(),
+        }
+    }
+
+    /// Replace one selection with the pasted text.
+    fn write_selection(&self, selection: Selection, text: &str) -> Result<(), ClipboardError> {
+        let mut clipboard = self.clipboard.lock().expect("clipboard lock");
+        match selection {
+            Selection::Regular => clipboard.set_text(text),
+            Selection::Primary => clipboard.set_primary_text(text),
+        }
+    }
+
+    /// Put one previous selection back.
+    fn restore_selection(
+        &self,
+        selection: Selection,
+        action: RestoreAction,
+    ) -> Result<(), ClipboardError> {
+        let mut clipboard = self.clipboard.lock().expect("clipboard lock");
+        match (selection, action) {
+            (Selection::Regular, RestoreAction::Write(text)) => clipboard.set_text(&text),
+            (Selection::Regular, RestoreAction::Clear) => clipboard.clear(),
+            (Selection::Regular, RestoreAction::Leave) => Ok(()),
+            (Selection::Primary, RestoreAction::Write(text)) => clipboard.set_primary_text(&text),
+            (Selection::Primary, RestoreAction::Clear) => clipboard.clear_primary(),
+            (Selection::Primary, RestoreAction::Leave) => Ok(()),
+        }
+    }
+
+    /// The blocking body: read, set both selections, Shift+Insert, wait,
+    /// restore both.
     fn inject_blocking(&self, text: &str) -> InputResult {
         if !self.controller.is_full_text() {
             return Err(InputError::new(
@@ -315,26 +394,49 @@ impl ClipboardInjector {
             ));
         }
 
-        let previous = match self.clipboard.lock().expect("clipboard lock").get_text() {
+        let previous = match self.read_selection(Selection::Regular) {
             Ok(previous) => Ok(previous),
             Err(error) => {
                 // Best effort: if the previous selection cannot be read (or
                 // has no text MIME), do not clear it after the paste;
                 // restore_action(Leave) keeps our text instead of guessing.
-                eprintln!("wandpad: could not read the clipboard before pasting: {error}");
+                eprintln!(
+                    "wandpad: could not read the {} before pasting: {error}",
+                    Selection::Regular.label()
+                );
+                Err(error)
+            }
+        };
+        let previous_primary = match self.read_selection(Selection::Primary) {
+            Ok(previous) => Ok(previous),
+            Err(error) => {
+                eprintln!(
+                    "wandpad: could not read the {} before pasting: {error}",
+                    Selection::Primary.label()
+                );
                 Err(error)
             }
         };
         let restore = restore_action(&previous);
+        let restore_primary = restore_action(&previous_primary);
 
-        if let Err(error) = self
-            .clipboard
-            .lock()
-            .expect("clipboard lock")
-            .set_text(text)
-        {
+        if let Err(error) = self.write_selection(Selection::Regular, text) {
             return Err(self.clipboard_failed(format!("could not set the clipboard: {error}")));
         }
+
+        // The primary selection is a best-effort mirror: terminal emulators
+        // paste it on Shift+Insert, but a compositor without primary support
+        // cannot serve it and browsers still paste the regular clipboard.
+        let primary_set = match self.write_selection(Selection::Primary, text) {
+            Ok(()) => true,
+            Err(error) => {
+                eprintln!(
+                    "wandpad: could not set the primary selection: {error}; \
+                     terminals that paste it keep their previous selection"
+                );
+                false
+            }
+        };
 
         if let Err(error) = self.send_paste() {
             // Best effort cleanup; the restore below still runs. The failure
@@ -342,7 +444,10 @@ impl ClipboardInjector {
             // clipboard is still usable for the next Command.
             let _ = self.backend.key(KEY_INSERT, false);
             let _ = self.backend.key(KEY_LEFTSHIFT, false);
-            let _ = self.restore(restore);
+            let _ = self.restore_selection(Selection::Regular, restore);
+            if primary_set {
+                let _ = self.restore_selection(Selection::Primary, restore_primary);
+            }
             return Err(Self::key_failed(format!(
                 "could not inject Shift+Insert: {error}"
             )));
@@ -352,10 +457,15 @@ impl ClipboardInjector {
             std::thread::sleep(self.restore_delay);
         }
 
-        if let Err(error) = self.restore(restore) {
+        if let Err(error) = self.restore_selection(Selection::Regular, restore) {
             // A failed restore is not a failed paste: the text arrived and
             // the replacement clipboard stays. Say so, but keep text_full.
             eprintln!("wandpad: could not restore the previous clipboard: {error}");
+        }
+        if primary_set
+            && let Err(error) = self.restore_selection(Selection::Primary, restore_primary)
+        {
+            eprintln!("wandpad: could not restore the previous primary selection: {error}");
         }
         Ok(())
     }
@@ -365,18 +475,6 @@ impl ClipboardInjector {
             self.backend.key(code, down)?;
         }
         Ok(())
-    }
-
-    fn restore(&self, action: RestoreAction) -> Result<(), ClipboardError> {
-        match action {
-            RestoreAction::Write(text) => self
-                .clipboard
-                .lock()
-                .expect("clipboard lock")
-                .set_text(&text),
-            RestoreAction::Clear => self.clipboard.lock().expect("clipboard lock").clear(),
-            RestoreAction::Leave => Ok(()),
-        }
     }
 }
 
@@ -415,13 +513,15 @@ impl WlCopyClipboard {
     pub fn new(copy: PathBuf, paste: PathBuf) -> Self {
         Self { copy, paste }
     }
-}
 
-#[cfg(target_os = "linux")]
-impl Clipboard for WlCopyClipboard {
-    fn get_text(&mut self) -> Result<Option<String>, ClipboardError> {
-        let list = Command::new(&self.paste)
-            .arg("--list-types")
+    /// Read one selection through `wl-paste`.
+    fn read(&self, selection: Selection) -> Result<Option<String>, ClipboardError> {
+        let mut list = Command::new(&self.paste);
+        list.arg("--list-types");
+        if selection == Selection::Primary {
+            list.arg("--primary");
+        }
+        let list = list
             .output()
             .map_err(|error| ClipboardError::new(format!("could not run wl-paste: {error}")))?;
         if !list.status.success() {
@@ -430,35 +530,47 @@ impl Clipboard for WlCopyClipboard {
                 return Ok(None);
             }
             return Err(ClipboardError::new(format!(
-                "could not list the clipboard types: {}",
+                "could not list the {} types: {}",
+                selection.label(),
                 stderr.trim()
             )));
         }
         let types = String::from_utf8_lossy(&list.stdout);
         let Some(mime) = text_mime(&types) else {
-            return Err(ClipboardError::no_text(
-                "the clipboard holds no text selection",
-            ));
+            return Err(ClipboardError::no_text(format!(
+                "the {} holds no text selection",
+                selection.label()
+            )));
         };
-        let output = Command::new(&self.paste)
-            .args(["--no-newline", "--type", mime])
+        let mut paste = Command::new(&self.paste);
+        paste.args(["--no-newline", "--type", mime]);
+        if selection == Selection::Primary {
+            paste.arg("--primary");
+        }
+        let output = paste
             .output()
             .map_err(|error| ClipboardError::new(format!("could not run wl-paste: {error}")))?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(ClipboardError::new(format!(
-                "could not read the clipboard: {}",
+                "could not read the {}: {}",
+                selection.label(),
                 stderr.trim()
             )));
         }
         text_from_utf8(&output.stdout)
     }
 
-    fn set_text(&mut self, text: &str) -> Result<(), ClipboardError> {
+    /// Replace one selection through `wl-copy`.
+    fn write(&self, selection: Selection, text: &str) -> Result<(), ClipboardError> {
         // `wl-copy` forks a daemon that keeps serving the selection. Any
         // pipe inherited by that daemon (stdout/stderr) would stay open, so
         // neither stream may be piped here.
-        let mut child = Command::new(&self.copy)
+        let mut command = Command::new(&self.copy);
+        if selection == Selection::Primary {
+            command.arg("--primary");
+        }
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -475,25 +587,59 @@ impl Clipboard for WlCopyClipboard {
             .map_err(|error| ClipboardError::new(format!("could not wait for wl-copy: {error}")))?;
         if !status.success() {
             return Err(ClipboardError::new(format!(
-                "could not set the clipboard: wl-copy exited with {status}"
+                "could not set the {}: wl-copy exited with {status}",
+                selection.label()
             )));
         }
         Ok(())
     }
 
-    fn clear(&mut self) -> Result<(), ClipboardError> {
-        let output = Command::new(&self.copy)
-            .arg("--clear")
+    /// Clear one selection through `wl-copy --clear`.
+    fn clear_selection(&self, selection: Selection) -> Result<(), ClipboardError> {
+        let mut command = Command::new(&self.copy);
+        command.arg("--clear");
+        if selection == Selection::Primary {
+            command.arg("--primary");
+        }
+        let output = command
             .output()
             .map_err(|error| ClipboardError::new(format!("could not run wl-copy: {error}")))?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(ClipboardError::new(format!(
-                "could not clear the clipboard: {}",
+                "could not clear the {}: {}",
+                selection.label(),
                 stderr.trim()
             )));
         }
         Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Clipboard for WlCopyClipboard {
+    fn get_text(&mut self) -> Result<Option<String>, ClipboardError> {
+        self.read(Selection::Regular)
+    }
+
+    fn set_text(&mut self, text: &str) -> Result<(), ClipboardError> {
+        self.write(Selection::Regular, text)
+    }
+
+    fn clear(&mut self) -> Result<(), ClipboardError> {
+        self.clear_selection(Selection::Regular)
+    }
+
+    fn get_primary_text(&mut self) -> Result<Option<String>, ClipboardError> {
+        self.read(Selection::Primary)
+    }
+
+    fn set_primary_text(&mut self, text: &str) -> Result<(), ClipboardError> {
+        self.write(Selection::Primary, text)
+    }
+
+    fn clear_primary(&mut self) -> Result<(), ClipboardError> {
+        self.clear_selection(Selection::Primary)
     }
 }
 
@@ -601,35 +747,17 @@ impl WlClipboard {
     pub fn new() -> Self {
         Self
     }
-}
 
-#[cfg(target_os = "linux")]
-impl Default for WlClipboard {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Decode a selection as UTF-8, refusing to restore mojibake.
-///
-/// `from_utf8_lossy` would replace invalid bytes with U+FFFD and later write
-/// the corrupted string back over the user's clipboard. A selection that is
-/// not valid UTF-8 is treated as unreadable instead, so the restore leaves the
-/// pasted text in place.
-#[cfg(any(target_os = "linux", test))]
-fn text_from_utf8(bytes: &[u8]) -> Result<Option<String>, ClipboardError> {
-    String::from_utf8(bytes.to_vec())
-        .map(Some)
-        .map_err(|_| ClipboardError::new("the clipboard text is not valid UTF-8"))
-}
-
-#[cfg(target_os = "linux")]
-impl Clipboard for WlClipboard {
-    fn get_text(&mut self) -> Result<Option<String>, ClipboardError> {
+    /// Read one selection through data-control.
+    fn read(&self, selection: Selection) -> Result<Option<String>, ClipboardError> {
         use std::io::Read as _;
         use wl_clipboard_rs::paste::{ClipboardType, Error, MimeType, Seat, get_contents};
 
-        match get_contents(ClipboardType::Regular, Seat::Unspecified, MimeType::Text) {
+        let clipboard = match selection {
+            Selection::Regular => ClipboardType::Regular,
+            Selection::Primary => ClipboardType::Primary,
+        };
+        match get_contents(clipboard, Seat::Unspecified, MimeType::Text) {
             Ok((mut pipe, _mime)) => {
                 let mut bytes = Vec::new();
                 pipe.read_to_end(&mut bytes).map_err(|error| {
@@ -650,10 +778,17 @@ impl Clipboard for WlClipboard {
         }
     }
 
-    fn set_text(&mut self, text: &str) -> Result<(), ClipboardError> {
-        use wl_clipboard_rs::copy::{MimeType, Options, Source};
+    /// Replace one selection through data-control.
+    fn write(&self, selection: Selection, text: &str) -> Result<(), ClipboardError> {
+        use wl_clipboard_rs::copy::{ClipboardType, MimeType, Options, Source};
 
-        Options::new()
+        let clipboard = match selection {
+            Selection::Regular => ClipboardType::Regular,
+            Selection::Primary => ClipboardType::Primary,
+        };
+        let mut options = Options::new();
+        options.clipboard(clipboard);
+        options
             .copy(
                 Source::Bytes(text.as_bytes().to_vec().into()),
                 MimeType::Text,
@@ -661,12 +796,64 @@ impl Clipboard for WlClipboard {
             .map_err(|error| ClipboardError::new(format!("could not set the clipboard: {error}")))
     }
 
-    fn clear(&mut self) -> Result<(), ClipboardError> {
+    /// Clear one selection through data-control.
+    fn clear_selection(&self, selection: Selection) -> Result<(), ClipboardError> {
         use wl_clipboard_rs::copy::{ClipboardType, Seat, clear};
 
-        clear(ClipboardType::Regular, Seat::All)
+        let clipboard = match selection {
+            Selection::Regular => ClipboardType::Regular,
+            Selection::Primary => ClipboardType::Primary,
+        };
+        clear(clipboard, Seat::All)
             .map_err(|error| ClipboardError::new(format!("could not clear the clipboard: {error}")))
     }
+}
+
+#[cfg(target_os = "linux")]
+impl Clipboard for WlClipboard {
+    fn get_text(&mut self) -> Result<Option<String>, ClipboardError> {
+        self.read(Selection::Regular)
+    }
+
+    fn set_text(&mut self, text: &str) -> Result<(), ClipboardError> {
+        self.write(Selection::Regular, text)
+    }
+
+    fn clear(&mut self) -> Result<(), ClipboardError> {
+        self.clear_selection(Selection::Regular)
+    }
+
+    fn get_primary_text(&mut self) -> Result<Option<String>, ClipboardError> {
+        self.read(Selection::Primary)
+    }
+
+    fn set_primary_text(&mut self, text: &str) -> Result<(), ClipboardError> {
+        self.write(Selection::Primary, text)
+    }
+
+    fn clear_primary(&mut self) -> Result<(), ClipboardError> {
+        self.clear_selection(Selection::Primary)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Default for WlClipboard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Decode a selection as UTF-8, refusing to restore mojibake.
+///
+/// `from_utf8_lossy` would replace invalid bytes with U+FFFD and later write
+/// the corrupted string back over the user's clipboard. A selection that is
+/// not valid UTF-8 is treated as unreadable instead, so the restore leaves the
+/// pasted text in place.
+#[cfg(any(target_os = "linux", test))]
+fn text_from_utf8(bytes: &[u8]) -> Result<Option<String>, ClipboardError> {
+    String::from_utf8(bytes.to_vec())
+        .map(Some)
+        .map_err(|_| ClipboardError::new("the clipboard text is not valid UTF-8"))
 }
 
 /// Whether data-control is usable right now, without reading the bytes.
@@ -716,8 +903,10 @@ pub fn system_clipboard() -> Box<dyn Clipboard> {
 #[cfg(test)]
 pub(crate) struct FakeClipboard {
     text: Mutex<Result<Option<String>, ClipboardError>>,
+    primary: Mutex<Result<Option<String>, ClipboardError>>,
     log: Arc<Mutex<Vec<String>>>,
     fail_set: bool,
+    fail_primary_set: bool,
 }
 
 #[cfg(test)]
@@ -728,16 +917,33 @@ impl FakeClipboard {
     ) -> Self {
         Self {
             text: Mutex::new(text),
+            primary: Mutex::new(Ok(None)),
             log,
             fail_set: false,
+            fail_primary_set: false,
         }
+    }
+
+    /// Start with a known primary selection, as after a mouse selection.
+    pub(crate) fn with_primary(mut self, primary: Result<Option<String>, ClipboardError>) -> Self {
+        self.primary = Mutex::new(primary);
+        self
+    }
+
+    /// Make the primary write fail the way a compositor without primary
+    /// support does; the regular clipboard keeps working.
+    pub(crate) fn with_failing_primary_set(mut self) -> Self {
+        self.fail_primary_set = true;
+        self
     }
 
     pub(crate) fn failing_set(log: Arc<Mutex<Vec<String>>>) -> Self {
         Self {
             text: Mutex::new(Ok(Some("previous".to_owned()))),
+            primary: Mutex::new(Ok(None)),
             log,
             fail_set: true,
+            fail_primary_set: false,
         }
     }
 }
@@ -761,6 +967,31 @@ impl Clipboard for FakeClipboard {
     fn clear(&mut self) -> Result<(), ClipboardError> {
         self.log.lock().unwrap().push("clear".to_owned());
         *self.text.lock().unwrap() = Ok(None);
+        Ok(())
+    }
+
+    fn get_primary_text(&mut self) -> Result<Option<String>, ClipboardError> {
+        self.primary.lock().unwrap().clone()
+    }
+
+    fn set_primary_text(&mut self, text: &str) -> Result<(), ClipboardError> {
+        if self.fail_primary_set {
+            self.log
+                .lock()
+                .unwrap()
+                .push("set-primary:failed".to_owned());
+            return Err(ClipboardError::new(
+                "the compositor has no primary selection",
+            ));
+        }
+        self.log.lock().unwrap().push(format!("set-primary:{text}"));
+        *self.primary.lock().unwrap() = Ok(Some(text.to_owned()));
+        Ok(())
+    }
+
+    fn clear_primary(&mut self) -> Result<(), ClipboardError> {
+        self.log.lock().unwrap().push("clear-primary".to_owned());
+        *self.primary.lock().unwrap() = Ok(None);
         Ok(())
     }
 }
@@ -803,9 +1034,11 @@ mod tests {
                     &copy,
                     &format!(
                         "#!/bin/sh\n\
-                         if [ \"$1\" = \"--clear\" ]; then rm -f '{}' '{}'; exit 0; fi\n\
-                         printf 'text/plain;charset=utf-8\\n' > '{}'\n\
-                         cat > '{}'\n\
+                         suffix=''\n\
+                         case \" $* \" in *--primary*) suffix='-suffix';; esac\n\
+                         if [ \"$1\" = \"--clear\" ]; then rm -f '{}'$suffix '{}'$suffix; exit 0; fi\n\
+                         printf 'text/plain;charset=utf-8\\n' > '{}'$suffix\n\
+                         cat > '{}'$suffix\n\
                          exit 0\n",
                         text.display(),
                         types.display(),
@@ -817,10 +1050,12 @@ mod tests {
                     &paste,
                     &format!(
                         "#!/bin/sh\n\
+                         suffix=''\n\
+                         case \" $* \" in *--primary*) suffix='-suffix';; esac\n\
                          if [ \"$1\" = \"--list-types\" ]; then\n\
-                           if [ -s '{}' ]; then cat '{}'; exit 0; else echo 'Nothing is copied' >&2; exit 1; fi\n\
+                           if [ -s '{}'$suffix ]; then cat '{}'$suffix; exit 0; else echo 'Nothing is copied' >&2; exit 1; fi\n\
                          fi\n\
-                         cat '{}'\n\
+                         cat '{}'$suffix\n\
                          exit 0\n",
                         types.display(),
                         types.display(),
@@ -877,6 +1112,45 @@ mod tests {
             assert_eq!(
                 clipboard.get_text().expect("read the cleared clipboard"),
                 None
+            );
+        }
+
+        #[test]
+        fn both_selections_round_trip_independently() {
+            let tools = FakeTools::new();
+            let mut clipboard = tools.clipboard();
+
+            clipboard
+                .set_text("clipboard text")
+                .expect("set the clipboard");
+            clipboard
+                .set_primary_text("selected text")
+                .expect("set the primary selection");
+
+            assert_eq!(
+                clipboard.get_text().expect("read the clipboard"),
+                Some("clipboard text".to_owned())
+            );
+            assert_eq!(
+                clipboard
+                    .get_primary_text()
+                    .expect("read the primary selection"),
+                Some("selected text".to_owned())
+            );
+
+            clipboard
+                .clear_primary()
+                .expect("clear the primary selection");
+            assert_eq!(
+                clipboard
+                    .get_primary_text()
+                    .expect("read the cleared primary selection"),
+                None
+            );
+            assert_eq!(
+                clipboard.get_text().expect("read the untouched clipboard"),
+                Some("clipboard text".to_owned()),
+                "clearing the primary selection must not touch the clipboard"
             );
         }
 
@@ -1136,13 +1410,33 @@ mod tests {
         Arc<Mutex<Vec<String>>>,
         ClipboardInjector,
     ) {
+        fake_flow_with_primary(previous, Ok(None), fail_set, fail_key, false)
+    }
+
+    fn fake_flow_with_primary(
+        previous: Result<Option<String>, ClipboardError>,
+        primary: Result<Option<String>, ClipboardError>,
+        fail_set: bool,
+        fail_key: bool,
+        fail_primary_set: bool,
+    ) -> (
+        StatusHandle,
+        TextController,
+        Arc<Mutex<Vec<String>>>,
+        ClipboardInjector,
+    ) {
         let status = StatusHandle::new(17321);
         let controller = TextController::clipboard(status.clone());
         let log = Arc::new(Mutex::new(Vec::new()));
         let clipboard = if fail_set {
             FakeClipboard::failing_set(log.clone())
         } else {
-            FakeClipboard::new(previous, log.clone())
+            FakeClipboard::new(previous, log.clone()).with_primary(primary)
+        };
+        let clipboard = if fail_primary_set {
+            clipboard.with_failing_primary_set()
+        } else {
+            clipboard
         };
         let backend = Arc::new(RecordingBackend {
             log: log.clone(),
@@ -1171,11 +1465,13 @@ mod tests {
             *log.lock().unwrap(),
             vec![
                 "set:Привет, hello 🎉".to_owned(),
+                "set-primary:Привет, hello 🎉".to_owned(),
                 format!("key:{KEY_LEFTSHIFT}:true"),
                 format!("key:{KEY_INSERT}:true"),
                 format!("key:{KEY_INSERT}:false"),
                 format!("key:{KEY_LEFTSHIFT}:false"),
                 "set:previous".to_owned(),
+                "clear-primary".to_owned(),
             ]
         );
         assert!(status.snapshot().text_full);
@@ -1195,11 +1491,13 @@ mod tests {
             *log.lock().unwrap(),
             vec![
                 "set:hi".to_owned(),
+                "set-primary:hi".to_owned(),
                 format!("key:{KEY_LEFTSHIFT}:true"),
                 format!("key:{KEY_INSERT}:true"),
                 format!("key:{KEY_INSERT}:false"),
                 format!("key:{KEY_LEFTSHIFT}:false"),
                 "clear".to_owned(),
+                "clear-primary".to_owned(),
             ]
         );
     }
@@ -1221,10 +1519,12 @@ mod tests {
             *log.lock().unwrap(),
             vec![
                 "set:hi".to_owned(),
+                "set-primary:hi".to_owned(),
                 format!("key:{KEY_LEFTSHIFT}:true"),
                 format!("key:{KEY_INSERT}:true"),
                 format!("key:{KEY_INSERT}:false"),
                 format!("key:{KEY_LEFTSHIFT}:false"),
+                "clear-primary".to_owned(),
             ],
             "a selection that cannot be read must be left as our text"
         );
@@ -1249,10 +1549,12 @@ mod tests {
             *log.lock().unwrap(),
             vec![
                 "set:hi".to_owned(),
+                "set-primary:hi".to_owned(),
                 format!("key:{KEY_LEFTSHIFT}:true"),
                 format!("key:{KEY_INSERT}:true"),
                 format!("key:{KEY_INSERT}:false"),
                 format!("key:{KEY_LEFTSHIFT}:false"),
+                "clear-primary".to_owned(),
             ],
             "an image is not text; never clear a clipboard we did not capture"
         );
@@ -1277,7 +1579,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failed_ctrl_v_releases_the_modifiers_and_restores() {
+    async fn a_failed_shift_insert_releases_the_modifiers_and_restores() {
         let (status, controller, log, injector) =
             fake_flow(Ok(Some("previous".to_owned())), false, true);
 
@@ -1295,8 +1597,71 @@ mod tests {
         assert_eq!(status.snapshot().text_state, TextState::Clipboard);
         assert_eq!(
             *log.lock().unwrap(),
-            vec!["set:hi".to_owned(), "set:previous".to_owned()],
-            "the flow must not leave Ctrl or V pressed"
+            vec![
+                "set:hi".to_owned(),
+                "set-primary:hi".to_owned(),
+                "set:previous".to_owned(),
+                "clear-primary".to_owned(),
+            ],
+            "the flow must not leave Shift or Insert pressed"
         );
+    }
+
+    #[tokio::test]
+    async fn the_previous_primary_selection_is_restored_after_the_paste() {
+        let (_status, _controller, log, injector) = fake_flow_with_primary(
+            Ok(None),
+            Ok(Some("selected".to_owned())),
+            false,
+            false,
+            false,
+        );
+
+        injector
+            .type_text("hi")
+            .await
+            .expect("the fake flow succeeds");
+
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                "set:hi".to_owned(),
+                "set-primary:hi".to_owned(),
+                format!("key:{KEY_LEFTSHIFT}:true"),
+                format!("key:{KEY_INSERT}:true"),
+                format!("key:{KEY_INSERT}:false"),
+                format!("key:{KEY_LEFTSHIFT}:false"),
+                "clear".to_owned(),
+                "set-primary:selected".to_owned(),
+            ],
+            "the terminal's previous primary selection must come back"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_primary_set_still_pastes_through_the_clipboard() {
+        let (status, _controller, log, injector) =
+            fake_flow_with_primary(Ok(None), Ok(None), false, false, true);
+
+        injector
+            .type_text("hi")
+            .await
+            .expect("the clipboard paste still succeeds");
+
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                "set:hi".to_owned(),
+                "set-primary:failed".to_owned(),
+                format!("key:{KEY_LEFTSHIFT}:true"),
+                format!("key:{KEY_INSERT}:true"),
+                format!("key:{KEY_INSERT}:false"),
+                format!("key:{KEY_LEFTSHIFT}:false"),
+                "clear".to_owned(),
+            ],
+            "a compositor without primary support must not fail the paste"
+        );
+        assert!(status.snapshot().text_full);
+        assert_eq!(status.snapshot().text_state, TextState::Clipboard);
     }
 }
