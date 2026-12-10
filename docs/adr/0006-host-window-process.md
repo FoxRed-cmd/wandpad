@@ -11,7 +11,7 @@ notifications, autostart and the single-instance lock, and the **Host window**
 is a separate process that only projects core state and relays consent.
 On Linux the same binary carries the interim egui window, compiled only for
 that target until the GTK4 frontend exists, so the core itself still has no UI
-dependency on Windows.
+dependency on Windows. ADR-0008 records the GTK4/libadwaita Linux window.
 
 The two talk over one user-scoped channel — a named pipe on Windows, a unix
 socket on Linux — carrying JSON lines. The same channel serves the window and

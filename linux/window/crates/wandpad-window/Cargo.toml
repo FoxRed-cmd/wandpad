@@ -1,0 +1,17 @@
+[package]
+name = "wandpad-window"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "The Wandpad Linux Host window"
+
+[[bin]]
+name = "wandpad-window"
+path = "src/main.rs"
+
+[dependencies]
+wandpad-window-core = { path = "../wandpad-window-core" }
+gtk = { package = "gtk4", version = "0.10.3", features = ["v4_6"] }
+adw = { package = "libadwaita", version = "0.8.1", features = ["v1_1"] }
+gettext-rs = { version = "0.7.7", features = ["gettext-system"] }
