@@ -15,34 +15,150 @@ msgstr ""
 "Content-Type: text/plain; charset=UTF-8\n"
 "Content-Transfer-Encoding: 8bit\n"
 
-#: crates/wandpad-window/src/main.rs
+#: crates/wandpad-window/src/shell.rs
 msgid "Wandpad"
 msgstr ""
 
-#: crates/wandpad-window/src/main.rs
-msgid "Wandpad Host"
-msgstr ""
-
-#: crates/wandpad-window/src/main.rs
-msgid "The Host window is not connected yet."
-msgstr ""
-
-#: crates/wandpad-window/src/main.rs
-msgid "Host"
-msgstr ""
-
-#: crates/wandpad-window/src/main.rs
+#: crates/wandpad-window/src/shell.rs
 msgid "Status"
 msgstr ""
 
-#: crates/wandpad-window/src/main.rs
+#: crates/wandpad-window/src/shell.rs
 msgid "Pair"
 msgstr ""
 
-#: crates/wandpad-window/src/main.rs
+#: crates/wandpad-window/src/shell.rs
 msgid "Clients"
 msgstr ""
 
-#: crates/wandpad-window/src/main.rs
+#: crates/wandpad-window/src/shell.rs
 msgid "Settings"
+msgstr ""
+
+#: crates/wandpad-window/src/shell.rs
+msgid "About Wandpad"
+msgstr ""
+
+#: crates/wandpad-window/src/shell.rs
+msgid "Quit"
+msgstr ""
+
+#: crates/wandpad-window/src/shell.rs
+msgid "Main Menu"
+msgstr ""
+
+#: crates/wandpad-window/src/shell.rs
+msgid "Disconnect the active Session"
+msgstr ""
+
+#: crates/wandpad-window/src/shell.rs
+msgid "There is no active Session to disconnect"
+msgstr ""
+
+#: crates/wandpad-window/src/shell.rs
+msgid "Configuration"
+msgstr ""
+
+#: crates/wandpad-window/src/shell.rs
+msgid "Pair a phone from this page. It is not available in this build yet."
+msgstr ""
+
+#: crates/wandpad-window/src/shell.rs
+msgid "Paired phones will appear here. This page is not available in this build yet."
+msgstr ""
+
+#: crates/wandpad-window/src/shell.rs
+msgid "Host settings will appear here. This page is not available in this build yet."
+msgstr ""
+
+#: crates/wandpad-window/src/status_page.rs
+msgid "Cannot talk to this Host"
+msgstr ""
+
+#: crates/wandpad-window/src/status_page.rs
+msgid "Start Host"
+msgstr ""
+
+#: crates/wandpad-window/src/status_page.rs
+msgid "Start the Wandpad Host"
+msgstr ""
+
+#: crates/wandpad-window/src/shell.rs crates/wandpad-window/src/status_page.rs
+msgid "Host"
+msgstr ""
+
+#: crates/wandpad-window/src/status_page.rs
+msgid "Listener"
+msgstr ""
+
+#: crates/wandpad-window/src/status_page.rs
+msgid "Restart required"
+msgstr ""
+
+#: crates/wandpad-window/src/status_page.rs
+msgid "Port override"
+msgstr ""
+
+#: crates/wandpad-window/src/status_page.rs
+msgid "Host fingerprint"
+msgstr ""
+
+#: crates/wandpad-window/src/status_page.rs
+msgid "Copy"
+msgstr ""
+
+#: crates/wandpad-window/src/status_page.rs
+msgid "Copy the Host fingerprint"
+msgstr ""
+
+#: crates/wandpad-window/src/status_page.rs
+msgid "Copied"
+msgstr ""
+
+#: crates/wandpad-window/src/status_page.rs
+msgid "Session"
+msgstr ""
+
+#: crates/wandpad-window/src/status_page.rs
+msgid "Full text"
+msgstr ""
+
+#: crates/wandpad-window/src/status_page.rs
+msgid "Configuration error"
+msgstr ""
+
+#: crates/wandpad-window/src/status_page.rs
+msgid "Closing this window leaves the Host running."
+msgstr ""
+
+#: crates/wandpad-window/src/status_page.rs
+msgid "The Host, the tray and any live Session keep going. Open Wandpad again to return."
+msgstr ""
+
+#: crates/wandpad-window/src/status_page.rs
+msgid "Unavailable"
+msgstr ""
+
+#: crates/wandpad-window/src/status_page.rs
+msgid "Idle"
+msgstr ""
+
+#: crates/wandpad-window/src/status_page.rs
+msgid "Unknown"
+msgstr ""
+
+#: crates/wandpad-window/src/status_page.rs
+msgid "Running"
+msgstr ""
+
+#: crates/wandpad-window/src/status_page.rs
+msgid "Not running"
+msgstr ""
+
+#: crates/wandpad-window/src/status_page.rs
+msgid "The Host is not reachable."
+msgstr ""
+
+#: crates/wandpad-window/src/banner.rs
+msgid "Ask the desktop for full-text input permission"
 msgstr ""
