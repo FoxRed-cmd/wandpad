@@ -4,7 +4,7 @@
 Outputs:
   packaging/windows/wandpad.ico        Windows executable, shortcuts, tray
   packaging/linux/wandpad.svg          Linux scalable icon
-  packaging/linux/wandpad-256.png      Linux AppImage/AUR icon
+  packaging/linux/wandpad-256.png      Linux 256 px package icon
   client/app/src/main/res/...          Android adaptive icon layers
 
 The mark is a leaned cursor pointer with two sparks: the Pad turns a touch

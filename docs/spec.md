@@ -156,7 +156,7 @@ Notifications: Session started / reconnected / taken over while no window is vis
 | Ubuntu/Debian | `.deb`; `wandpad setup` for group/udev; systemd `--user` unit |
 | Fedora | `.rpm`; same setup; COPR later if wanted |
 | Arch | AUR `wandpad-git` (VCS, publishable now) and a release `wandpad` template whose checksum is filled in after the tag |
-| Any Linux | `wandpad-$version-linux-x86_64.tar.gz` (binary, unit, desktop, icons, docs) and AppImage with `wandpad setup` for permissions; neither installs the unit automatically |
+| Any Linux | `wandpad-$version-linux-x86_64.tar.gz` (both binaries, unit, desktop, icons, docs) with `wandpad setup` for permissions; the tarball does not install the unit automatically |
 | Android | Signed APK on GitHub Releases; F-Droid later; no Play Store, no Play Services |
 
 No auto-update: a version check and a link. No Flatpak/Snap (uinput). Support: Windows 10/11; Linux Wayland on GNOME, KDE and wlroots; X11; Ubuntu LTS, Fedora and Arch. Everything else best effort.
@@ -169,20 +169,20 @@ host/        Rust core: listener, Pairings, Sessions, input, text, local channel
 windows/ui/  C# WinUI 3 Host window, UI-free library and xUnit view-model tests
 client/      Android Gradle project
 protocol/    fixtures (JSON): fixtures/ for the wire, ipc/ for the local channel
-packaging/   per-user NSIS installer (core + window payload); nfpm, AUR, AppImage
+packaging/   per-user NSIS installer (core + window payload); nfpm, AUR, packaging scripts
 docs/        spec, ADR, Windows/Linux notes, release notes
 GLOSSARY.md  LICENSE-MIT  README.md
 ```
 
 `cargo build --release -p wandpad` builds a working core without the .NET SDK; the window is built and tested separately (`dotnet build`/`dotnet test` under `windows/ui/`) and published self-contained with `windows/ui/scripts/publish.ps1`. The installer puts the core at the install root and the publish in `window\`. The core resolves a flat `Wandpad.HostWindow.exe` beside itself first and then `window\Wandpad.HostWindow.exe`; the window resolves `wandpad.exe` beside itself and then one directory up. Both fall back to a named expected path so a failure is actionable.
 
-CI: `cargo fmt --check`, clippy `-D warnings`, tests on Linux and Windows with no UI toolkit; `dotnet build -warnaserror` plus ViewModel tests for `windows/ui` on every PR, with the real window, DPI and dialogs checked by hand; a Windows installer job builds the publish and gates the NSIS artifact; `./gradlew assembleDebug test lint` with JDK 21; protocol and local-channel fixtures validated on both sides. Release workflow builds Linux (glibc baseline) and Windows binaries, `dotnet publish` into the `window\` payload, `.deb`, `.rpm`, the Linux tarball, AppImage, NSIS and the APK; AUR recipes are built by users. Host and Client share one `vX.Y.Z` tag; wire protocol stays `proto: 1`.
+CI: `cargo fmt --check`, clippy `-D warnings`, tests on Linux and Windows with no UI toolkit; `dotnet build -warnaserror` plus ViewModel tests for `windows/ui` on every PR, with the real window, DPI and dialogs checked by hand; a Windows installer job builds the publish and gates the NSIS artifact; `./gradlew assembleDebug test lint` with JDK 21; protocol and local-channel fixtures validated on both sides. Release workflow builds Linux (glibc baseline) and Windows binaries, `dotnet publish` into the `window\` payload, `.deb`, `.rpm`, the Linux tarball, NSIS and the APK; AUR recipes are built by users. Host and Client share one `vX.Y.Z` tag; wire protocol stays `proto: 1`.
 
 ## 11. Milestones
 
 - **M0 — PoC.** Host CLI, no TLS/GUI: Windows SendInput + X11 XTest, WS JSON. Client with a hardcoded IP: Pad move/click/scroll. Measure latency and pointer feel.
 - **M1 — Product skeleton.** Protocol, TLS, QR pairing, Host egui window (status/pair/clients/settings), saved Hosts, auto-reconnect, keyboard keys + text (Windows/X11), media keys, foreground service, signed APK. Spike: RemoteDesktop consent and keysym typing on live GNOME and KDE, including restore-token behaviour.
-- **M2 — Linux Wayland.** uinput backends, `wandpad setup`, lock-screen test, portal keysym text on GNOME/KDE, wlroots clipboard text, xkbcommon fallback, tray, autostart, packaging (.deb/.rpm/AUR/AppImage/NSIS).
+- **M2 — Linux Wayland.** uinput backends, `wandpad setup`, lock-screen test, portal keysym text on GNOME/KDE, wlroots clipboard text, xkbcommon fallback, tray, autostart, packaging (.deb/.rpm/AUR/NSIS).
 - **M3 — Polish.** Full gesture set, inertia, palm rejection, sensitivity calibration, takeover, kill switch, notifications, RU/EN, error states, full test matrix.
 - **M4 — Optional.** libei/EIS backend (no udev), mDNS, UDP, clipboard Capability, precise volume.
 - **Host window.** WinUI 3 on C# over the IPC core (ADR-0006, ADR-0007): NavigationView/ContentDialog/InfoBar redesign, self-contained packaging, Windows 10 solid background and Windows 11 Mica, `.resw` strings; Linux keeps egui until the GTK4/libadwaita frontend.
