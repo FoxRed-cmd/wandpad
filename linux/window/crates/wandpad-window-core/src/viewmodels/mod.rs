@@ -4,4 +4,5 @@
 //! renders. They expose codes and values only; the GTK binary owns all widgets
 //! and all gettext.
 
+pub mod pairing;
 pub mod status;
