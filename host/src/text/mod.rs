@@ -1,11 +1,11 @@
-//! Full-Unicode text on GNOME and KDE Wayland through the RemoteDesktop
-//! portal.
+//! Full-Unicode text on Wayland.
 //!
-//! uinput only carries keycodes, so mixed-script strings and emoji need a
-//! different mechanism (`docs/spec.md` §4/§6, ADR-0002). The Host asks the
-//! desktop portal for keyboard access from its own window, injects each
-//! character as an X11 keysym through `NotifyKeyboardKeysym`, and stores the
-//! restore token so later starts can restore silently.
+//! uinput only carries keycodes, so mixed-script strings and emoji are pasted
+//! through the system clipboard (`docs/spec.md` §4/§6, ADR-0009). GNOME/KDE use
+//! `wl-clipboard`, wlroots uses data-control; both inject Shift+Insert and
+//! restore the previous selection best effort. The RemoteDesktop portal keysym
+//! path remains a fallback when `wl-clipboard` is missing, with its restore
+//! token.
 //!
 //! The module is split so the decisions are testable without a desktop:
 //!
@@ -17,9 +17,9 @@
 //! - `portal` (Linux only) is the `ashpd` adapter.
 //!
 //! When anything fails the layout-keycode path in the uinput backend keeps
-//! working, `text_full` is false, and the window explains why. The portal is
-//! used only for text: motion, buttons, keys and media stay on uinput
-//! (ADR-0001).
+//! working, `text_full` is false, and the window explains why. The clipboard and
+//! the portal are used only for text: motion, buttons, keys and media stay on
+//! uinput (ADR-0001).
 
 pub mod clipboard;
 pub mod controller;
@@ -86,7 +86,7 @@ pub fn start_wayland(
 
 /// The pure route decision for this machine's desktop.
 ///
-/// Non-Linux builds have no wlroots clipboard, so they keep the portal
+/// Non-Linux builds have no Wayland clipboard, so they keep the portal
 /// answer; the route is only consulted for the Wayland uinput backend.
 pub fn clipboard_route() -> ClipboardRoute {
     #[cfg(target_os = "linux")]
@@ -95,7 +95,8 @@ pub fn clipboard_route() -> ClipboardRoute {
         // Do not touch data-control on GNOME/KDE: they keep the portal, and a
         // failed probe would only add a misleading startup warning.
         let data_control = compositor == Compositor::Wlroots && clipboard::data_control_available();
-        route(compositor, data_control)
+        let regular = clipboard::regular_clipboard_available();
+        route(compositor, data_control, regular)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -107,14 +108,15 @@ pub fn clipboard_route() -> ClipboardRoute {
 #[cfg(target_os = "linux")]
 pub(crate) const CLIPBOARD_REPROBE_INTERVAL: Duration = Duration::from_secs(5);
 
-/// Start the wlroots clipboard text path on a Linux Host.
+/// Start the clipboard text path on a Linux Host.
 ///
 /// Besides the injector, this starts two maintenance tasks:
 ///
 /// - the logind lock watch, because the clipboard route has no portal worker
 ///   to receive lock events;
-/// - a bounded re-probe of data-control while the route is lost, so a Sway
-///   reload restores full text instead of leaving it false forever.
+/// - a bounded re-probe of the selected clipboard mechanism while the route is
+///   lost, so a compositor restart restores full text instead of leaving it
+///   false forever.
 #[cfg(target_os = "linux")]
 pub fn start_clipboard(
     runtime: &tokio::runtime::Handle,
@@ -141,11 +143,19 @@ pub(crate) fn start_clipboard_with_lock(
     if let Some(probe) = lock {
         runtime.spawn(controller::poll_lock_apply(probe, controller.clone()));
     }
-    runtime.spawn(watch_clipboard(
-        controller.clone(),
-        CLIPBOARD_REPROBE_INTERVAL,
-        clipboard::data_control_available,
-    ));
+    if clipboard::regular_clipboard_selected() {
+        runtime.spawn(watch_clipboard(
+            controller.clone(),
+            CLIPBOARD_REPROBE_INTERVAL,
+            clipboard::regular_clipboard_works,
+        ));
+    } else {
+        runtime.spawn(watch_clipboard(
+            controller.clone(),
+            CLIPBOARD_REPROBE_INTERVAL,
+            clipboard::data_control_available,
+        ));
+    }
     (
         controller,
         Some(Arc::new(injector) as Arc<dyn crate::input::TextInjector>),
@@ -170,9 +180,7 @@ where
     loop {
         ticker.tick().await;
         if controller.is_clipboard_lost() && probe() {
-            eprintln!(
-                "wandpad: wlroots data-control is usable again; restoring the clipboard text path"
-            );
+            eprintln!("wandpad: the clipboard text path is usable again");
             controller.clipboard_ready();
         }
     }

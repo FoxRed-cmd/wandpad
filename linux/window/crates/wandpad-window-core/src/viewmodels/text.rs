@@ -89,7 +89,7 @@ pub fn explanation(text: Option<&TextStateView>) -> Option<&'static str> {
             "This backend types arbitrary Unicode directly; no desktop portal grant is needed."
         }
         states::CLIPBOARD => {
-            "This compositor types arbitrary Unicode through the clipboard and Ctrl+V; \
+            "This compositor types arbitrary Unicode through the clipboard and Shift+Insert; \
              no desktop portal grant is needed."
         }
         _ => return None,

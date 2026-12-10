@@ -15,8 +15,8 @@ There is **no AppImage** in this release. The supported artifacts are the
 packages and the tarball; the tarball is the generic fallback for a desktop
 without a package. AppImage may return as a separate packaging effort.
 
-The wayland-specific details — uinput backends, the RemoteDesktop portal and
-the wlroots clipboard — are in [wayland.md](wayland.md). The short version:
+The wayland-specific details — uinput backends, the Wayland clipboard and the
+portal fallback — are in [wayland.md](wayland.md). The short version:
 after installing, run `wandpad setup` once, log out and back in, then start
 Wandpad normally. The person-runnable window checks are in
 [manual-linux-window.md](manual-linux-window.md).
@@ -183,29 +183,31 @@ with your distribution's package manager (`libgtk-4-1`/`libadwaita-1-0` on
 Debian/Ubuntu, `gtk4`/`libadwaita` on Fedora and Arch). The binary uses the
 system toolkit, so the window follows the desktop's light/dark preference.
 
-## Portal text on GNOME/KDE and clipboard text on wlroots
+## Clipboard text on Wayland
 
 The packaged binary is the same Linux build that uses:
 
 - **GNOME and KDE Wayland:** pointer, buttons, scroll, keys and media through
-  uinput; arbitrary Unicode text through the RemoteDesktop portal. Open the
-  Wandpad window and click **Grant full text…** (or **Restore full text…**
-  when a token is stored) once. The Host never opens the dialog on its own.
-  `wandpad status` reports `granted`, `needs grant`, `restore failed` or
-  `unavailable`. GNOME 46+ persists the grant; KDE may re-prompt after a reboot
-  and GNOME < 46 asks each session.
+  uinput; arbitrary Unicode text through the regular `wl-copy`/`wl-paste`
+  clipboard, pasted with Shift+Insert; the previous clipboard is restored best
+  effort. No portal grant is needed. `wandpad status` reports `clipboard` and
+  `text_full: true` while the route is usable. This works under a Russian
+  layout because Insert is the same key in every XKB layout.
 - **Sway, Hyprland and other wlroots compositors:** the same uinput input plus
-  clipboard text through `wlr-data-control`/`ext-data-control`, with Ctrl+V
-  injected and the previous clipboard restored best effort. No portal grant is
-  needed; `wandpad status` reports `clipboard` and `text_full: true` while the
-  route is usable.
-- **X11:** XTest and native keysym typing; no portal and no clipboard setup.
+  clipboard text through `wlr-data-control`/`ext-data-control`, with
+  Shift+Insert injected and the previous clipboard restored best effort.
+- **Portal fallback:** if `wl-clipboard` is missing, GNOME/KDE fall back to the
+  RemoteDesktop portal. Its keysym lookup only finds characters in the active
+  layout, so mixed-script text needs the clipboard package. The Wandpad window
+  offers **Grant/Restore full text…** only on this fallback.
+- **X11:** XTest and native keysym typing; no clipboard or portal setup.
 - **Lock screen:** input may work while the user session is alive; text falls
-  back to layout keycodes. The login greeter is not supported.
+  back to layout keycodes because the clipboard is suspended. The login greeter
+  is not supported.
 
-The backend comes with a normal desktop (`xdg-desktop-portal-gnome`,
-`xdg-desktop-portal-kde`). These are optional dependencies of the Arch package
-and a Recommends of the Debian package; install the one matching your desktop.
+`wl-clipboard` is a package dependency. The portal backends
+(`xdg-desktop-portal-gnome`, `xdg-desktop-portal-kde`) are an optional fallback
+for systems without `wl-clipboard`.
 
 ## Autostart and the systemd unit
 
@@ -297,6 +299,6 @@ window workspace, both AUR recipes and the desktop entry identity in agreement.
 The AUR recipes are built by their users on Arch, not by this workflow. This
 repository's development machine is Fedora with GNOME Wayland. The binary,
 unit text, desktop file and icon are checked locally; the native look, wayland
-focus behaviour, HiDPI, consent flows and the real portal grant still need the
+focus behaviour, HiDPI, consent flows and the real clipboard paste still need the
 manual matrix in [manual-linux-window.md](manual-linux-window.md), with the
 input and text rows in [wayland.md](wayland.md).

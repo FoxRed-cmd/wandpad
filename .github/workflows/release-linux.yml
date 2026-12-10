@@ -164,6 +164,8 @@ jobs:
               { echo "$package must depend on GTK4" >&2; exit 1; }
             grep -q 'libadwaita-1-0 (>= 1.1)' "$RUNNER_TEMP/deb-depends.txt" ||
               { echo "$package must depend on libadwaita" >&2; exit 1; }
+            grep -q 'wl-clipboard' "$RUNNER_TEMP/deb-depends.txt" ||
+              { echo "$package must depend on wl-clipboard" >&2; exit 1; }
             dpkg-deb -f "$package" Recommends | grep -q 'xdg-desktop-portal'
           done
           for package in dist/*.rpm; do
@@ -184,6 +186,8 @@ jobs:
             fi
             rpm -qpR "$package" | grep -Eq '^gtk4 >= 4\.6' ||
               { echo "$package must depend on gtk4" >&2; exit 1; }
+            rpm -qpR "$package" | grep -Eq '^wl-clipboard' ||
+              { echo "$package must depend on wl-clipboard" >&2; exit 1; }
             rpm -qpR "$package" | grep -Eq '^libadwaita >= 1\.1' ||
               { echo "$package must depend on libadwaita" >&2; exit 1; }
           done

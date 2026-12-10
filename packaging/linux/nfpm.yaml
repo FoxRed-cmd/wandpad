@@ -123,6 +123,7 @@ overrides:
       - libxrender1
       - libegl1
       - libgl1
+      - wl-clipboard
   rpm:
     depends:
       - glibc >= 2.35
@@ -141,3 +142,4 @@ overrides:
       - libXrender
       - libglvnd-egl
       - libglvnd-glx
+      - wl-clipboard

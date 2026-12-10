@@ -131,7 +131,7 @@ pub fn text_state_label(code: &str) -> Option<&'static str> {
         "granted" => "Available",
         "restore_failed" => "Restore failed",
         "native" => "Available",
-        "clipboard" => "Clipboard only",
+        "clipboard" => "Available (clipboard)",
         _ => return None,
     })
 }

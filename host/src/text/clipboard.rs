@@ -1,38 +1,54 @@
-//! Full-Unicode text on wlroots Wayland through the clipboard.
+//! Full-Unicode text on Wayland through the clipboard.
 //!
-//! GNOME and KDE use the RemoteDesktop portal ([`super::controller`]). Sway,
-//! Hyprland and other wlroots-like compositors implement a data-control
-//! protocol instead, which lets a window-less process own the clipboard
-//! (`docs/spec.md` §6, ADR-0002). The Host sets the clipboard to the text,
-//! injects Ctrl+V through the existing uinput keyboard path, waits long enough
-//! for the focused application to fetch the selection, and restores the
-//! previous clipboard best effort.
+//! GNOME and KDE do not expose data-control; on those desktops the regular
+//! `wl-copy`/`wl-paste` tools own the selection through `wl_data_device`.
+//! Sway, Hyprland and other wlroots-like compositors use the in-process
+//! data-control path instead (`docs/spec.md` §6, ADR-0002). The Host sets the
+//! clipboard to the text, injects Shift+Insert through the existing uinput
+//! keyboard path, waits long enough for the focused application to fetch the
+//! selection, and restores the previous clipboard best effort.
+//!
+//! The RemoteDesktop portal remains the fallback when `wl-clipboard` is not
+//! installed: its `NotifyKeyboardKeysym` only finds keysyms that exist in the
+//! current layout, so it cannot type mixed scripts on its own.
+//!
+//! Shift+Insert is used instead of Ctrl+V because keycode 47 is `м` on a
+//! Russian layout, so Ctrl+V would not be the paste shortcut there. The
+//! dedicated Insert key is the same key in every XKB layout.
 //!
 //! The decisions are pure and tested without a compositor:
 //!
 //! - [`Compositor`]/[`route`] choose between the clipboard, the portal and the
 //!   layout-keycode fallback;
 //! - [`restore_action`] decides what to do with the previous clipboard;
-//! - [`paste_sequence`] is the exact Ctrl+V key order.
+//! - [`paste_sequence`] is the exact Shift+Insert key order.
 //!
 //! [`ClipboardInjector`] realizes the same flow over a [`Clipboard`] seam, so
-//! the fake clipboard test drives set → Ctrl+V → restore without Wayland.
+//! the fake clipboard test drives set → Shift+Insert → restore without Wayland.
 
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
+use std::io::Write as _;
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::PermissionsExt;
+#[cfg(target_os = "linux")]
+use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::process::{Command, Stdio};
+
 use crate::input::keymap;
 use crate::input::{BoxFuture, InputBackend, InputError, InputResult, TextInjector};
 use crate::text::TextController;
 
-/// The evdev code of the left Ctrl key (shared with the keymap table).
-pub const KEY_LEFTCTRL: u32 = keymap::KEY_LEFTCTRL;
-/// The evdev code of the physical key at the QWERTY V position (shared with
-/// the keymap table). It is a position, not the letter.
-pub const KEY_V: u32 = keymap::KEY_V;
+/// The evdev code of the left Shift key (shared with the keymap table).
+pub const KEY_LEFTSHIFT: u32 = keymap::KEY_LEFTSHIFT;
+/// The evdev code of the dedicated Insert key (shared with the keymap table).
+pub const KEY_INSERT: u32 = keymap::KEY_INSERT;
 
-/// How long the clipboard stays ours after Ctrl+V before the previous
+/// How long the clipboard stays ours after Shift+Insert before the previous
 /// selection is restored. The focused application fetches the selection while
 /// handling the paste; restoring earlier can race and paste the *old*
 /// clipboard. Clipboard managers may still win the race, which is documented.
@@ -44,7 +60,8 @@ pub enum Compositor {
     /// Sway, Hyprland and other wlroots-like compositors: data-control is the
     /// native clipboard route.
     Wlroots,
-    /// GNOME, KDE and anything unrecognised: keep the existing portal policy.
+    /// GNOME, KDE and anything unrecognised: use `wl-clipboard` when it is
+    /// installed, otherwise keep the portal policy.
     Other,
 }
 
@@ -67,8 +84,8 @@ impl Compositor {
 ///
 /// Kept separate from [`Compositor::current`] so the matrix is testable
 /// without mutating the process environment. Only names that are actually
-/// wlroots-like select the clipboard; everything else preserves the portal
-/// path it already had.
+/// wlroots-like select the data-control clipboard; everything else can still
+/// use the regular `wl-clipboard` path when it is installed.
 pub fn compositor_from(
     current_desktop: Option<&str>,
     desktop_session: Option<&str>,
@@ -102,9 +119,9 @@ fn is_wlroots_name(name: &str) -> bool {
 /// Where `text` Commands go on a Wayland Host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClipboardRoute {
-    /// wlroots with data-control: set the clipboard and inject Ctrl+V.
+    /// A usable Wayland clipboard: set it and inject Shift+Insert.
     Clipboard,
-    /// GNOME/KDE/unknown: the existing RemoteDesktop portal.
+    /// GNOME/KDE without `wl-clipboard`: the RemoteDesktop portal fallback.
     Portal,
     /// wlroots without data-control: layout keycodes only, with a warning.
     LayoutOnly,
@@ -114,12 +131,19 @@ pub enum ClipboardRoute {
 ///
 /// A wlroots compositor gets the clipboard only when data-control is usable;
 /// without it there is no portal to fall back to on that desktop, so the
-/// layout keycode path stays and `text_full` is false. Non-wlroots desktops
-/// keep the portal behaviour byte-for-byte.
-pub fn route(compositor: Compositor, data_control: bool) -> ClipboardRoute {
+/// layout keycode path stays and `text_full` is false. A non-wlroots desktop
+/// (GNOME/KDE) uses the regular `wl-clipboard` tools when they are installed,
+/// because the portal's `NotifyKeyboardKeysym` only finds keysyms that are in
+/// the current layout. Without those tools it keeps the portal route.
+pub fn route(
+    compositor: Compositor,
+    data_control: bool,
+    regular_clipboard: bool,
+) -> ClipboardRoute {
     match compositor {
         Compositor::Wlroots if data_control => ClipboardRoute::Clipboard,
         Compositor::Wlroots => ClipboardRoute::LayoutOnly,
+        Compositor::Other if regular_clipboard => ClipboardRoute::Clipboard,
         Compositor::Other => ClipboardRoute::Portal,
     }
 }
@@ -160,18 +184,17 @@ pub fn restore_action(previous: &Result<Option<String>, ClipboardError>) -> Rest
 /// One key transition of the paste shortcut.
 pub type PasteKey = (u32, bool);
 
-/// Ctrl down, V down, V up, Ctrl up — evdev positions.
+/// Shift down, Insert down, Insert up, Shift up — evdev positions.
 ///
-/// This works for RU/EN and other layouts that keep the QWERTY letter
-/// positions (positional layouts). A remapped layout such as Dvorak moves the
-/// logical V to a different physical key, and the Host does not detect
-/// layouts, so Ctrl+V can press the wrong letter there.
+/// Insert is a dedicated key whose keycode is `Insert` in every XKB layout,
+/// unlike the letter V (keycode 47 is `м` in a Russian layout). This makes the
+/// paste work without detecting or switching the Host layout.
 pub fn paste_sequence() -> [PasteKey; 4] {
     [
-        (KEY_LEFTCTRL, true),
-        (KEY_V, true),
-        (KEY_V, false),
-        (KEY_LEFTCTRL, false),
+        (KEY_LEFTSHIFT, true),
+        (KEY_INSERT, true),
+        (KEY_INSERT, false),
+        (KEY_LEFTSHIFT, false),
     ]
 }
 
@@ -242,7 +265,7 @@ pub trait Clipboard: Send {
     fn clear(&mut self) -> Result<(), ClipboardError>;
 }
 
-/// The injector that owns the clipboard and the Ctrl+V keystrokes.
+/// The injector that owns the clipboard and the paste keystrokes.
 ///
 /// Cloning is cheap and shares the same clipboard, backend and controller.
 #[derive(Clone)]
@@ -284,11 +307,11 @@ impl ClipboardInjector {
         InputError::new(message)
     }
 
-    /// The blocking body: read, set, Ctrl+V, wait, restore.
+    /// The blocking body: read, set, Shift+Insert, wait, restore.
     fn inject_blocking(&self, text: &str) -> InputResult {
         if !self.controller.is_full_text() {
             return Err(InputError::new(
-                "the wlroots clipboard is not usable; using layout keycodes",
+                "the clipboard is not usable; using layout keycodes",
             ));
         }
 
@@ -310,20 +333,18 @@ impl ClipboardInjector {
             .expect("clipboard lock")
             .set_text(text)
         {
-            return Err(
-                self.clipboard_failed(format!("could not set the wlroots clipboard: {error}"))
-            );
+            return Err(self.clipboard_failed(format!("could not set the clipboard: {error}")));
         }
 
         if let Err(error) = self.send_paste() {
             // Best effort cleanup; the restore below still runs. The failure
             // is in the keyboard path, so keep reporting full text: the
             // clipboard is still usable for the next Command.
-            let _ = self.backend.key(KEY_V, false);
-            let _ = self.backend.key(KEY_LEFTCTRL, false);
+            let _ = self.backend.key(KEY_INSERT, false);
+            let _ = self.backend.key(KEY_LEFTSHIFT, false);
             let _ = self.restore(restore);
             return Err(Self::key_failed(format!(
-                "could not inject Ctrl+V: {error}"
+                "could not inject Shift+Insert: {error}"
             )));
         }
 
@@ -375,6 +396,200 @@ impl TextInjector for ClipboardInjector {
                 })?
         })
     }
+}
+
+/// The regular Wayland clipboard through the `wl-clipboard` command line tools.
+///
+/// GNOME and KDE do not expose data-control, so the in-process
+/// [`WlClipboard`] cannot own their clipboard. `wl-copy` and `wl-paste` use
+/// the core `wl_data_device` protocol and work from a background process, so
+/// they give every Wayland desktop the same paste flow as wlroots.
+#[cfg(target_os = "linux")]
+pub struct WlCopyClipboard {
+    copy: PathBuf,
+    paste: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl WlCopyClipboard {
+    pub fn new(copy: PathBuf, paste: PathBuf) -> Self {
+        Self { copy, paste }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Clipboard for WlCopyClipboard {
+    fn get_text(&mut self) -> Result<Option<String>, ClipboardError> {
+        let list = Command::new(&self.paste)
+            .arg("--list-types")
+            .output()
+            .map_err(|error| ClipboardError::new(format!("could not run wl-paste: {error}")))?;
+        if !list.status.success() {
+            let stderr = String::from_utf8_lossy(&list.stderr);
+            if stderr.contains("Nothing is copied") {
+                return Ok(None);
+            }
+            return Err(ClipboardError::new(format!(
+                "could not list the clipboard types: {}",
+                stderr.trim()
+            )));
+        }
+        let types = String::from_utf8_lossy(&list.stdout);
+        let Some(mime) = text_mime(&types) else {
+            return Err(ClipboardError::no_text(
+                "the clipboard holds no text selection",
+            ));
+        };
+        let output = Command::new(&self.paste)
+            .args(["--no-newline", "--type", mime])
+            .output()
+            .map_err(|error| ClipboardError::new(format!("could not run wl-paste: {error}")))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(ClipboardError::new(format!(
+                "could not read the clipboard: {}",
+                stderr.trim()
+            )));
+        }
+        text_from_utf8(&output.stdout)
+    }
+
+    fn set_text(&mut self, text: &str) -> Result<(), ClipboardError> {
+        // `wl-copy` forks a daemon that keeps serving the selection. Any
+        // pipe inherited by that daemon (stdout/stderr) would stay open, so
+        // neither stream may be piped here.
+        let mut child = Command::new(&self.copy)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|error| ClipboardError::new(format!("could not run wl-copy: {error}")))?;
+        child
+            .stdin
+            .take()
+            .expect("the wl-copy stdin pipe was requested")
+            .write_all(text.as_bytes())
+            .map_err(|error| ClipboardError::new(format!("could not write to wl-copy: {error}")))?;
+        let status = child
+            .wait()
+            .map_err(|error| ClipboardError::new(format!("could not wait for wl-copy: {error}")))?;
+        if !status.success() {
+            return Err(ClipboardError::new(format!(
+                "could not set the clipboard: wl-copy exited with {status}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn clear(&mut self) -> Result<(), ClipboardError> {
+        let output = Command::new(&self.copy)
+            .arg("--clear")
+            .output()
+            .map_err(|error| ClipboardError::new(format!("could not run wl-copy: {error}")))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(ClipboardError::new(format!(
+                "could not clear the clipboard: {}",
+                stderr.trim()
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Pick the best text MIME type from `wl-paste --list-types` output.
+#[cfg(target_os = "linux")]
+fn text_mime(types: &str) -> Option<&str> {
+    const PREFERRED: [&str; 5] = [
+        "text/plain;charset=utf-8",
+        "UTF8_STRING",
+        "text/plain",
+        "STRING",
+        "TEXT",
+    ];
+    for preferred in PREFERRED {
+        if types.lines().any(|line| line.trim() == preferred) {
+            return Some(preferred);
+        }
+    }
+    types
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("text/"))
+}
+
+#[cfg(target_os = "linux")]
+fn is_executable(path: &Path) -> bool {
+    path.metadata()
+        .map(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+/// Find an executable on `PATH`, with the system directories as a fallback.
+#[cfg(target_os = "linux")]
+fn find_program(name: &str) -> Option<PathBuf> {
+    let mut directories: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|path| std::env::split_paths(&path).collect())
+        .unwrap_or_default();
+    directories.push(PathBuf::from("/usr/bin"));
+    directories.push(PathBuf::from("/usr/local/bin"));
+    directories
+        .into_iter()
+        .map(|directory| directory.join(name))
+        .find(|path| is_executable(path))
+}
+
+/// Both `wl-clipboard` tools, when the session is a Wayland one and they exist.
+#[cfg(target_os = "linux")]
+pub fn regular_clipboard_paths() -> Option<(PathBuf, PathBuf)> {
+    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some()
+        || std::env::var_os("WAYLAND_SOCKET").is_some();
+    if !wayland {
+        return None;
+    }
+    let copy = find_program("wl-copy")?;
+    let paste = find_program("wl-paste")?;
+    Some((copy, paste))
+}
+
+/// Whether the regular `wl-clipboard` path can be used.
+#[cfg(target_os = "linux")]
+pub fn regular_clipboard_available() -> bool {
+    regular_clipboard_paths().is_some()
+}
+
+/// Probe the regular clipboard without changing it.
+///
+/// `wl-paste --list-types` only asks the compositor for the offered types; it
+/// does not read the selection. An empty clipboard is still a working route,
+/// so `Nothing is copied` counts as success.
+#[cfg(target_os = "linux")]
+pub fn regular_clipboard_works() -> bool {
+    let Some((_, paste)) = regular_clipboard_paths() else {
+        return false;
+    };
+    match Command::new(paste).arg("--list-types").output() {
+        Ok(output) if output.status.success() => true,
+        Ok(output) => String::from_utf8_lossy(&output.stderr).contains("Nothing is copied"),
+        Err(error) => {
+            eprintln!("wandpad: wl-clipboard is unavailable: {error}");
+            false
+        }
+    }
+}
+
+/// Whether this desktop should use the regular clipboard instead of the portal.
+///
+/// wlroots keeps its in-process data-control path; GNOME/KDE use `wl-clipboard`
+/// when it is installed, and fall back to the portal otherwise.
+#[cfg(target_os = "linux")]
+pub fn regular_clipboard_selected() -> bool {
+    Compositor::current() == Compositor::Other && regular_clipboard_available()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn regular_clipboard_available() -> bool {
+    false
 }
 
 /// The real wl-clipboard-rs adapter (Linux only).
@@ -490,6 +705,11 @@ pub fn data_control_available() -> bool {
 /// The platform clipboard used by the Host.
 #[cfg(target_os = "linux")]
 pub fn system_clipboard() -> Box<dyn Clipboard> {
+    if regular_clipboard_selected()
+        && let Some((copy, paste)) = regular_clipboard_paths()
+    {
+        return Box::new(WlCopyClipboard::new(copy, paste));
+    }
     Box::new(WlClipboard::new())
 }
 
@@ -555,6 +775,140 @@ mod tests {
     use crate::status::StatusHandle;
     use crate::text::TextState;
 
+    #[cfg(target_os = "linux")]
+    mod copy_tools {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::PathBuf;
+
+        use super::*;
+        use crate::text::test_support::TempDir;
+
+        struct FakeTools {
+            _dir: TempDir,
+            copy: PathBuf,
+            paste: PathBuf,
+            text: PathBuf,
+            types: PathBuf,
+        }
+
+        impl FakeTools {
+            fn new() -> Self {
+                let dir = TempDir::new();
+                let copy = dir.path().join("wl-copy");
+                let paste = dir.path().join("wl-paste");
+                let text = dir.path().join("text");
+                let types = dir.path().join("types");
+                write_script(
+                    &copy,
+                    &format!(
+                        "#!/bin/sh\n\
+                         if [ \"$1\" = \"--clear\" ]; then rm -f '{}' '{}'; exit 0; fi\n\
+                         printf 'text/plain;charset=utf-8\\n' > '{}'\n\
+                         cat > '{}'\n\
+                         exit 0\n",
+                        text.display(),
+                        types.display(),
+                        types.display(),
+                        text.display(),
+                    ),
+                );
+                write_script(
+                    &paste,
+                    &format!(
+                        "#!/bin/sh\n\
+                         if [ \"$1\" = \"--list-types\" ]; then\n\
+                           if [ -s '{}' ]; then cat '{}'; exit 0; else echo 'Nothing is copied' >&2; exit 1; fi\n\
+                         fi\n\
+                         cat '{}'\n\
+                         exit 0\n",
+                        types.display(),
+                        types.display(),
+                        text.display(),
+                    ),
+                );
+                Self {
+                    _dir: dir,
+                    copy,
+                    paste,
+                    text,
+                    types,
+                }
+            }
+
+            fn clipboard(&self) -> WlCopyClipboard {
+                WlCopyClipboard::new(self.copy.clone(), self.paste.clone())
+            }
+
+            fn set_types(&self, types: &str) {
+                fs::write(&self.types, types).expect("write the offered types");
+            }
+
+            fn set_raw_text(&self, bytes: &[u8]) {
+                fs::write(&self.text, bytes).expect("write the raw selection");
+            }
+        }
+
+        fn write_script(path: &std::path::Path, body: &str) {
+            fs::write(path, body).expect("write the fake tool");
+            let mut permissions = fs::metadata(path)
+                .expect("stat the fake tool")
+                .permissions();
+            permissions.set_mode(0o755);
+            fs::set_permissions(path, permissions).expect("make the fake tool executable");
+        }
+
+        #[test]
+        fn the_regular_clipboard_adapter_reads_writes_and_clears() {
+            let tools = FakeTools::new();
+            let mut clipboard = tools.clipboard();
+
+            assert_eq!(clipboard.get_text().expect("an empty clipboard"), None);
+
+            clipboard
+                .set_text("Привет, hello 🎉")
+                .expect("set the clipboard");
+            assert_eq!(
+                clipboard.get_text().expect("read the clipboard"),
+                Some("Привет, hello 🎉".to_owned())
+            );
+
+            clipboard.clear().expect("clear the clipboard");
+            assert_eq!(
+                clipboard.get_text().expect("read the cleared clipboard"),
+                None
+            );
+        }
+
+        #[test]
+        fn a_selection_without_a_text_mime_is_not_restored() {
+            let tools = FakeTools::new();
+            tools.set_types("application/octet-stream\n");
+            let mut clipboard = tools.clipboard();
+
+            let error = clipboard.get_text().expect_err("no text MIME");
+            assert_eq!(error.kind(), ClipboardErrorKind::NoText);
+        }
+
+        #[test]
+        fn invalid_utf8_is_not_restored() {
+            let tools = FakeTools::new();
+            tools.set_types("text/plain;charset=utf-8\n");
+            tools.set_raw_text(&[0xff, 0xfe]);
+            let mut clipboard = tools.clipboard();
+
+            let error = clipboard.get_text().expect_err("invalid UTF-8");
+            assert!(error.message().contains("UTF-8"), "{error}");
+        }
+
+        #[test]
+        fn text_mime_prefers_utf8_and_ignores_binary_types() {
+            let types = "application/octet-stream\ntext/plain\ntext/plain;charset=utf-8\n";
+            assert_eq!(text_mime(types), Some("text/plain;charset=utf-8"));
+            assert_eq!(text_mime("application/octet-stream\n"), None);
+        }
+    }
+
     #[test]
     fn sway_and_hyprland_select_wlroots() {
         assert_eq!(
@@ -580,7 +934,7 @@ mod tests {
     }
 
     #[test]
-    fn gnome_kde_and_unknown_keep_the_portal() {
+    fn gnome_kde_and_unknown_are_other() {
         for name in [Some("GNOME"), Some("KDE"), Some("ubuntu:GNOME"), None] {
             assert_eq!(
                 compositor_from(name, None, None, None),
@@ -591,15 +945,26 @@ mod tests {
     }
 
     #[test]
-    fn only_wlroots_with_data_control_uses_the_clipboard() {
-        assert_eq!(route(Compositor::Wlroots, true), ClipboardRoute::Clipboard);
+    fn the_clipboard_is_preferred_when_the_desktop_has_a_working_mechanism() {
         assert_eq!(
-            route(Compositor::Wlroots, false),
+            route(Compositor::Wlroots, true, false),
+            ClipboardRoute::Clipboard
+        );
+        assert_eq!(
+            route(Compositor::Wlroots, false, false),
             ClipboardRoute::LayoutOnly,
             "a wlroots compositor without data-control must not fall into the portal"
         );
-        assert_eq!(route(Compositor::Other, true), ClipboardRoute::Portal);
-        assert_eq!(route(Compositor::Other, false), ClipboardRoute::Portal);
+        assert_eq!(
+            route(Compositor::Other, false, true),
+            ClipboardRoute::Clipboard,
+            "GNOME/KDE with wl-clipboard must not use the layout-bound portal keysyms"
+        );
+        assert_eq!(
+            route(Compositor::Other, false, false),
+            ClipboardRoute::Portal,
+            "without wl-clipboard the portal is still the best available route"
+        );
     }
 
     #[test]
@@ -654,14 +1019,14 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_v_is_ctrl_down_v_down_v_up_ctrl_up() {
+    fn shift_insert_is_shift_down_insert_down_insert_up_shift_up() {
         assert_eq!(
             paste_sequence(),
             [
-                (KEY_LEFTCTRL, true),
-                (KEY_V, true),
-                (KEY_V, false),
-                (KEY_LEFTCTRL, false),
+                (KEY_LEFTSHIFT, true),
+                (KEY_INSERT, true),
+                (KEY_INSERT, false),
+                (KEY_LEFTSHIFT, false),
             ]
         );
     }
@@ -806,10 +1171,10 @@ mod tests {
             *log.lock().unwrap(),
             vec![
                 "set:Привет, hello 🎉".to_owned(),
-                format!("key:{KEY_LEFTCTRL}:true"),
-                format!("key:{KEY_V}:true"),
-                format!("key:{KEY_V}:false"),
-                format!("key:{KEY_LEFTCTRL}:false"),
+                format!("key:{KEY_LEFTSHIFT}:true"),
+                format!("key:{KEY_INSERT}:true"),
+                format!("key:{KEY_INSERT}:false"),
+                format!("key:{KEY_LEFTSHIFT}:false"),
                 "set:previous".to_owned(),
             ]
         );
@@ -830,10 +1195,10 @@ mod tests {
             *log.lock().unwrap(),
             vec![
                 "set:hi".to_owned(),
-                format!("key:{KEY_LEFTCTRL}:true"),
-                format!("key:{KEY_V}:true"),
-                format!("key:{KEY_V}:false"),
-                format!("key:{KEY_LEFTCTRL}:false"),
+                format!("key:{KEY_LEFTSHIFT}:true"),
+                format!("key:{KEY_INSERT}:true"),
+                format!("key:{KEY_INSERT}:false"),
+                format!("key:{KEY_LEFTSHIFT}:false"),
                 "clear".to_owned(),
             ]
         );
@@ -856,10 +1221,10 @@ mod tests {
             *log.lock().unwrap(),
             vec![
                 "set:hi".to_owned(),
-                format!("key:{KEY_LEFTCTRL}:true"),
-                format!("key:{KEY_V}:true"),
-                format!("key:{KEY_V}:false"),
-                format!("key:{KEY_LEFTCTRL}:false"),
+                format!("key:{KEY_LEFTSHIFT}:true"),
+                format!("key:{KEY_INSERT}:true"),
+                format!("key:{KEY_INSERT}:false"),
+                format!("key:{KEY_LEFTSHIFT}:false"),
             ],
             "a selection that cannot be read must be left as our text"
         );
@@ -884,10 +1249,10 @@ mod tests {
             *log.lock().unwrap(),
             vec![
                 "set:hi".to_owned(),
-                format!("key:{KEY_LEFTCTRL}:true"),
-                format!("key:{KEY_V}:true"),
-                format!("key:{KEY_V}:false"),
-                format!("key:{KEY_LEFTCTRL}:false"),
+                format!("key:{KEY_LEFTSHIFT}:true"),
+                format!("key:{KEY_INSERT}:true"),
+                format!("key:{KEY_INSERT}:false"),
+                format!("key:{KEY_LEFTSHIFT}:false"),
             ],
             "an image is not text; never clear a clipboard we did not capture"
         );
@@ -919,7 +1284,7 @@ mod tests {
         let error = injector.type_text("hi").await.expect_err("the key fails");
 
         assert!(
-            error.to_string().contains("Ctrl+V"),
+            error.to_string().contains("Shift+Insert"),
             "the failure is reported as a keyboard problem: {error}"
         );
         assert!(

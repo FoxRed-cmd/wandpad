@@ -32,10 +32,11 @@ depends=(
   'libxi'
   'libxrender'
   'libglvnd'
+  'wl-clipboard'
 )
 makedepends=('cargo' 'git')
 optdepends=(
-  'xdg-desktop-portal: full Unicode text on GNOME and KDE Wayland'
+  'xdg-desktop-portal: fallback text path when wl-clipboard is unavailable'
   'xdg-desktop-portal-gnome: RemoteDesktop portal backend on GNOME'
   'xdg-desktop-portal-kde: RemoteDesktop portal backend on KDE Plasma'
 )

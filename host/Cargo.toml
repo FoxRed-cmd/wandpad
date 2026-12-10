@@ -33,6 +33,9 @@ tokio = { version = "1", features = [
 tokio-rustls = { version = "0.26", default-features = false, features = ["logging"] }
 toml = "1.2"
 tungstenite = "0.29"
+# Unicode -> XKB keysym conversion for `NotifyKeyboardKeysym`; the legacy
+# Cyrillic/Greek/... keysyms are what compositor layouts actually carry.
+xkeysym = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # The Linux Host window is the separate GTK4/libadwaita process in
@@ -80,8 +83,6 @@ hex = "0.4"
 hmac = "0.12"
 sha2 = "0.10"
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
-# Independent X11 keysym values for keymap tests.
-xkeysym = "0.2"
 
 # The Host itself uses the pure-Rust provider so a Windows `cargo check` needs
 # no C toolchain. This ring-backed client exists only on Unix CI to prove that

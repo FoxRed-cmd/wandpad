@@ -25,8 +25,7 @@ pub enum TextState {
     /// The backend types arbitrary Unicode itself (Windows `SendInput`, X11
     /// keysym remapping), so no desktop portal grant is involved.
     Native,
-    /// A wlroots compositor's data-control clipboard is usable; no portal
-    /// grant is involved.
+    /// The clipboard text path is usable; no portal grant is involved.
     Clipboard,
 }
 
@@ -79,7 +78,7 @@ pub enum FallbackReason {
     SessionLost(String),
     /// The portal service itself disappeared.
     PortalLost(String),
-    /// The wlroots data-control clipboard stopped being usable.
+    /// The clipboard text path stopped being usable.
     ClipboardLost(String),
 }
 
@@ -90,9 +89,9 @@ pub enum Event {
     NoPortal(String),
     /// The backend types arbitrary Unicode without a portal grant.
     Native,
-    /// The wlroots data-control clipboard is usable.
+    /// The clipboard text path is usable.
     ClipboardReady,
-    /// The wlroots clipboard disappeared mid-Session.
+    /// The clipboard disappeared mid-Session.
     ClipboardLost(String),
     /// A one-time grant is needed; no restore token is available.
     NeedsGrant,
@@ -199,7 +198,7 @@ impl GrantPolicy {
         matches!(self.phase, Phase::Granted)
     }
 
-    /// Whether the wlroots clipboard route was lost and may be re-probed.
+    /// Whether the clipboard route was lost and may be re-probed.
     ///
     /// A locked clipboard route is suspended, not lost, so unlock resumes it
     /// without a probe.
@@ -276,7 +275,7 @@ impl GrantPolicy {
                 "the desktop portal was lost ({reason}); restart the portal and this Host"
             )),
             Phase::Fallback(FallbackReason::ClipboardLost(reason)) => Some(format!(
-                "the wlroots clipboard is no longer usable ({reason}); \
+                "the clipboard is no longer usable ({reason}); \
                  only layout keycodes can be typed"
             )),
         }
@@ -533,7 +532,7 @@ mod tests {
     }
 
     #[test]
-    fn a_wlroots_clipboard_has_full_text_without_a_grant() {
+    fn a_clipboard_has_full_text_without_a_grant() {
         let policy = applied(&[Event::ClipboardReady]);
 
         assert_eq!(policy.state(), TextState::Clipboard);
@@ -545,7 +544,7 @@ mod tests {
     }
 
     #[test]
-    fn a_lost_wlroots_clipboard_falls_back_and_does_not_offer_a_grant() {
+    fn a_lost_clipboard_falls_back_and_does_not_offer_a_grant() {
         let policy = applied(&[
             Event::ClipboardReady,
             Event::ClipboardLost("the compositor restarted".to_owned()),

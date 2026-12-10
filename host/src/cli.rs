@@ -344,7 +344,7 @@ enum TextPath {
     Native,
     /// The Wayland portal worker types it and publishes the grant state.
     Portal,
-    /// The wlroots clipboard injector types it and publishes `text_full`.
+    /// The clipboard injector types it and publishes `text_full`.
     Clipboard,
     /// No backend can type arbitrary Unicode right now.
     Unavailable,
@@ -357,9 +357,9 @@ enum TextPath {
 /// reject the `text` Command with `capability_denied`, so it must advertise
 /// `text_full: false` instead.
 ///
-/// The Wayland uinput backend uses the clipboard only on a wlroots-like
-/// desktop with data-control; every other Wayland desktop keeps the existing
-/// portal route unchanged.
+/// The Wayland uinput backend uses the clipboard on wlroots with data-control
+/// and on GNOME/KDE when `wl-clipboard` is installed; otherwise it keeps the
+/// portal route.
 fn text_path(
     kind: BackendKind,
     capabilities: Capabilities,
@@ -402,7 +402,7 @@ fn text_controller(
         TextPath::Clipboard => (
             TextController::without_portal(
                 status,
-                "the wlroots clipboard text path is only available on Linux",
+                "the Wayland clipboard text path is only available on Linux",
             ),
             None,
         ),
@@ -415,7 +415,7 @@ fn text_controller(
         TextPath::Unavailable => {
             let reason = match kind {
                 BackendKind::Uinput => {
-                    "the wlroots compositor has no data-control protocol; \
+                    "the compositor has no usable clipboard protocol; \
                      only layout keycodes are available"
                 }
                 BackendKind::Fake => "the fake backend records Commands instead of typing",
@@ -761,7 +761,7 @@ mod tests {
                 ClipboardRoute::LayoutOnly
             ),
             TextPath::Unavailable,
-            "a wlroots compositor without data-control must fall back, not claim the portal"
+            "a compositor without a usable clipboard must fall back, not claim the portal"
         );
         assert_eq!(
             text_path(BackendKind::Fake, Capabilities::ALL, ClipboardRoute::Portal),

@@ -15,7 +15,7 @@ Primary scenario: the couch. Media control, cursor, scroll, typing a title into 
 
 | Layer | Choice |
 | --- | --- |
-| Host core | Rust, tokio, axum WebSocket, rustls, rcgen, ashpd (RemoteDesktop portal), wl-clipboard-rs, tray where available |
+| Host core | Rust, tokio, axum WebSocket, rustls, rcgen, wl-clipboard-rs / wl-clipboard, ashpd (portal fallback), tray where available |
 | Host window | Windows: C#/.NET + WinUI 3 (Windows App SDK), published self-contained; Linux: Rust + GTK4/libadwaita (gtk4-rs, libadwaita-rs) against the GTK 4.6 / libadwaita 1.1 baseline, as a separate `wandpad-window` process (ADR-0006, ADR-0008) |
 | Client | Kotlin 2.x, Jetpack Compose + Material 3, minSdk 26, targetSdk 36 |
 | Transport | TLS 1.3 WebSocket, JSON text frames; UDP deferred. Host core ↔ Host window and CLI: one user-scoped local channel, JSON lines (ADR-0006) |
@@ -42,7 +42,7 @@ The channel is one per user: a named pipe on Windows, a unix socket on Linux. It
 
 The Windows installer keeps the core at the install root and the self-contained window publish in `window\`. Resolution works both ways without configuration: the core looks for a flat `Wandpad.HostWindow.exe` beside itself first (a development publish) and then for `window\Wandpad.HostWindow.exe` (the installed layout); the window looks for `wandpad.exe` beside itself and then one directory up. Linux packages and the tarball install both binaries side by side as `/usr/bin/wandpad` and `/usr/bin/wandpad-window`, so the core finds the sibling window and a window started on its own finds the sibling core. A live window reports `window_visible`, and the core starts a window that is not running with `--page status|pair|clients|settings` and, for a takeover raise, `--no-focus`. Closing the window exits only that process; the tray's Open, a second launch and `wandpad pair` reuse a connected window or start one.
 
-Host modules: `net`, `pairing`, `proto`, `input` (trait + `windows`, `x11`, `uinput`, `fake`), `text` (portal keysyms, wlroots clipboard, xkb fallback), `ipc` (the local channel and its dispatch), `config`, `cli`, and `window` (the launcher that starts or wakes the Host window); `windows/ui` is the C# WinUI frontend, and `linux/window` is the GTK4/libadwaita frontend (a GTK-free `wandpad-window-core` library plus the GTK `wandpad-window` binary). The `fake` backend is for tests and for running the Host without injection.
+Host modules: `net`, `pairing`, `proto`, `input` (trait + `windows`, `x11`, `uinput`, `fake`), `text` (Wayland clipboard, xkb fallback, portal fallback), `ipc` (the local channel and its dispatch), `config`, `cli`, and `window` (the launcher that starts or wakes the Host window); `windows/ui` is the C# WinUI frontend, and `linux/window` is the GTK4/libadwaita frontend (a GTK-free `wandpad-window-core` library plus the GTK `wandpad-window` binary). The `fake` backend is for tests and for running the Host without injection.
 
 ## 4. Identity, pairing, security
 
@@ -54,8 +54,8 @@ Host modules: `net`, `pairing`, `proto`, `input` (trait + `windows`, `x11`, `uin
 - Capabilities per Pairing: mouse, keyboard, media. The Host enforces them and closes the Session on violation. Clipboard is a future Capability.
 - One Session per Host. A second paired Client gets `busy`; takeover requires confirmation in the Host window; the evicted Client is told why.
 - Kill switch: window button, tray item, `wandpad disconnect`. No global hotkey on Wayland; Windows/X11 only.
-- Full text on GNOME/KDE Wayland needs a RemoteDesktop portal **Grant**. The Host asks for it explicitly from its window and stores the **Restore token**. It also probes the portal at startup and shows the truthful state (`Unavailable` without a portal, not `NeedsGrant`), but it never opens the portal automatically: no portal version guarantees a prompt-free start (GNOME < 46 ignores tokens, KDE may have lost them), so booting the Host can never show a dialog. The banner offers one click — **Restore full text…** when a token exists, **Grant full text…** otherwise — and only that click may open the portal. A valid token then restores silently. An invalid token is deleted so it is not replayed forever; a transient failure (portal down or locked) keeps it for next time. On KDE persistence may be lost across reboots (KDE bug 480235); GNOME < 46 asks every session. A wlroots compositor (Sway, Hyprland, …) uses the data-control clipboard instead: that route needs no portal **Grant**, and `text_full` is true while it is usable (outside the lock screen and until the route is lost).
-- Input works at the lock screen while the user session is alive, not at the greeter. The text portal is likely unavailable there, so lock-screen text falls back to layout keycodes.
+- Full text on Wayland is pasted through the system clipboard: the Host writes the whole string, presses Shift+Insert through the virtual keyboard, and restores the previous text best effort. GNOME and KDE use the regular `wl-copy`/`wl-paste` tools (no portal **Grant**); wlroots uses data-control. The dedicated Insert key is the same in every XKB layout, so this works under a Russian layout as well. `text_full` is true while the selected clipboard route is usable (outside the lock screen and until the route is lost). The RemoteDesktop portal keysym path remains a fallback only when `wl-clipboard` is absent; it can only type keysyms that exist in the current layout.
+- Input works at the lock screen while the user session is alive, not at the greeter. The clipboard is suspended there, so lock-screen text falls back to layout keycodes.
 - No local web UI and no HTTP settings server. Host config is TOML in `$XDG_CONFIG_HOME/wandpad/` or `%APPDATA%\Wandpad\`; certificate and key live beside it with 0600 permissions.
 - No telemetry.
 
@@ -63,7 +63,7 @@ Threat model: attacker on the LAN, malicious app or stolen phone. Not: physical 
 
 ## 5. Protocol
 
-TLS 1.3 WebSocket, one connection, JSON text frames. Envelope: `{"t":"<type>", ...}`. `hello` carries `proto: 1`; a major mismatch closes with a human-readable "update Wandpad". The Host answers `hello` with an informational `hello_ok` (host name, version, `text_full`, backend capabilities) and then a fresh `challenge{nonce}`; neither is authentication, and only `auth_ok` starts a Session. The `auth_ok`/`pair_result` capabilities are intersected with what the chosen backend can inject. Motion may be coalesced per frame; buttons, keys and text are never dropped; if the send queue grows, drop the oldest motion first. One `text` Command is at most 1024 characters (about two seconds of portal typing); a longer one is rejected with `text_too_long`, never silently truncated. `text_too_long` is a recoverable per-Command error, like `injection_failed`: the Session stays open.
+TLS 1.3 WebSocket, one connection, JSON text frames. Envelope: `{"t":"<type>", ...}`. `hello` carries `proto: 1`; a major mismatch closes with a human-readable "update Wandpad". The Host answers `hello` with an informational `hello_ok` (host name, version, `text_full`, backend capabilities) and then a fresh `challenge{nonce}`; neither is authentication, and only `auth_ok` starts a Session. The `auth_ok`/`pair_result` capabilities are intersected with what the chosen backend can inject. Motion may be coalesced per frame; buttons, keys and text are never dropped; if the send queue grows, drop the oldest motion first. One `text` Command is at most 1024 characters (about two seconds of paste preparation); a longer one is rejected with `text_too_long`, never silently truncated. `text_too_long` is a recoverable per-Command error, like `injection_failed`: the Session stays open.
 
 | Direction | Type | Payload |
 | --- | --- | --- |
@@ -87,7 +87,7 @@ TLS 1.3 WebSocket, one connection, JSON text frames. Envelope: `{"t":"<type>", .
 | H→C | `evicted` / `busy` | `reason`, typed `reason_code` (`takeover`/`reconnected`, `in_use`/`waiting`/`denied`) |
 | Both | `error`, `bye` | `code`, `message` |
 
-`text_full` tells the Client whether the Host can type arbitrary Unicode (portal on GNOME/KDE, clipboard on wlroots, native keysym remap on X11, `KEYEVENTF_UNICODE` on Windows) or only layout-mapped keycodes; the Client warns in the text field in the latter case. `hello_ok` reads the value at send time, and while a Session is attached the Host sends `{"t":"text_full","v":bool}` whenever the live value flips (grant made, denied, lost, native keyboard lost, wlroots clipboard lost or recovered, or suspended by the lock screen). The Client stores it and updates its state. The in-app keyboard's text field (#11) is that consumer: `text_full: false` shows a warning that only the Host layout is available, and its **Send** emits one `text` Command per click. The message is a protocol 1 addition shipped on both sides in the same release, like every other fixture backing `protocol/messages.json`; unknown types remain a protocol error rather than being silently ignored.
+`text_full` tells the Client whether the Host can type arbitrary Unicode (clipboard on Wayland, native keysym remap on X11, `KEYEVENTF_UNICODE` on Windows) or only layout-mapped keycodes; the Client warns in the text field in the latter case. `hello_ok` reads the value at send time, and while a Session is attached the Host sends `{"t":"text_full","v":bool}` whenever the live value flips (clipboard lost or recovered, portal fallback grant made or denied, native keyboard lost, or suspended by the lock screen). The Client stores it and updates its state. The in-app keyboard's text field (#11) is that consumer: `text_full: false` shows a warning that only the Host layout is available, and its **Send** emits one `text` Command per click. The message is a protocol 1 addition shipped on both sides in the same release, like every other fixture backing `protocol/messages.json`; unknown types remain a protocol error rather than being silently ignored.
 
 Heartbeat every 1 s; 4 s without a pong means the Session is dead. On any Session end the Host releases every pressed key and button. Reconnect to the last Host with a bounded three-attempt budget (0.5 s and 1 s apart), then stop and wait for the user; an explicit Reconnect starts a fresh budget. Client shows RTT from `ping`/`pong`.
 
@@ -112,13 +112,14 @@ Text is the only place where Wayland needs more than uinput (ADR-0002):
 | --- | --- |
 | Windows | `KEYEVENTF_UNICODE`, no layout involved |
 | X11 | temporary keysym remap on a spare keycode |
-| GNOME/KDE Wayland | RemoteDesktop portal (`ashpd`) + `NotifyKeyboardKeysym`: Latin-1 codepoint as-is, otherwise `0x01000000 + codepoint`, press + release per character; uinput stays in charge of motion, buttons, media and keycodes |
-| wlroots Wayland | clipboard via data-control (`wl-clipboard-rs`) + Ctrl+V; the previous clipboard is restored best effort |
+| GNOME/KDE Wayland | clipboard via `wl-clipboard` (`wl-copy`/`wl-paste`) + Shift+Insert; the previous clipboard is restored best effort; uinput stays in charge of motion, buttons, media and keycodes |
+| wlroots Wayland | clipboard via data-control (`wl-clipboard-rs`) + Shift+Insert; the previous clipboard is restored best effort |
+| Portal fallback | RemoteDesktop `NotifyKeyboardKeysym` when `wl-clipboard` is absent; only keysyms present in the current layout |
 | Fallback | xkbcommon keycode + Shift level for the configured Host layout; mixed-script strings are not possible |
 
-Portal text is sent as a whole string (compose, then send), 1–5 ms between characters; live per-keystroke text through the portal is not a v1 goal. The portal session is created only when the user clicks Restore/Grant and kept while it lives; the Host watches the portal session's `Closed` signal, so a revocation flips `text_full` immediately, not only when the next text happens to fail. Text and keys/buttons share one ordered injection path, so text followed by Enter cannot overtake; if the grant disappears before the text is typed, the layout-keycode fallback types it instead of dropping it.
+Clipboard text is set as a whole string (compose, then paste); the Host waits 150 ms for the focused application to fetch the selection before restoring the previous text. Text and keys/buttons share one ordered injection path, so text followed by Enter cannot overtake. If the clipboard route disappears before the text is set, the layout-keycode fallback types it instead of dropping it. The Host re-probes the selected clipboard mechanism on a bounded interval while lost, so a compositor restart returns to full text without restarting the Host.
 
-The wlroots clipboard route is not a portal **Grant**: `text_full` is true while data-control is usable, false while the lock screen suspends it or after the route is lost. The Host re-probes data-control on a bounded interval while lost, so a compositor restart returns to full text without restarting the Host. Ctrl+V is sent as the evdev positions of Ctrl and the QWERTY V key: RU/EN and other positional layouts work, while a remapped layout such as Dvorak can press the wrong letter (layout detection is not implemented).
+Shift+Insert is sent as the evdev positions of Shift and the dedicated Insert key. Unlike Ctrl+V (keycode 47 is `м` under a Russian layout), Insert is the same key in every XKB layout, so pasting does not depend on the Host layout. A rare application that ignores Shift+Insert cannot receive pasted text.
 
 Pointer feel: the Client owns the acceleration curve and sends relative deltas. Desktop pointer acceleration compounds with it; the PoC measures this. If it feels wrong, the Host can switch to absolute output through a virtual tablet without changing the protocol (the Client still sends deltas).
 
@@ -184,7 +185,7 @@ CI: `cargo fmt --check`, clippy `-D warnings`, tests on Linux and Windows with n
 
 - **M0 — PoC.** Host CLI, no TLS/GUI: Windows SendInput + X11 XTest, WS JSON. Client with a hardcoded IP: Pad move/click/scroll. Measure latency and pointer feel.
 - **M1 — Product skeleton.** Protocol, TLS, QR pairing, Host window (status/pair/clients/settings), saved Hosts, auto-reconnect, keyboard keys + text (Windows/X11), media keys, foreground service, signed APK. Spike: RemoteDesktop consent and keysym typing on live GNOME and KDE, including restore-token behaviour.
-- **M2 — Linux Wayland.** uinput backends, `wandpad setup`, lock-screen test, portal keysym text on GNOME/KDE, wlroots clipboard text, xkbcommon fallback, tray, autostart, packaging (.deb/.rpm/AUR/NSIS).
+- **M2 — Linux Wayland.** uinput backends, `wandpad setup`, lock-screen test, clipboard text on GNOME/KDE and wlroots, xkbcommon fallback, tray, autostart, packaging (.deb/.rpm/AUR/NSIS).
 - **M3 — Polish.** Full gesture set, inertia, palm rejection, sensitivity calibration, takeover, kill switch, notifications, RU/EN, error states, full test matrix.
 - **M4 — Optional.** libei/EIS backend (no udev), mDNS, UDP, clipboard Capability, precise volume.
 - **Host window.** WinUI 3 on C# for Windows (ADR-0006, ADR-0007) and GTK4/libadwaita in Rust for Linux (ADR-0008), both over the IPC core: native page and dialog controls per toolkit, self-contained Windows packaging, Windows 10 solid background and Windows 11 Mica, `.resw` strings, and a two-binary Linux package with the Adw 1.1 baseline and a deferred accent-colour story.
@@ -252,12 +253,12 @@ administrator. For each row, write down what you observed, not just "pass".
 **Existing desktop matrix (unchanged, still manual where stated)**
 
 - The Host window's own rows — native look, light/dark, accent, HiDPI, copy actions, QR pairing, consent, takeover focus, Revoke, Start Host, close/reopen, Quit, settings, autostart, full text and icon grouping — are in [manual-linux-window.md](manual-linux-window.md).
-- Input and text matrix: Ubuntu GNOME Wayland, Fedora GNOME Wayland, KDE Plasma Wayland, Sway, X11; portal grant, deny and restore-after-reboot; lock screen; Wi-Fi power save; reconnect; two-Client takeover; mixed RU/EN/emoji text via portal, clipboard and the native X11/Windows paths.
+- Input and text matrix: Ubuntu GNOME Wayland, Fedora GNOME Wayland, KDE Plasma Wayland, Sway, X11; clipboard paste and restore; lock screen; Wi-Fi power save; reconnect; two-Client takeover; mixed RU/EN/emoji text via the Wayland clipboard and the native X11/Windows paths.
 - Latency: pointer-to-photon is out of reach; measure command-to-inject p50/p95 and end-to-end touch-to-visible-move by feel plus logs. Target p95 < 30 ms on Wi-Fi.
 
 ## 13. Known limitations (v1)
 
-- Wayland text: full Unicode on GNOME/KDE via the portal and on wlroots via the clipboard; fallback to the configured layout when the portal is denied or unavailable, and at the lock screen. KDE may re-prompt after a reboot; GNOME < 46 prompts every session. The wlroots clipboard is restored best effort and can race with a clipboard manager.
+- Wayland text: full Unicode via the clipboard on GNOME/KDE (`wl-clipboard`) and wlroots (data-control); fallback to the configured layout when the clipboard is unavailable or at the lock screen. The clipboard is restored best effort and can race with a clipboard manager; an application that ignores Shift+Insert cannot receive pasted text.
 - No input at the login greeter; lock screen yes.
 - Windows elevated windows require starting the Host as administrator.
 - No Flatpak/Snap; no mDNS; no UDP; no clipboard Capability; no multi-monitor absolute positioning; no gaming.

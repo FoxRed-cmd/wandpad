@@ -184,12 +184,13 @@ Requires two paired phones.
 
 | ID | Check | How to observe |
 | --- | --- | --- |
-| H1 | The banner is on every page | With full text limited (fresh config and no grant; or X11/Wayland state as applicable), visit Status, Pair, Clients and Settings. Expected: one banner explains the limitation on every page and carries one **Grant full text…** or **Restore full text…** action. The Settings page also shows the full-text state and the same action in its **Full text** group; neither place invents a second kind of action. |
-| H2 | Grant full text | Click **Grant full text…**. Expected: the portal's own dialog opens only because of that click; allow it. The state becomes granted, `wandpad status` ends with `full text granted`, the banner disappears, and the phone can type mixed `Привет, hello 🎉` into a real application. |
-| H3 | Deny or cancel a grant | With no stored token, click Grant and deny/cancel the portal dialog. Expected: the state returns to needing a grant with the reason visible, `wandpad status` says `full text needs grant`, the phone falls back to layout keycodes, and nothing claims full text. |
-| H4 | Restore after a restart | After a successful grant, Quit and start again. Expected: no portal dialog opens at boot, the banner offers **Restore full text…**, and clicking it restores silently when the token is valid. Type again to confirm. |
-| H5 | Restore failure is truthful | Revoke the grant in the desktop (or delete/expire the token), then click Restore. Expected: the state becomes **restore failed** (`wandpad status`: `full text restore failed`), the dead token is gone (the next attempt offers Grant, not Restore forever), and the phone falls back to layout keycodes. |
-| H6 | X11 has no portal action | Repeat H1 on X11. Expected: the state is `native` with `wandpad status` ending in `full text native` and no Grant/Restore action; typing Unicode works through the native keysym path. Record a keymap that cannot carry the keys as `unavailable` with `full text unavailable`, if you can construct one. |
+| H1 | Clipboard route is the default | On GNOME/KDE with `wl-clipboard` installed, start the Host and run `wandpad status`. Expected: it ends with `full text clipboard`, and there is no Grant/Restore banner. Settings shows the clipboard state. |
+| H2 | Mixed Russian, English and emoji | Focus a text editor and send `Привет, hello 🎉` from the Client's **Text** field. Expected: the whole string appears in order; no layout switch and no portal dialog. |
+| H3 | Paste works under a Russian layout | Switch the Host to the Russian layout (for example Super+Space), focus a text field, and send `Привет, hello`. Expected: both scripts arrive, because Shift+Insert is layout-independent. |
+| H4 | The previous clipboard is restored | Copy a known text in another application, send a Wandpad text Command, then paste manually. Expected: the previous text is back (best effort); an image or other non-text selection is left as the Wandpad text rather than cleared. |
+| H5 | Lock screen suspends text | Lock the session and send text from the Client. Expected: the Host falls back to layout keycodes and `wandpad status` reports `full text unavailable` while locked; unlock returns to `clipboard`. |
+| H6 | Portal fallback is truthful | On a scratch GNOME/KDE system without `wl-clipboard`, start the Host. Expected: the Grant/Restore banner appears, the portal keysym path is used, and mixed-script text is limited to characters in the current layout. Reinstall `wl-clipboard` to return to the clipboard route. |
+| H7 | X11 has no clipboard action | Repeat H1 on X11. Expected: the state is `native` with `wandpad status` ending in `full text native` and no Grant/Restore action; typing Unicode works through the native keysym path. Record a keymap that cannot carry the keys as `unavailable` with `full text unavailable`, if you can construct one. |
 
 ### I. Desktop integration
 
