@@ -46,6 +46,12 @@ impl StatusViewModel {
         self.state = state;
     }
 
+    /// Forget every value from a core that has stopped, keeping the connection
+    /// status so the shell can still show its unavailable card.
+    pub fn reset(&mut self) {
+        self.state = HostState::new();
+    }
+
     /// Replace the connection state.
     pub fn apply_connection(&mut self, connection: HostConnectionStatus) {
         self.connection = connection;

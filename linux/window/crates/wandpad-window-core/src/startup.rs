@@ -24,8 +24,12 @@ use crate::state::{HostConnectionStatus, HostState};
 /// The core executable's file name.
 #[cfg(windows)]
 pub const CORE_FILE_NAME: &str = "wandpad.exe";
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 pub const CORE_FILE_NAME: &str = "wandpad";
+#[cfg(not(any(windows, target_os = "linux")))]
+compile_error!(
+    "define CORE_FILE_NAME for this target instead of inheriting another platform's binary name"
+);
 
 /// Test-only override of the core executable path.
 pub const OVERRIDE_VARIABLE: &str = "WANDPAD_CORE_EXE";

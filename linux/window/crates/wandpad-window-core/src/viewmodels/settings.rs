@@ -43,6 +43,12 @@ impl SettingsViewModel {
         self.state = state;
     }
 
+    /// Forget the accepted configuration of a core that stopped.
+    pub fn reset(&mut self) {
+        self.state = HostState::new();
+        self.sensitivity_draft = None;
+    }
+
     /// Apply one wire message; returns `false` when it was stale or irrelevant.
     pub fn apply_message(&mut self, message: &ServerMessage) -> bool {
         let applied = self.state.apply(message);

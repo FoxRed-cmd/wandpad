@@ -44,8 +44,12 @@ use crate::status::StatusHandle;
 #[cfg(windows)]
 pub const WINDOW_EXE_NAME: &str = "Wandpad.HostWindow.exe";
 /// The window executable shipped beside the core.
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 pub const WINDOW_EXE_NAME: &str = "wandpad-window";
+#[cfg(not(any(windows, target_os = "linux")))]
+compile_error!(
+    "define WINDOW_EXE_NAME for this target instead of inheriting another platform's binary name"
+);
 
 /// The subdirectory of the install directory that carries the window payload.
 ///
@@ -702,7 +706,7 @@ mod tests {
         // window-side launcher looks for `wandpad` beside itself.
         #[cfg(windows)]
         assert_eq!(WINDOW_EXE_NAME, "Wandpad.HostWindow.exe");
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
         assert_eq!(WINDOW_EXE_NAME, "wandpad-window");
     }
 
@@ -726,7 +730,7 @@ mod tests {
 
     // The payload folder is the Windows installer's layout. Linux installs the
     // window beside the core, so its resolver never searches a subdirectory.
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_linux_install_does_not_search_a_window_subdirectory() {
         let install = InstallDir::new("linux-payload");

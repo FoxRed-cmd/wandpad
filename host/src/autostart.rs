@@ -68,19 +68,10 @@ fn systemd_argument(argument: &str) -> String {
 
 /// The executable an autostart entry points at.
 ///
-/// An AppImage runs from `/tmp/.mount_*`, which disappears when it exits;
-/// `$APPIMAGE` names the stable artifact the autostart entry must use instead.
-/// It falls back to the running executable, then to the bare program name.
+/// AppImage is not shipped, so the entry always points at the installed
+/// executable (or the bare program name when `current_exe` is unavailable).
 pub fn executable() -> PathBuf {
-    executable_from(std::env::var_os("APPIMAGE"), std::env::current_exe().ok())
-}
-
-fn executable_from(appimage: Option<std::ffi::OsString>, current: Option<PathBuf>) -> PathBuf {
-    appimage
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from)
-        .or(current)
-        .unwrap_or_else(|| PathBuf::from("wandpad"))
+    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("wandpad"))
 }
 
 /// The systemd user unit that starts the Host minimized.
@@ -588,18 +579,8 @@ mod tests {
     }
 
     #[test]
-    fn an_appimage_autostart_entry_points_at_the_artifact() {
-        assert_eq!(
-            executable_from(
-                Some("/home/me/Wandpad.AppImage".into()),
-                Some(PathBuf::from("/tmp/.mount_wandpadABC/wandpad")),
-            ),
-            PathBuf::from("/home/me/Wandpad.AppImage")
-        );
-        assert_eq!(
-            executable_from(None, Some(PathBuf::from("/usr/bin/wandpad"))),
-            PathBuf::from("/usr/bin/wandpad")
-        );
+    fn the_autostart_entry_names_a_real_executable() {
+        assert!(!executable().as_os_str().is_empty());
     }
 
     #[cfg(target_os = "linux")]

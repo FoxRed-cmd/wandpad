@@ -8,7 +8,8 @@ at the root) and it is not an HTTP surface.
 
 - One user-scoped local channel: a named pipe on Windows, a unix socket on
   Linux. The name is `wandpad-host-v1-<user>`; `WANDPAD_INSTANCE_NAME` overrides
-  it for tests.
+  it for tests. `channel.json` is shared data for that naming rule (prefix,
+  override and identity format), not a message fixture.
 - Newline-delimited JSON. One complete message per line.
 - Every message repeats `proto`, which is `1`.
 - Every connection opens with `hello`.
@@ -22,8 +23,10 @@ at the root) and it is not an HTTP surface.
 - `quit` stops the Host core. The window's footer Quit sends it, waits for the
   `reply`, and closes the window; the CLI has no `quit` subcommand.
 - A live window reports its own presence with `window_visible`; the core uses
-  that one value for notifications and for the takeover prompt. A window that
-  closes without reporting is cleared when its connection ends.
+  that one value for notifications and for the takeover prompt. A window counts
+  as visible only while it is mapped and not minimized; Wayland may not expose
+  the minimized state, which is a documented best effort. A window that closes
+  without reporting is cleared when its connection ends.
 - The core addresses a connected window with `window_show` and
   `window_navigate`. A window that is not connected is started as a sibling
   process instead (see Lifecycle below).
@@ -86,7 +89,7 @@ delta).
 | `set_ack` | `field`, `value`, `config` | this client's `set` was accepted |
 | `config_error` | `field`, `code`, `message` | the debounced config write failed |
 | `error` with `host_stopping` | `code`, `message` | the core is stopping; the feed is over |
-| `window_show` | `focus` | show the window; `false` raises without taking focus |
+| `window_show` | `focus` | show the window; `false` unminimizes/maps it without activation (the compositor decides the raise) |
 | `window_navigate` | `page` (`status`/`pair`/`clients`/`settings`) | bring a page to the front |
 
 `window_show` and `window_navigate` are addressed to a live window, not to a

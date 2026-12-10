@@ -13,8 +13,7 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 
-use wandpad_window_core::dialog::DialogRequest;
-use wandpad_window_core::protocol::{PairingView, TakeoverPendingView};
+use wandpad_window_core::protocol::{PairingView, PendingPairingView, TakeoverPendingView};
 use wandpad_window_core::viewmodels::pairing::DEFAULT_DENY_REASON;
 
 use crate::i18n::{tr, tr_format};
@@ -47,14 +46,9 @@ type DecisionCallback = Rc<RefCell<Option<Box<dyn FnOnce(PairingConsentDecision)
 /// caller completes the dialog lane and sends the matching core command.
 pub fn present_pairing_consent(
     parent: &impl IsA<gtk::Window>,
-    request: &DialogRequest,
+    pending: &PendingPairingView,
     on_decision: impl FnOnce(PairingConsentDecision) + 'static,
 ) -> gtk::MessageDialog {
-    let pending = request
-        .pairing
-        .as_ref()
-        .expect("a pairing consent request names its pending phone");
-
     let dialog = gtk::MessageDialog::builder()
         .transient_for(parent)
         .modal(true)

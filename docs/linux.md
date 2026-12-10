@@ -74,11 +74,14 @@ Wayland does not let a client place itself, so the window never restores its
 position — only its size — on Wayland or X11. When the core starts the window
 for a takeover request it passes `--no-focus`, and a running window asks for a
 raise without activation. This is **best effort**: the window calls
-`set_visible` without grabbing focus, and the compositor makes the final call.
-GNOME and KDE may raise the window without focus, may only mark it urgent, or
-may leave it where it is depending on focus-stealing policy. If the window is
-closed, the takeover request starts a new one, and the core sends a desktop
-notification when no visible window reported `window_visible`.
+`unminimize()` and `set_visible(true)` without `present()` or grabbing focus,
+and the compositor makes the final call. GNOME and KDE may restore and raise
+the window without focus, may only mark it urgent, or may leave it where it is
+depending on focus-stealing policy. If the window is closed, the takeover
+request starts a new one. A window reports `window_visible` only while it is
+mapped and not minimized; Wayland may not expose the minimized state, so the
+core sends a desktop notification whenever no visible window reported itself,
+with that limitation recorded honestly.
 
 ### Runtime libraries
 

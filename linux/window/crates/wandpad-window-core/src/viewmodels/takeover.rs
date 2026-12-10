@@ -91,6 +91,16 @@ impl TakeoverViewModel {
         }
     }
 
+    /// Forget the pending request, decisions and failure of a stopped core.
+    pub fn reset(&mut self) {
+        self.pending = None;
+        self.decision = None;
+        self.last_decision_id = None;
+        self.last_decision_notice = None;
+        self.new_decision_notice = None;
+        self.failure = None;
+    }
+
     /// The request currently waiting for an answer.
     pub fn pending(&self) -> Option<&TakeoverPendingView> {
         self.pending.as_ref()

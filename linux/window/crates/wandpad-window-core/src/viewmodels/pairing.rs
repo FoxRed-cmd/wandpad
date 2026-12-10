@@ -149,6 +149,20 @@ impl PairingViewModel {
         }
     }
 
+    /// Forget the offer, request, decision and failure of a core that stopped.
+    ///
+    /// The command channel is kept: it is the startup reconnection handle, not
+    /// core state.
+    pub fn reset(&mut self) {
+        self.advertisement = None;
+        self.offer = None;
+        self.pending = None;
+        self.decision = None;
+        self.last_decision_key = None;
+        self.failure = None;
+        self.now_unix_ms = system_now_unix_ms();
+    }
+
     /// Move the countdown from the system clock and return whole seconds left.
     ///
     /// Partial seconds round up and the value stops at zero. The now value is
