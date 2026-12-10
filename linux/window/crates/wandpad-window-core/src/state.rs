@@ -149,6 +149,7 @@ pub struct HostState {
     config: Option<ConfigView>,
     config_warning: Option<Notice>,
     config_error: Option<Notice>,
+    config_error_field: Option<String>,
     command_error: Option<Notice>,
     last_session_event: Option<SessionEventKind>,
     last_session_event_client: Option<String>,
@@ -175,6 +176,7 @@ impl Default for HostState {
             config: None,
             config_warning: None,
             config_error: None,
+            config_error_field: None,
             command_error: None,
             last_session_event: None,
             last_session_event_client: None,
@@ -252,6 +254,11 @@ impl HostState {
 
     pub fn config_error(&self) -> Option<&Notice> {
         self.config_error.as_ref()
+    }
+
+    /// The field the core blamed for a config write failure, when it named one.
+    pub fn config_error_field(&self) -> Option<&str> {
+        self.config_error_field.as_deref()
     }
 
     pub fn command_error(&self) -> Option<&Notice> {
@@ -427,11 +434,18 @@ impl HostState {
             ServerMessage::SetAck { config, .. } => {
                 self.config = Some(config.clone());
                 self.config_error = None;
+                self.config_error_field = None;
                 self.command_error = None;
                 true
             }
-            ServerMessage::ConfigError { code, message, .. } => {
+            ServerMessage::ConfigError {
+                field,
+                code,
+                message,
+                ..
+            } => {
                 self.config_error = Some(Notice::plain(code.as_str(), message.clone()));
+                self.config_error_field = field.clone();
                 true
             }
             ServerMessage::Error { code, message, .. } => {
@@ -462,6 +476,7 @@ impl HostState {
         self.config = Some(snapshot.config.clone());
         self.config_warning = snapshot.config_warning.clone();
         self.config_error = None;
+        self.config_error_field = None;
         self.command_error = None;
     }
 }

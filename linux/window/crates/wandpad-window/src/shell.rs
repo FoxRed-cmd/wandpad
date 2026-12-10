@@ -34,6 +34,7 @@ use crate::clients_page::ClientsPage;
 use crate::dialogs::{self, PairingConsentDecision};
 use crate::i18n::tr;
 use crate::pair_page::PairPage;
+use crate::settings_page::SettingsPage;
 use crate::status_page::StatusPage;
 
 /// The application id shared with the desktop entry and the X11 WM class.
@@ -128,6 +129,7 @@ pub fn build(app: &adw::Application, args: &WindowArgs) {
     let config_banner = banner::config_banner();
     let takeover_banner = Banner::new("dialog-error-symbolic", None);
 
+    let settings_page = SettingsPage::new(commands.clone());
     let stack = adw::ViewStack::new();
     stack.set_vexpand(true);
     add_page(
@@ -153,11 +155,7 @@ pub fn build(app: &adw::Application, args: &WindowArgs) {
     );
     add_page(
         &stack,
-        &placeholder_page(
-            &tr("Settings"),
-            &tr("Host settings will appear here. This page is not available in this build yet."),
-            "emblem-system-symbolic",
-        ),
+        &settings_page.root,
         WindowPage::Settings,
         &tr("Settings"),
         "emblem-system-symbolic",
@@ -232,6 +230,7 @@ pub fn build(app: &adw::Application, args: &WindowArgs) {
         window,
         stack,
         status_page,
+        settings_page,
         pair_page,
         clients_page,
         full_text_banner,
@@ -283,6 +282,7 @@ struct Shell {
     window: adw::ApplicationWindow,
     stack: adw::ViewStack,
     status_page: StatusPage,
+    settings_page: SettingsPage,
     pair_page: PairPage,
     clients_page: ClientsPage,
     full_text_banner: Banner,
@@ -378,7 +378,7 @@ impl Shell {
                 }
             }
             UiEvent::State(state) => {
-                {
+                let projection = {
                     let mut ui = self.state.borrow_mut();
                     ui.status.apply_state(*state);
                     let projection = ui.status.state().clone();
@@ -386,7 +386,11 @@ impl Shell {
                     ui.takeover.apply_state(&projection);
                     ui.clients.apply_state(&projection);
                     ui.coordinator.apply_state(&projection);
-                }
+                    projection
+                };
+                // The Settings page receives the same complete projection; it
+                // never keeps a value the core did not accept.
+                self.settings_page.apply_state(projection);
                 // A request can expire or be decided elsewhere while its
                 // dialog is open; close it rather than leave stale consent on
                 // screen. The close never sends a decision for a request the
@@ -408,6 +412,7 @@ impl Shell {
         let view = &ui.status;
 
         self.status_page.render(view);
+        self.settings_page.render();
         self.pair_page.render(&ui.pairing);
         self.clients_page.render(&ui.clients);
 
@@ -982,13 +987,4 @@ fn add_page(
 ) {
     let added = stack.add_titled(child, Some(page.as_str()), title);
     added.set_icon_name(Some(icon_name));
-}
-
-fn placeholder_page(title: &str, description: &str, icon_name: &str) -> adw::StatusPage {
-    let page = adw::StatusPage::new();
-    page.set_title(title);
-    page.set_description(Some(description));
-    page.set_icon_name(Some(icon_name));
-    page.set_vexpand(true);
-    page
 }

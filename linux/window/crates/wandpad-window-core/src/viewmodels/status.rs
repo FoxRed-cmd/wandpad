@@ -145,7 +145,7 @@ impl StatusViewModel {
     }
 
     pub fn text_label(&self) -> &str {
-        self.state.text().map_or("", |text| text.label.as_str())
+        crate::viewmodels::text::label(self.state.text()).unwrap_or("")
     }
 
     pub fn text_state_code(&self) -> &str {
@@ -166,39 +166,23 @@ impl StatusViewModel {
 
     /// Whether the core offers a one-click Grant/Restore.
     pub fn show_text_action(&self) -> bool {
-        matches!(self.text_state_code(), "needs_grant" | "restore_failed") || self.can_restore()
+        crate::viewmodels::text::offers_action(self.state.text())
     }
 
     /// The single banner action's label, or `None` when no action is offered.
     pub fn text_action_label(&self) -> Option<&'static str> {
-        if !self.show_text_action() {
-            return None;
-        }
-        Some(if self.can_restore() {
-            "Restore"
-        } else {
-            "Grant"
-        })
+        crate::viewmodels::text::action_label(self.state.text())
     }
 
     /// The banner body: the core's notice when there is one, else its label.
     pub fn text_banner_text(&self) -> Option<String> {
-        let text = self.state.text()?;
-        if let Some(notice) = &text.notice {
-            return Some(format_notice(notice));
-        }
-        if text.text_full {
-            return None;
-        }
-        Some(format!("Full text: {}", text.label))
+        crate::viewmodels::text::banner_text(self.state.text())
     }
 
     /// The full-text banner belongs on every page whenever text is limited or
     /// the core has something to explain.
     pub fn show_full_text_notice(&self) -> bool {
-        self.state
-            .text()
-            .is_some_and(|text| !text.text_full || text.notice.is_some())
+        crate::viewmodels::text::show_banner(self.state.text())
     }
 
     pub fn autostart(&self) -> Option<&AutostartView> {

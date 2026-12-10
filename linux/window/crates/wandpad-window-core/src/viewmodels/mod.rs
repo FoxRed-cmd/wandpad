@@ -9,8 +9,10 @@ use crate::protocol::Notice;
 
 pub mod clients;
 pub mod pairing;
+pub mod settings;
 pub mod status;
 pub mod takeover;
+pub mod text;
 
 /// Turn a command outcome into the failure the page displays.
 ///

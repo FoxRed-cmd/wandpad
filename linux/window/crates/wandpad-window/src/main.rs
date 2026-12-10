@@ -11,6 +11,7 @@ mod dialogs;
 mod i18n;
 mod pair_page;
 mod qr;
+mod settings_page;
 mod shell;
 mod status_page;
 

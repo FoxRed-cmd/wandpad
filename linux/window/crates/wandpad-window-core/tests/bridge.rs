@@ -493,6 +493,26 @@ fn every_window_command_serialises_exactly_as_the_core_expects() {
 }
 
 #[test]
+fn a_set_is_acknowledged_by_set_ack_and_updates_the_projection() {
+    let (transport, peer) = common::scripted();
+    let (spawned, peer) = spawn_with(transport, peer, None);
+    connect_and_snapshot(&spawned.handle, &peer, &spawned.events);
+
+    let ticket = spawned.handle.set(ConfigField::Port(18000));
+    let line = peer.wait_for_kind("set", WAIT).expect("set written");
+    assert!(line.contains(r#""field":"port","value":18000"#), "{line}");
+
+    peer.push_fixture("set_ack.json");
+    assert_eq!(ticket.wait(WAIT), CommandResult::Ok);
+    let state = wait_state(&spawned.events, WAIT, |state| {
+        state.config().is_some_and(|config| config.port == 18000)
+    });
+    assert_eq!(state.config().unwrap().port, 18000);
+
+    stop(spawned.handle, peer, spawned.join);
+}
+
+#[test]
 fn one_command_is_outstanding_at_a_time() {
     let (transport, peer) = common::scripted();
     let (spawned, peer) = spawn_with(transport, peer, None);

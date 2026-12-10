@@ -13,6 +13,7 @@ use common::{
     unavailable,
 };
 use wandpad_window_core::bridge::{Bridge, BridgeConfig, SpawnedBridge};
+use wandpad_window_core::protocol::ConfigField;
 use wandpad_window_core::startup::{HostStartup, RetryPolicy};
 use wandpad_window_core::state::HostConnectionState;
 use wandpad_window_core::transport::Transport;
@@ -388,6 +389,59 @@ fn the_full_text_action_passes_through_the_current_connection() {
     peer.wait_for_kind("text_open", Duration::from_secs(2))
         .expect("text_open written");
     peer.push(r#"{"proto":1,"kind":"reply","text":"ok"}"#);
+    assert_eq!(
+        ticket.wait(Duration::from_secs(2)),
+        wandpad_window_core::bridge::CommandResult::Ok
+    );
+
+    peer.close();
+    let _ = runner.join();
+}
+
+#[test]
+fn a_setting_change_passes_through_the_current_connection() {
+    let (transport, peer) = scripted();
+    let launcher = FakeLauncher::new("/stub/wandpad");
+    let (startup, _sink) = build(
+        vec![Box::new(transport)],
+        launcher,
+        FakeClock::new(),
+        RetryPolicy::default(),
+    );
+    let commands = startup.commands();
+    assert!(
+        commands.set(ConfigField::Port(18001)).is_none(),
+        "no setting is sent before a connection exists"
+    );
+
+    let mut startup = startup;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let thread_cancel = Arc::clone(&cancel);
+    let runner = std::thread::spawn(move || startup.start(&thread_cancel));
+
+    peer.wait_for_kind("hello", Duration::from_secs(2))
+        .expect("hello written");
+    peer.push_fixture("hello_ok.json");
+    peer.wait_for_kind("subscribe", Duration::from_secs(2))
+        .expect("subscribe written");
+    peer.push_fixture("snapshot.json");
+    common::wait_until(Duration::from_secs(2), || {
+        peer.written()
+            .iter()
+            .any(|line| common::kind_of(line) == "subscribe")
+            .then_some(())
+    })
+    .expect("the connection is live");
+
+    let ticket = commands
+        .set(ConfigField::Port(18001))
+        .expect("a live connection");
+    let line = peer
+        .wait_for_kind("set", Duration::from_secs(2))
+        .expect("set written");
+    assert!(line.contains(r#""field":"port""#), "{line}");
+    assert!(line.contains("\"value\":18001"), "{line}");
+    peer.push_fixture("set_ack.json");
     assert_eq!(
         ticket.wait(Duration::from_secs(2)),
         wandpad_window_core::bridge::CommandResult::Ok
