@@ -442,8 +442,7 @@ cargo test -p wandpad --lib text::clipboard::tests::the_real_clipboard_round_tri
 
 This is the canonical rollback; `docs/linux.md` links here instead of
 repeating it. The `.deb`, `.rpm` and Arch pre-remove hooks run the first
-command automatically, before the binary is removed. For an AppImage, run it
-through the AppImage before deleting the file:
+command automatically, before the binary is removed.
 
 ```sh
 wandpad setup --remove     # or: sudo wandpad setup --remove

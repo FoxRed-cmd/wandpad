@@ -1,16 +1,18 @@
 #!/bin/sh
-# Keep the versions and AUR sources honest. Run from anywhere:
+# Keep the versions, AUR sources and package identity honest. Run from
+# anywhere:
 #   packaging/linux/check-versions.sh
 #
 # Checks:
 #   - every PKGBUILD pkgver matches Cargo.toml
-#   - the AppImage builder default matches Cargo.toml
 #   - a non-VCS AUR source does not use the VCS-only `SKIP` checksum
 #   - the two AUR install scripts stay identical
-#   - the nFPM pre-remove hook exists
+#   - the nested linux/window workspace version matches the root workspace
+#   - the nFPM pre-remove hook exists and the package ships both binaries
+#   - the one desktop entry launches the core and groups the window
 #
-# nFPM and the AppImage take their version from the same release variable that
-# this script compares to Cargo.toml (VERSION in release-linux.yml).
+# nFPM takes its version from the same release variable that this script
+# compares to Cargo.toml (VERSION in release-linux.yml).
 
 set -eu
 
@@ -38,13 +40,28 @@ for pkgbuild in "$ROOT"/packaging/aur/*/PKGBUILD; do
     fi
 done
 
+window_version=$(sed -n 's/^version = "\(.*\)"/\1/p' \
+    "$ROOT/linux/window/Cargo.toml" | head -1)
+[ "$window_version" = "$version" ] ||
+    fail "linux/window/Cargo.toml says $window_version, Cargo.toml says $version"
+
 grep -qx 'version: ${VERSION}' "$ROOT/packaging/linux/nfpm.yaml" ||
     fail "nfpm.yaml must take its version from the same release VERSION variable"
+grep -qx '  - src: target/release/wandpad$' "$ROOT/packaging/linux/nfpm.yaml" ||
+    fail "nfpm.yaml must install the core binary"
+grep -qx '  - src: target/release/wandpad-window$' "$ROOT/packaging/linux/nfpm.yaml" ||
+    fail "nfpm.yaml must install the window binary"
 
-appimage_version=$(sed -n 's/^VERSION=${VERSION:-\(.*\)}$/\1/p' \
-    "$ROOT/packaging/linux/build-appimage.sh" | head -1)
-[ "$appimage_version" = "$version" ] ||
-    fail "build-appimage.sh defaults to $appimage_version, Cargo.toml says $version"
+desktop=$ROOT/packaging/linux/dev.wandpad.Host.desktop
+[ -f "$desktop" ] || fail "packaging/linux/dev.wandpad.Host.desktop is missing"
+[ ! -e "$ROOT/packaging/linux/wandpad.desktop" ] ||
+    fail "packaging/linux/wandpad.desktop must be gone; one entry remains"
+grep -qx 'StartupWMClass=dev.wandpad.Host' "$desktop" ||
+    fail "the desktop entry must set StartupWMClass=dev.wandpad.Host"
+grep -qx 'Exec=wandpad' "$desktop" ||
+    fail "the desktop entry must launch the core with Exec=wandpad"
+grep -qx 'Icon=wandpad' "$desktop" ||
+    fail "the desktop entry must use Icon=wandpad"
 
 cmp -s "$ROOT/packaging/aur/wandpad/wandpad.install" \
     "$ROOT/packaging/aur/wandpad-git/wandpad.install" ||

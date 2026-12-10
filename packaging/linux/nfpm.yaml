@@ -9,12 +9,16 @@
 #
 # `ARCH` uses Go names (amd64, arm64). Runtime dependencies are split per
 # package format because Debian, Fedora and Arch name the same libraries
-# differently. `ldd` on the release binary shows only libc, libm and libgcc:
-# winit, glutin and x11-dl load the GUI libraries with dlopen at runtime, so
-# they are invisible to ldd but still required for the Host to start. The list
-# below is taken from the library names embedded in the release binary
+# differently. The core binary loads the GUI libraries with dlopen at runtime,
+# so they are invisible to ldd but still required for the Host to start; the
+# list is taken from the library names embedded in the release binary
 # (libxkbcommon, libwayland-client/egl, libX11/xcb/xcursor/xi/xrender, EGL/GL).
-# GTK, libdbus and fontconfig are not used by this build.
+# The window binary links GTK4 and libadwaita directly, so both are declared
+# against the Ubuntu 22.04 baseline (GTK 4.6, libadwaita 1.1).
+#
+# The package installs both halves: `wandpad` (headless core) and
+# `wandpad-window` (GTK4/libadwaita window). The desktop entry is
+# dev.wandpad.Host.desktop so the window groups under the Wandpad icon.
 name: wandpad
 arch: ${ARCH}
 platform: linux
@@ -39,6 +43,10 @@ description: |
   `wandpad setup --remove` to delete that rule and those memberships before
   the package is removed. Full text on GNOME/KDE also needs xdg-desktop-portal
   and its desktop backend.
+
+  The package installs the headless core (`wandpad`) and the GTK4/libadwaita
+  window (`wandpad-window`); the desktop entry launches the core, which opens
+  the window.
 vendor: Wandpad
 homepage: https://github.com/FoxRed-cmd/wandpad
 license: MIT
@@ -51,12 +59,16 @@ contents:
     dst: /usr/bin/wandpad
     file_info:
       mode: 0755
+  - src: target/release/wandpad-window
+    dst: /usr/bin/wandpad-window
+    file_info:
+      mode: 0755
   - src: packaging/linux/wandpad.service
     dst: /usr/lib/systemd/user/wandpad.service
     file_info:
       mode: 0644
-  - src: packaging/linux/wandpad.desktop
-    dst: /usr/share/applications/wandpad.desktop
+  - src: packaging/linux/dev.wandpad.Host.desktop
+    dst: /usr/share/applications/dev.wandpad.Host.desktop
     file_info:
       mode: 0644
   - src: packaging/linux/wandpad.svg
@@ -97,6 +109,8 @@ overrides:
     depends:
       - libc6 (>= 2.35)
       - libgcc-s1
+      - libgtk-4-1 (>= 4.6)
+      - libadwaita-1-0 (>= 1.1)
       - libxkbcommon0
       - libxkbcommon-x11-0
       - libwayland-client0
@@ -113,6 +127,8 @@ overrides:
     depends:
       - glibc >= 2.35
       - libgcc
+      - gtk4 >= 4.6
+      - libadwaita >= 1.1
       - libxkbcommon
       - libxkbcommon-x11
       - libwayland-client

@@ -58,5 +58,6 @@ Breeze-native application. The Adw 1.1 ceiling means newer libadwaita widgets
 are unavailable until the packaged baseline moves, and the accent-colour story
 is the Adwaita default. CI gains a `linux-window` job that builds and
 smoke-runs the window under Xvfb, because a `--version` check alone never
-exercises the toolkit. AppImage is not part of this decision: packages and the
-tarball carry the window, and a bundled format can return separately.
+exercises the toolkit. A single-file bundle is not part of this decision:
+packages and the tarball carry the window, and a bundled format can return
+separately.

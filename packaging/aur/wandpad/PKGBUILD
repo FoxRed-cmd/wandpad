@@ -23,6 +23,8 @@ arch=('x86_64' 'aarch64')
 url="https://github.com/FoxRed-cmd/wandpad"
 license=('MIT')
 depends=(
+  'gtk4'
+  'libadwaita'
   'libxkbcommon'
   'libxkbcommon-x11'
   'wayland'
@@ -49,20 +51,25 @@ build() {
   cd "$pkgname-$pkgver"
   export CARGO_TARGET_DIR="$srcdir/target"
   cargo build --release --locked
+  ( cd linux/window && cargo build --release --locked )
 }
 
 check() {
   "$srcdir/target/release/wandpad" --version | grep -Fqx "wandpad $pkgver"
+  "$srcdir/target/release/wandpad-window" --version \
+    | grep -Fqx "wandpad-window $pkgver"
 }
 
 package() {
   cd "$pkgname-$pkgver"
 
   install -Dm755 "$srcdir/target/release/wandpad" "$pkgdir/usr/bin/wandpad"
+  install -Dm755 "$srcdir/target/release/wandpad-window" \
+    "$pkgdir/usr/bin/wandpad-window"
   install -Dm644 packaging/linux/wandpad.service \
     "$pkgdir/usr/lib/systemd/user/wandpad.service"
-  install -Dm644 packaging/linux/wandpad.desktop \
-    "$pkgdir/usr/share/applications/wandpad.desktop"
+  install -Dm644 packaging/linux/dev.wandpad.Host.desktop \
+    "$pkgdir/usr/share/applications/dev.wandpad.Host.desktop"
   install -Dm644 packaging/linux/wandpad.svg \
     "$pkgdir/usr/share/icons/hicolor/scalable/apps/wandpad.svg"
   install -Dm644 packaging/linux/wandpad-256.png \
