@@ -28,9 +28,21 @@ pub fn tr(msgid: &str) -> String {
     gettextrs::dgettext(DOMAIN, msgid)
 }
 
+/// Translate a msgid and substitute `{0}`, `{1}`, ... placeholders in order.
+///
+/// The msgid stays one sentence for translators instead of being glued
+/// together from fragments at the call site.
+pub fn tr_format(msgid: &str, values: &[&str]) -> String {
+    let mut text = tr(msgid);
+    for (index, value) in values.iter().enumerate() {
+        text = text.replace(&format!("{{{index}}}"), value);
+    }
+    text
+}
+
 #[cfg(test)]
 mod tests {
-    use super::tr;
+    use super::{tr, tr_format};
 
     #[test]
     fn returns_the_msgid_when_no_catalog_is_installed() {
@@ -38,6 +50,18 @@ mod tests {
         assert_eq!(
             tr("The Host window is not connected yet."),
             "The Host window is not connected yet."
+        );
+    }
+
+    #[test]
+    fn format_substitutes_placeholder_values() {
+        assert_eq!(tr_format("Expires in {0} s", &["42"]), "Expires in 42 s");
+        assert_eq!(
+            tr_format(
+                "“{0}” wants to pair with this Host.\nRequest from {1}.",
+                &["Phone B", "192.168.1.11"]
+            ),
+            "“Phone B” wants to pair with this Host.\nRequest from 192.168.1.11."
         );
     }
 }

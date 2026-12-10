@@ -15,16 +15,22 @@ use std::time::Duration;
 use adw::prelude::*;
 use gtk::glib;
 
+use wandpad_window_core::bridge::{CommandResult, CommandTicket};
 use wandpad_window_core::cli::WindowArgs;
-use wandpad_window_core::dialog::{ABOUT_KEY, DialogCoordinator, DialogKind};
+use wandpad_window_core::dialog::{ABOUT_KEY, DialogCoordinator, DialogKind, DialogRequest};
 use wandpad_window_core::placement::{MIN_HEIGHT, MIN_WIDTH, PlacementStore, WindowSize};
 use wandpad_window_core::protocol::WindowPage;
 use wandpad_window_core::startup::StartupCommands;
+use wandpad_window_core::viewmodels::pairing::{
+    PairingCommands, PairingViewModel, system_now_unix_ms,
+};
 use wandpad_window_core::viewmodels::status::StatusViewModel;
 
 use crate::backend::{self, Backend, UiEvent};
 use crate::banner::{self, Banner};
+use crate::dialogs::{self, PairingConsentDecision};
 use crate::i18n::tr;
+use crate::pair_page::PairPage;
 use crate::status_page::StatusPage;
 
 /// The application id shared with the desktop entry and the X11 WM class.
@@ -38,6 +44,7 @@ const QUIT_TIMEOUT: Duration = Duration::from_secs(2);
 
 struct UiState {
     status: StatusViewModel,
+    pairing: PairingViewModel,
     coordinator: DialogCoordinator,
     dialog_open: bool,
 }
@@ -64,6 +71,36 @@ pub fn build(app: &adw::Application, args: &WindowArgs) {
         }
     });
 
+    // Pairing actions never block the main loop: each command returns a
+    // ticket that the periodic pump polls for its reply.
+    let pairing_tickets: Rc<RefCell<Vec<CommandTicket>>> = Rc::new(RefCell::new(Vec::new()));
+    let pair_page = {
+        let start_commands = commands.clone();
+        let cancel_commands = commands.clone();
+        let start_tickets = Rc::clone(&pairing_tickets);
+        let cancel_tickets = Rc::clone(&pairing_tickets);
+        PairPage::new(
+            move || {
+                if let Some(commands) = &start_commands
+                    && let Some(ticket) = commands.start_pairing()
+                {
+                    start_tickets.borrow_mut().push(ticket);
+                }
+            },
+            move || {
+                if let Some(commands) = &cancel_commands
+                    && let Some(ticket) = commands.cancel_pairing()
+                {
+                    cancel_tickets.borrow_mut().push(ticket);
+                }
+            },
+        )
+    };
+    let mut pairing_view = PairingViewModel::new();
+    if let Some(commands) = &commands {
+        pairing_view.set_commands(Arc::new(commands.clone()) as Arc<dyn PairingCommands>);
+    }
+
     let text_commands = commands.clone();
     let full_text_banner = banner::full_text_banner(Box::new(move || {
         if let Some(commands) = &text_commands {
@@ -83,11 +120,7 @@ pub fn build(app: &adw::Application, args: &WindowArgs) {
     );
     add_page(
         &stack,
-        &placeholder_page(
-            &tr("Pair"),
-            &tr("Pair a phone from this page. It is not available in this build yet."),
-            "list-add-symbolic",
-        ),
+        &pair_page.root,
         WindowPage::Pair,
         &tr("Pair"),
         "list-add-symbolic",
@@ -179,14 +212,19 @@ pub fn build(app: &adw::Application, args: &WindowArgs) {
         window,
         stack,
         status_page,
+        pair_page,
         full_text_banner,
         config_banner,
         disconnect_button,
         commands,
         cancel,
         visible,
+        pairing_tickets,
+        countdown: Rc::new(RefCell::new(None)),
+        pairing_dialog: Rc::new(RefCell::new(None)),
         state: Rc::new(RefCell::new(UiState {
             status: StatusViewModel::new(),
+            pairing: pairing_view,
             coordinator: DialogCoordinator::new(),
             dialog_open: false,
         })),
@@ -209,18 +247,25 @@ pub fn build(app: &adw::Application, args: &WindowArgs) {
     }
 }
 
+/// One open pairing dialog plus its "request vanished" guard.
+type OpenPairingDialog = (gtk::MessageDialog, Rc<Cell<bool>>);
+
 #[derive(Clone)]
 struct Shell {
     app: adw::Application,
     window: adw::ApplicationWindow,
     stack: adw::ViewStack,
     status_page: StatusPage,
+    pair_page: PairPage,
     full_text_banner: Banner,
     config_banner: Banner,
     disconnect_button: gtk::Button,
     commands: Option<StartupCommands>,
     cancel: Option<Arc<AtomicBool>>,
     visible: Arc<AtomicBool>,
+    pairing_tickets: Rc<RefCell<Vec<CommandTicket>>>,
+    countdown: Rc<RefCell<Option<glib::SourceId>>>,
+    pairing_dialog: Rc<RefCell<Option<OpenPairingDialog>>>,
     state: Rc<RefCell<UiState>>,
     placement: PlacementStore,
     closing: Rc<Cell<bool>>,
@@ -280,6 +325,7 @@ impl Shell {
     fn start_event_pump(&self, events: Receiver<UiEvent>) {
         let shell = self.clone();
         glib::timeout_add_local(EVENT_POLL, move || {
+            shell.poll_pairing_commands();
             loop {
                 match events.try_recv() {
                     Ok(event) => shell.handle_event(event),
@@ -306,13 +352,18 @@ impl Shell {
                     ui.status.apply_state(*state);
                     ui.status.state().clone()
                 };
-                self.state.borrow_mut().coordinator.apply_state(&projection);
+                {
+                    let mut ui = self.state.borrow_mut();
+                    ui.pairing.apply_state(&projection);
+                    ui.coordinator.apply_state(&projection);
+                }
             }
             UiEvent::WindowShow { focus } => self.show(focus),
             UiEvent::WindowNavigate(page) => {
                 self.stack.set_visible_child_name(page.as_str());
             }
         }
+        self.reconcile_pairing_dialog();
         self.render();
         self.pump_dialogs();
     }
@@ -322,6 +373,7 @@ impl Shell {
         let view = &ui.status;
 
         self.status_page.render(view);
+        self.pair_page.render(&ui.pairing);
 
         if view.show_full_text_notice() {
             let text = view
@@ -349,6 +401,8 @@ impl Shell {
             tr("There is no active Session to disconnect")
         };
         self.disconnect_button.set_tooltip_text(Some(&tooltip));
+        drop(ui);
+        self.sync_countdown();
     }
 
     fn show(&self, focus: bool) {
@@ -385,25 +439,189 @@ impl Shell {
                 return;
             }
             let next = ui.coordinator.queue_mut().dequeue().cloned();
-            match next {
-                Some(request) if request.kind == DialogKind::About => {
-                    ui.dialog_open = true;
-                    Some(request)
-                }
-                Some(request) => {
-                    // Only About is part of this ticket. Clear any other queued
-                    // kind so it cannot block the lane; later tickets render it.
-                    ui.coordinator.queue_mut().complete(&request.key);
-                    None
-                }
-                None => None,
+            if next.is_some() {
+                ui.dialog_open = true;
             }
+            next
+        };
+        let Some(request) = next else {
+            return;
         };
 
-        if let Some(request) = next
-            && request.kind == DialogKind::About
+        match request.kind {
+            DialogKind::About => self.show_about(),
+            DialogKind::PairingConsent => self.show_pairing_consent(&request),
+            _ => {
+                // Takeover consent and revoke confirmation arrive in later
+                // tickets. Free the lane on the next main-loop turn so a
+                // queued kind cannot block it.
+                let shell = self.clone();
+                glib::idle_add_local_once(move || {
+                    {
+                        let mut ui = shell.state.borrow_mut();
+                        ui.dialog_open = false;
+                        ui.coordinator.queue_mut().complete(&request.key);
+                    }
+                    shell.pump_dialogs();
+                });
+            }
+        }
+    }
+
+    fn show_pairing_consent(&self, request: &DialogRequest) {
+        let id = request
+            .pairing
+            .as_ref()
+            .map(|pending| pending.id.clone())
+            .unwrap_or_default();
+        let key = request.key.clone();
+        // A request that disappears from core state closes without sending a
+        // decision: the core already answered it.
+        let dismissed = Rc::new(Cell::new(false));
+
+        let shell = self.clone();
+        let dismissed_for_decision = Rc::clone(&dismissed);
+        let dialog = dialogs::present_pairing_consent(&self.window, request, move |decision| {
+            if dismissed_for_decision.get() {
+                return;
+            }
+            shell.finish_pairing_consent(&key, &id, decision);
+        });
+        *self.pairing_dialog.borrow_mut() = Some((dialog.clone(), dismissed));
+        dialog.present();
+    }
+
+    fn finish_pairing_consent(&self, key: &str, id: &str, decision: PairingConsentDecision) {
+        let ticket = {
+            let mut ui = self.state.borrow_mut();
+            ui.dialog_open = false;
+            ui.coordinator.queue_mut().complete(key);
+            match decision {
+                PairingConsentDecision::Allow => ui.pairing.approve(id),
+                PairingConsentDecision::Deny { reason } => ui.pairing.deny(id, Some(&reason)),
+            }
+        };
+        if let Some(ticket) = ticket {
+            self.pairing_tickets.borrow_mut().push(ticket);
+        }
+        self.release_pairing_dialog();
+        self.render();
+
+        // Opening the next queued dialog from inside this dialog's signal
+        // handler would stack emissions; wait for the main loop.
+        let shell = self.clone();
+        glib::idle_add_local_once(move || shell.pump_dialogs());
+    }
+
+    /// Close a consent dialog whose request vanished from core state without
+    /// sending Allow or Deny for an id the core no longer knows.
+    fn reconcile_pairing_dialog(&self) {
+        let stale = {
+            let ui = self.state.borrow();
+            ui.dialog_open && ui.coordinator.queue().current().is_none()
+        };
+        if !stale {
+            return;
+        }
+        let stored = self.pairing_dialog.borrow_mut().take();
+        let Some((dialog, dismissed)) = stored else {
+            return;
+        };
+        dismissed.set(true);
+        dialog.close();
         {
-            self.show_about();
+            let mut ui = self.state.borrow_mut();
+            ui.dialog_open = false;
+        }
+        self.render();
+        let shell = self.clone();
+        glib::idle_add_local_once(move || shell.pump_dialogs());
+    }
+
+    fn release_pairing_dialog(&self) {
+        let stored = self.pairing_dialog.borrow_mut().take();
+        if let Some((dialog, _)) = stored {
+            // Drop after the response emission has fully returned.
+            glib::idle_add_local_once(move || drop(dialog));
+        }
+    }
+
+    /// Start or stop the countdown source as the offer appears and disappears.
+    fn sync_countdown(&self) {
+        let live = {
+            let ui = self.state.borrow();
+            ui.pairing.has_live_offer()
+        };
+        if !live {
+            if let Some(source) = self.countdown.borrow_mut().take() {
+                source.remove();
+            }
+            return;
+        }
+        if self.countdown.borrow().is_some() {
+            return;
+        }
+
+        let shell = self.clone();
+        let source = glib::timeout_add_local(Duration::from_millis(250), move || {
+            if shell.countdown_tick() {
+                glib::ControlFlow::Continue
+            } else {
+                glib::ControlFlow::Break
+            }
+        });
+        *self.countdown.borrow_mut() = Some(source);
+    }
+
+    /// Recompute the countdown from the system clock, never from a local tick.
+    fn countdown_tick(&self) -> bool {
+        let now = system_now_unix_ms();
+        let live = {
+            let mut ui = self.state.borrow_mut();
+            ui.pairing.tick(now);
+            ui.pairing.has_live_offer()
+        };
+        if live {
+            let ui = self.state.borrow();
+            self.pair_page.render_countdown(&ui.pairing);
+            return true;
+        }
+
+        // The core's absolute expiry passed: show the empty state immediately
+        // instead of waiting for the clearing delta.
+        self.countdown.borrow_mut().take();
+        self.render();
+        false
+    }
+
+    /// Poll pairing command tickets so the main loop never blocks on a reply.
+    fn poll_pairing_commands(&self) {
+        let results: Vec<CommandResult> = {
+            let mut tickets = self.pairing_tickets.borrow_mut();
+            let mut finished = Vec::new();
+            tickets.retain(|ticket| match ticket.try_result() {
+                Some(result) => {
+                    finished.push(result);
+                    false
+                }
+                None => true,
+            });
+            finished
+        };
+        if results.is_empty() {
+            return;
+        }
+
+        let changed = {
+            let mut ui = self.state.borrow_mut();
+            let mut changed = false;
+            for result in &results {
+                changed = ui.pairing.apply_command_result(result) || changed;
+            }
+            changed
+        };
+        if changed {
+            self.render();
         }
     }
 
