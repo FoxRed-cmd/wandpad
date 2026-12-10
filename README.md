@@ -2,7 +2,7 @@
 
 Turn an Android phone into a wireless touchpad, keyboard and media remote for a computer on the local network.
 
-Host runs on Windows and Linux; Client is a native Android app. Pair once by scanning a QR from the Host window, then reconnect automatically. Control stays on the LAN: no cloud, no account, no telemetry. The Host is a headless Rust core plus an optional window: WinUI 3 on Windows (ADR-0006, ADR-0007), the interim egui window on Linux.
+Host runs on Windows and Linux; Client is a native Android app. Pair once by scanning a QR from the Host window, then reconnect automatically. Control stays on the LAN: no cloud, no account, no telemetry. The Host is a headless Rust core plus a separate window: WinUI 3 on Windows (ADR-0006, ADR-0007), GTK4/libadwaita on Linux (ADR-0008).
 
 **Status:** early v1. The Host has a TLS 1.3 WebSocket Session with QR Pairing, saved Pairings, tray and autostart, plus X11, Windows and Wayland/uinput input backends; the Client has the Pad, keyboard, media, text and saved Hosts. Remaining v1 polish (full gesture set, RU/EN, release packaging) is landing in later slices.
 
@@ -21,7 +21,7 @@ host/        Rust crate: the headless Host core
 windows/ui/  C# WinUI 3 Host window, UI-free library and view-model tests
 client/      Android Gradle project: the Client
 protocol/    shared JSON fixtures (wire protocol and local channel) used by both sides
-packaging/   NSIS installer; nfpm, AUR, AppImage and package-removal scripts
+packaging/   NSIS installer; nfpm, AUR and package-removal scripts
 docs/        spec, ADRs, platform notes, release notes and agent notes
 ```
 
@@ -45,7 +45,21 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-This is the whole core: on Windows it builds `wandpad.exe` with the listener, tray and CLI and opens no window of its own; on Linux it still carries the interim egui window. None of it needs the .NET SDK.
+This is the whole core: on Windows it builds `wandpad.exe` with the listener, tray and CLI and opens no window of its own; on Linux it is headless and leaves the window to the separate `wandpad-window` process. None of it needs the .NET SDK.
+
+## Build and test the Linux Host window
+
+The GTK4/libadwaita window is a nested Cargo workspace outside the core one, so the core build never needs GTK. With the GTK 4.6 and libadwaita 1.1 development packages installed (Ubuntu 22.04: `libgtk-4-dev libadwaita-1-dev`):
+
+```sh
+cd linux/window
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo build --release --locked   # -> ../../target/release/wandpad-window
+```
+
+`--version` works without a display; `--self-test` opens and closes the real window under Xvfb. The release packages install both binaries.
 
 ## Build and test the Windows Host window
 
@@ -63,13 +77,16 @@ The publish is unpackaged and self-contained, so it needs neither the .NET runti
 ## Install on Linux
 
 Release artifacts are a `.deb` (Ubuntu/Debian), `.rpm` (Fedora), a
-`wandpad-$version-linux-x86_64.tar.gz`, an AppImage, and an AUR `wandpad-git`
-recipe. The system packages install the Host binary, icons, desktop entry and
-a systemd user unit; the AppImage does not install the unit. Then run the
-one-time permission setup and log out and back in:
+`wandpad-$version-linux-x86_64.tar.gz`, and AUR `wandpad-git` / `wandpad`
+recipes. The packages install both halves — `/usr/bin/wandpad` (core) and
+`/usr/bin/wandpad-window` (GTK4/libadwaita) — plus the icons, the
+`dev.wandpad.Host.desktop` entry and a systemd user unit. The tarball has the
+same files but does not pull dependencies: it needs GTK4 4.6+ and libadwaita
+1.1+ at runtime. Then run the one-time permission setup and log out and back
+in:
 
 ```sh
-sudo apt install ./wandpad_<version>-1_amd64.deb   # or dnf / AUR / tarball / AppImage
+sudo apt install ./wandpad_<version>-1_amd64.deb   # or dnf / AUR / tarball
 wandpad setup
 ```
 

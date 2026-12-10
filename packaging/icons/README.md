@@ -5,7 +5,7 @@
 | Output | Surface |
 | --- | --- |
 | `packaging/windows/wandpad.ico` | Windows executable, Start Menu shortcut, tray, installer |
-| `packaging/linux/wandpad.svg`, `wandpad-256.png` | Linux desktop entry, AppImage and AUR packages |
+| `packaging/linux/wandpad.svg`, `wandpad-256.png` | Linux desktop entry and packages |
 | `client/app/src/main/res/drawable/ic_launcher_*.xml` | Android adaptive icon layers |
 | `client/app/src/main/res/mipmap-anydpi-v26/*.xml` | Android adaptive icon declaration |
 
