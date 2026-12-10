@@ -74,7 +74,8 @@ cargo run -p wandpad -- --version
 That produces `target\release\wandpad.exe` (or the debug build under
 `target\debug\`) with the tray, the listener and the CLI. On Windows the core
 opens no window of its own, so a source build is fully usable for CLI, tray and
-protocol work; on Linux the same crate still carries the interim egui window.
+protocol work; the Linux core is likewise headless and leaves the window to the
+separate `wandpad-window` process.
 `cargo test --workspace` must pass without the .NET SDK — the Rust jobs in CI
 run that way.
 
