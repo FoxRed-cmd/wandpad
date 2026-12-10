@@ -350,6 +350,54 @@ fn commands_pass_through_the_current_connection() {
 }
 
 #[test]
+fn the_full_text_action_passes_through_the_current_connection() {
+    let (transport, peer) = scripted();
+    let launcher = FakeLauncher::new("/stub/wandpad");
+    let (startup, _sink) = build(
+        vec![Box::new(transport)],
+        launcher,
+        FakeClock::new(),
+        RetryPolicy::default(),
+    );
+    let commands = startup.commands();
+    assert!(
+        commands.text_open().is_none(),
+        "no action before a connection exists"
+    );
+
+    let mut startup = startup;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let thread_cancel = Arc::clone(&cancel);
+    let runner = std::thread::spawn(move || startup.start(&thread_cancel));
+
+    peer.wait_for_kind("hello", Duration::from_secs(2))
+        .expect("hello written");
+    peer.push_fixture("hello_ok.json");
+    peer.wait_for_kind("subscribe", Duration::from_secs(2))
+        .expect("subscribe written");
+    peer.push_fixture("snapshot.json");
+    common::wait_until(Duration::from_secs(2), || {
+        peer.written()
+            .iter()
+            .any(|line| common::kind_of(line) == "subscribe")
+            .then_some(())
+    })
+    .expect("the connection is live");
+
+    let ticket = commands.text_open().expect("a live connection");
+    peer.wait_for_kind("text_open", Duration::from_secs(2))
+        .expect("text_open written");
+    peer.push(r#"{"proto":1,"kind":"reply","text":"ok"}"#);
+    assert_eq!(
+        ticket.wait(Duration::from_secs(2)),
+        wandpad_window_core::bridge::CommandResult::Ok
+    );
+
+    peer.close();
+    let _ = runner.join();
+}
+
+#[test]
 fn the_status_starts_as_connecting_and_the_path_is_available_before_start() {
     let (startup, _sink) = build(
         vec![Box::new(unavailable())],

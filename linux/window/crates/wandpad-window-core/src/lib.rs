@@ -17,6 +17,8 @@
 //!   with bounded backoff;
 //! - [`dialog`] is the single serialized consent dialog lane;
 //! - [`notices`] formats the core's machine-readable notices;
+//! - [`placement`] remembers the window size without GTK;
+//! - [`viewmodels`] project core state into what each page shows;
 //! - [`cli`] keeps `--page` parsing testable without a display.
 //!
 //! The GTK binary is the only place that imports a toolkit. It drives this
@@ -27,7 +29,9 @@ pub mod bridge;
 pub mod cli;
 pub mod dialog;
 pub mod notices;
+pub mod placement;
 pub mod protocol;
 pub mod startup;
 pub mod state;
 pub mod transport;
+pub mod viewmodels;

@@ -1,0 +1,104 @@
+//! The composed banner above the view stack.
+//!
+//! libadwaita 1.1 predates `AdwBanner`, so the banner is a stable `GtkRevealer`
+//! with a card, an icon, a wrapping label and at most one flat action. It sits
+//! above the `AdwViewStack`, which is how the full-text limitation stays visible
+//! on every page.
+
+use adw::prelude::*;
+
+use crate::i18n::tr;
+
+/// A composed banner row.
+#[derive(Clone)]
+pub struct Banner {
+    revealer: gtk::Revealer,
+    label: gtk::Label,
+    action: gtk::Button,
+}
+
+impl Banner {
+    /// Build a banner. When `on_action` is `None` the banner never shows an
+    /// action, which is the shape a configuration warning needs.
+    pub fn new(icon_name: &str, on_action: Option<Box<dyn Fn() + 'static>>) -> Self {
+        let content = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        content.set_margin_top(10);
+        content.set_margin_bottom(10);
+        content.set_margin_start(14);
+        content.set_margin_end(14);
+        content.add_css_class("card");
+
+        let icon = gtk::Image::from_icon_name(icon_name);
+        icon.set_valign(gtk::Align::Center);
+        icon.add_css_class("dim-label");
+        content.append(&icon);
+
+        let label = gtk::Label::new(None);
+        label.set_wrap(true);
+        label.set_xalign(0.0);
+        label.set_hexpand(true);
+        label.set_valign(gtk::Align::Center);
+        content.append(&label);
+
+        let action = gtk::Button::new();
+        action.add_css_class("flat");
+        action.set_valign(gtk::Align::Center);
+        action.set_visible(false);
+        content.append(&action);
+
+        if let Some(on_action) = on_action {
+            action.connect_clicked(move |_| on_action());
+        }
+
+        let revealer = gtk::Revealer::new();
+        revealer.set_transition_type(gtk::RevealerTransitionType::SlideDown);
+        revealer.set_reveal_child(false);
+        revealer.set_child(Some(&content));
+
+        Self {
+            revealer,
+            label,
+            action,
+        }
+    }
+
+    /// The widget to place in the shell.
+    pub fn widget(&self) -> &gtk::Revealer {
+        &self.revealer
+    }
+
+    /// Show `message` with an optional single action, or hide the banner.
+    pub fn render(&self, message: Option<&str>, action_label: Option<&str>) {
+        match message {
+            Some(message) if !message.is_empty() => {
+                self.label.set_text(message);
+                self.revealer.set_reveal_child(true);
+                match action_label {
+                    Some(label) => {
+                        self.action.set_label(label);
+                        self.action.set_visible(true);
+                    }
+                    None => self.action.set_visible(false),
+                }
+            }
+            _ => {
+                self.revealer.set_reveal_child(false);
+                self.action.set_visible(false);
+            }
+        }
+    }
+}
+
+/// A convenience for the configuration wording, which has no action.
+pub fn config_banner() -> Banner {
+    Banner::new("dialog-warning-symbolic", None)
+}
+
+/// The full-text banner's action is the shell's `text_open` command.
+pub fn full_text_banner(on_action: Box<dyn Fn() + 'static>) -> Banner {
+    let banner = Banner::new("dialog-warning-symbolic", Some(on_action));
+    banner
+        .action
+        .set_tooltip_text(Some(&tr("Ask the desktop for full-text input permission")));
+    banner
+}

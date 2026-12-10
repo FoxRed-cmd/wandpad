@@ -247,6 +247,15 @@ impl StartupCommands {
         self.current().map(|handle| handle.disconnect())
     }
 
+    /// Ask the core to restore the stored full-text grant, or open a new one,
+    /// through the current connection.
+    ///
+    /// Returns the ticket for the core's reply so the caller can poll it from
+    /// its main loop instead of blocking a UI thread.
+    pub fn text_open(&self) -> Option<crate::bridge::CommandTicket> {
+        self.current().map(|handle| handle.text_open())
+    }
+
     /// Ask the core to stop through the current connection, if any.
     pub fn quit(&self, timeout: Duration) -> Option<crate::bridge::CommandTicket> {
         self.current().map(|handle| handle.quit(timeout))
