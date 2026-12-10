@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::bridge::{BridgeEvent, BridgeHandle, HostRunResult, SpawnedBridge};
+use crate::protocol::ConfigField;
 use crate::state::{HostConnectionStatus, HostState};
 
 /// The core executable's file name.
@@ -245,6 +246,15 @@ impl StartupCommands {
     /// its main loop instead of blocking a UI thread.
     pub fn disconnect(&self) -> Option<crate::bridge::CommandTicket> {
         self.current().map(|handle| handle.disconnect())
+    }
+
+    /// Change one setting through the current connection, if any.
+    ///
+    /// The core applies the field, echoes `set_ack` and persists it after it
+    /// settles; this only sends the intention. Returns the ticket for the
+    /// core's reply so the caller never blocks a UI thread.
+    pub fn set(&self, field: ConfigField) -> Option<crate::bridge::CommandTicket> {
+        self.current().map(|handle| handle.set(field))
     }
 
     /// Ask the core to restore the stored full-text grant, or open a new one,

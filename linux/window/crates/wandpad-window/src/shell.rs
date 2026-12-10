@@ -25,6 +25,7 @@ use wandpad_window_core::viewmodels::status::StatusViewModel;
 use crate::backend::{self, Backend, UiEvent};
 use crate::banner::{self, Banner};
 use crate::i18n::tr;
+use crate::settings_page::SettingsPage;
 use crate::status_page::StatusPage;
 
 /// The application id shared with the desktop entry and the X11 WM class.
@@ -72,6 +73,7 @@ pub fn build(app: &adw::Application, args: &WindowArgs) {
     }));
     let config_banner = banner::config_banner();
 
+    let settings_page = SettingsPage::new(commands.clone());
     let stack = adw::ViewStack::new();
     stack.set_vexpand(true);
     add_page(
@@ -105,11 +107,7 @@ pub fn build(app: &adw::Application, args: &WindowArgs) {
     );
     add_page(
         &stack,
-        &placeholder_page(
-            &tr("Settings"),
-            &tr("Host settings will appear here. This page is not available in this build yet."),
-            "emblem-system-symbolic",
-        ),
+        &settings_page.root,
         WindowPage::Settings,
         &tr("Settings"),
         "emblem-system-symbolic",
@@ -179,6 +177,7 @@ pub fn build(app: &adw::Application, args: &WindowArgs) {
         window,
         stack,
         status_page,
+        settings_page,
         full_text_banner,
         config_banner,
         disconnect_button,
@@ -215,6 +214,7 @@ struct Shell {
     window: adw::ApplicationWindow,
     stack: adw::ViewStack,
     status_page: StatusPage,
+    settings_page: SettingsPage,
     full_text_banner: Banner,
     config_banner: Banner,
     disconnect_button: gtk::Button,
@@ -306,6 +306,9 @@ impl Shell {
                     ui.status.apply_state(*state);
                     ui.status.state().clone()
                 };
+                // The Settings page receives the same complete projection; it
+                // never keeps a value the core did not accept.
+                self.settings_page.apply_state(projection.clone());
                 self.state.borrow_mut().coordinator.apply_state(&projection);
             }
             UiEvent::WindowShow { focus } => self.show(focus),
@@ -322,6 +325,7 @@ impl Shell {
         let view = &ui.status;
 
         self.status_page.render(view);
+        self.settings_page.render();
 
         if view.show_full_text_notice() {
             let text = view

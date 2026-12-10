@@ -7,6 +7,7 @@
 mod backend;
 mod banner;
 mod i18n;
+mod settings_page;
 mod shell;
 mod status_page;
 

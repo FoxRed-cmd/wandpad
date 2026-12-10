@@ -483,6 +483,15 @@ impl Runner {
                 None
             }
 
+            // A field-level `set` is acknowledged with its accepted value, not
+            // a plain reply. Resolve the pending command before applying the
+            // echo so the UI can poll the ticket without blocking.
+            ServerMessage::SetAck { .. } => {
+                self.resolve_command(CommandResult::Ok);
+                self.apply(message);
+                None
+            }
+
             ServerMessage::WindowShow { focus, .. } => {
                 if let Some(window) = self.window.as_mut() {
                     window.show(focus);
