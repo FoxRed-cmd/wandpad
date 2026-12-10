@@ -95,7 +95,10 @@ pub fn clipboard_route() -> ClipboardRoute {
         // Do not touch data-control on GNOME/KDE: they keep the portal, and a
         // failed probe would only add a misleading startup warning.
         let data_control = compositor == Compositor::Wlroots && clipboard::data_control_available();
-        let regular = clipboard::regular_clipboard_available();
+        // GNOME/KDE prefer the XWayland bridge (no focus-stealing popups) and
+        // fall back to `wl-clipboard` when XWayland is not running.
+        let regular = compositor == Compositor::Other
+            && (clipboard::x11_clipboard_available() || clipboard::regular_clipboard_available());
         route(compositor, data_control, regular)
     }
     #[cfg(not(target_os = "linux"))]
@@ -143,7 +146,13 @@ pub(crate) fn start_clipboard_with_lock(
     if let Some(probe) = lock {
         runtime.spawn(controller::poll_lock_apply(probe, controller.clone()));
     }
-    if clipboard::regular_clipboard_selected() {
+    if clipboard::x11_clipboard_selected() {
+        runtime.spawn(watch_clipboard(
+            controller.clone(),
+            CLIPBOARD_REPROBE_INTERVAL,
+            clipboard::x11_clipboard_available,
+        ));
+    } else if clipboard::regular_clipboard_selected() {
         runtime.spawn(watch_clipboard(
             controller.clone(),
             CLIPBOARD_REPROBE_INTERVAL,

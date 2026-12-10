@@ -184,8 +184,8 @@ Requires two paired phones.
 
 | ID | Check | How to observe |
 | --- | --- | --- |
-| H1 | Clipboard route is the default | On GNOME/KDE with `wl-clipboard` installed, start the Host and run `wandpad status`. Expected: it ends with `full text clipboard`, and there is no Grant/Restore banner. Settings shows the clipboard state. |
-| H2 | Mixed Russian, English and emoji | Focus a text editor and send `Привет, hello 🎉` from the Client's **Text** field. Expected: the whole string appears in order; no layout switch and no portal dialog. |
+| H1 | Clipboard route is the default | On GNOME/KDE start the Host and run `wandpad status`. Expected: it ends with `full text clipboard`, and there is no Grant/Restore banner. Settings shows the clipboard state. With XWayland the log says `full text through the XWayland clipboard`. |
+| H2 | Mixed Russian, English and emoji | Focus a text editor and send `Привет, hello 🎉` from the Client's **Text** field. Expected: the whole string appears in order; no layout switch, no portal dialog and no blink of the focused field. |
 | H3 | Paste works under a Russian layout | Switch the Host to the Russian layout (for example Super+Space), focus a text field, and send `Привет, hello`. Expected: both scripts arrive, because Shift+Insert is layout-independent. |
 | H4 | Terminals paste the text | Focus a terminal that pastes the primary selection on Shift+Insert (GNOME Terminal/VTE, GNOME Console, xterm), send `echo Привет, hello 🎉`, and press Enter. Expected: the command arrives in full; the Host fills the primary selection as well as the clipboard for this reason. |
 | H5 | The previous selections are restored | Copy or select a known text in another application, send a Wandpad text Command, then paste manually. Expected: the previous clipboard and primary selection are back (best effort); an image or other non-text selection is left as the Wandpad text rather than cleared. |

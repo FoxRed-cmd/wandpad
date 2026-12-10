@@ -188,11 +188,13 @@ system toolkit, so the window follows the desktop's light/dark preference.
 The packaged binary is the same Linux build that uses:
 
 - **GNOME and KDE Wayland:** pointer, buttons, scroll, keys and media through
-  uinput; arbitrary Unicode text through the regular `wl-copy`/`wl-paste`
-  clipboard, pasted with Shift+Insert; both the previous clipboard and the
-  previous primary selection are restored best effort. Both selections are
-  filled because terminals paste the primary selection on Shift+Insert and
-  browsers paste the regular clipboard. No portal grant is needed.
+  uinput; arbitrary Unicode text through the X11 (XWayland) clipboard bridge,
+  pasted with Shift+Insert; both the previous clipboard and the previous
+  primary selection are restored best effort. Both selections are filled
+  because terminals paste the primary selection on Shift+Insert and browsers
+  paste the regular clipboard. The bridge keeps keyboard focus where it is;
+  without XWayland the Host falls back to `wl-copy`/`wl-paste`, which can blink
+  the focused window. No portal grant is needed.
   `wandpad status` reports `clipboard` and `text_full: true` while the route is
   usable. This works under a Russian layout because Insert is the same key in
   every XKB layout.

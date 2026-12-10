@@ -1,15 +1,18 @@
 //! Full-Unicode text on Wayland through the clipboard.
 //!
-//! GNOME and KDE do not expose data-control; on those desktops the regular
-//! `wl-copy`/`wl-paste` tools own the selection through `wl_data_device`.
-//! Sway, Hyprland and other wlroots-like compositors use the in-process
-//! data-control path instead (`docs/spec.md` §6, ADR-0002). The Host sets the
-//! text as both the regular clipboard and the primary selection, injects
-//! Shift+Insert through the existing uinput keyboard path, waits long enough
-//! for the focused application to fetch the selection, and restores both
-//! previous selections best effort. Both are filled because terminal emulators
-//! (GNOME Terminal/VTE, xterm) paste PRIMARY on Shift+Insert while browsers
-//! and most other applications paste the regular clipboard.
+//! GNOME and KDE do not expose data-control. There the Host fills the
+//! selections through the X11 (XWayland) bridge, which needs no focus; when
+//! XWayland is not running it falls back to the regular `wl-copy`/`wl-paste`
+//! tools, which own the selection through `wl_data_device` at the cost of a
+//! brief focus-stealing popup per call. Sway, Hyprland and other wlroots-like
+//! compositors use the in-process data-control path instead (`docs/spec.md`
+//! §6, ADR-0002). The Host sets the text as both the regular clipboard and the
+//! primary selection, injects Shift+Insert through the existing uinput
+//! keyboard path, waits long enough for the focused application to fetch the
+//! selection, and restores both previous selections best effort. Both are
+//! filled because terminal emulators (GNOME Terminal/VTE, xterm) paste PRIMARY
+//! on Shift+Insert while browsers and most other applications paste the
+//! regular clipboard.
 //!
 //! The RemoteDesktop portal remains the fallback when `wl-clipboard` is not
 //! installed: its `NotifyKeyboardKeysym` only finds keysyms that exist in the
@@ -41,6 +44,21 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 use std::process::{Command, Stdio};
+#[cfg(target_os = "linux")]
+use std::time::Instant;
+#[cfg(target_os = "linux")]
+use x11rb::connection::Connection as _;
+#[cfg(target_os = "linux")]
+use x11rb::protocol::Event as X11Event;
+#[cfg(target_os = "linux")]
+use x11rb::protocol::xproto::{
+    Atom, AtomEnum, ConnectionExt as _, EventMask, PropMode, SELECTION_NOTIFY_EVENT,
+    SelectionNotifyEvent, WindowClass,
+};
+#[cfg(target_os = "linux")]
+use x11rb::rust_connection::RustConnection;
+#[cfg(target_os = "linux")]
+use x11rb::wrapper::ConnectionExt as _;
 
 use crate::input::keymap;
 use crate::input::{BoxFuture, InputBackend, InputError, InputResult, TextInjector};
@@ -272,6 +290,15 @@ impl Selection {
             Self::Primary => "primary selection",
         }
     }
+
+    /// The X11 selection atom name.
+    #[cfg(target_os = "linux")]
+    fn x11_name(self) -> &'static str {
+        match self {
+            Self::Regular => "CLIPBOARD",
+            Self::Primary => "PRIMARY",
+        }
+    }
 }
 
 /// The clipboard operations the injector needs.
@@ -498,10 +525,10 @@ impl TextInjector for ClipboardInjector {
 
 /// The regular Wayland clipboard through the `wl-clipboard` command line tools.
 ///
-/// GNOME and KDE do not expose data-control, so the in-process
-/// [`WlClipboard`] cannot own their clipboard. `wl-copy` and `wl-paste` use
-/// the core `wl_data_device` protocol and work from a background process, so
-/// they give every Wayland desktop the same paste flow as wlroots.
+/// This is the fallback when the session has no XWayland bridge. `wl-copy`
+/// and `wl-paste` use the core `wl_data_device` protocol and work from a
+/// background process, but on Mutter every call briefly maps a focus-stealing
+/// popup, so the focused window blinks. [`X11Clipboard`] is preferred there.
 #[cfg(target_os = "linux")]
 pub struct WlCopyClipboard {
     copy: PathBuf,
@@ -843,6 +870,414 @@ impl Default for WlClipboard {
     }
 }
 
+/// How long the X11 adapter waits after taking a selection so Mutter's
+/// XWayland bridge has published the new Wayland selection before the paste
+/// keys arrive.
+#[cfg(target_os = "linux")]
+pub const X11_SELECTION_SETTLE: Duration = Duration::from_millis(40);
+
+/// How long an X11 selection read waits for the owner to answer.
+#[cfg(target_os = "linux")]
+pub const X11_READ_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// The X11 (XWayland) selection adapter.
+///
+/// Mutter implements neither data-control nor a way for an unfocused client
+/// to set the core `wl_data_device` selection: `wl-copy` works around that by
+/// briefly mapping a 1x1 popup that steals keyboard focus, so the focused
+/// window blinks on every call. The X11 selection protocol has no focus rule,
+/// and Mutter mirrors X11 `CLIPBOARD`/`PRIMARY` to Wayland through its
+/// XWayland bridge, so the Host can fill both selections with no visible
+/// focus change.
+///
+/// The adapter connects per operation, so it also survives an XWayland
+/// restart. It is only used on Wayland desktops without data-control; wlroots
+/// keeps the in-process data-control path.
+#[cfg(target_os = "linux")]
+pub struct X11Clipboard {
+    read_timeout: Duration,
+}
+
+#[cfg(target_os = "linux")]
+impl X11Clipboard {
+    /// Connect to the session's X server; fails when XWayland is not running.
+    pub fn connect() -> Result<Self, ClipboardError> {
+        if std::env::var_os("DISPLAY").is_none() {
+            return Err(ClipboardError::new("DISPLAY is not set"));
+        }
+        x11rb::connect(None).map_err(|error| {
+            ClipboardError::new(format!("could not connect to the X server: {error}"))
+        })?;
+        Ok(Self {
+            read_timeout: X11_READ_TIMEOUT,
+        })
+    }
+
+    fn read(&self, selection: Selection) -> Result<Option<String>, ClipboardError> {
+        let (connection, screen_num) = x11rb::connect(None).map_err(|error| {
+            ClipboardError::new(format!("could not connect to the X server: {error}"))
+        })?;
+        let root = connection
+            .setup()
+            .roots
+            .get(screen_num)
+            .ok_or_else(|| ClipboardError::new("the X server has no screen"))?
+            .root;
+        let window = connection.generate_id().map_err(|error| {
+            ClipboardError::new(format!("could not make an X11 window: {error}"))
+        })?;
+        connection
+            .create_window(
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                window,
+                root,
+                0,
+                0,
+                1,
+                1,
+                0,
+                WindowClass::INPUT_ONLY,
+                x11rb::COPY_FROM_PARENT,
+                &Default::default(),
+            )
+            .map_err(|error| ClipboardError::new(format!("could not make an X11 window: {error}")))?
+            .check()
+            .map_err(|error| {
+                ClipboardError::new(format!("could not make an X11 window: {error}"))
+            })?;
+
+        let selection_atom = x11_atom(&connection, selection.x11_name())?;
+        let owner = connection
+            .get_selection_owner(selection_atom)
+            .map_err(|error| {
+                ClipboardError::new(format!(
+                    "could not read the {} owner: {error}",
+                    selection.label()
+                ))
+            })?
+            .reply()
+            .map_err(|error| {
+                ClipboardError::new(format!(
+                    "could not read the {} owner: {error}",
+                    selection.label()
+                ))
+            })?
+            .owner;
+        if owner == u32::from(AtomEnum::NONE) {
+            return Ok(None);
+        }
+
+        let property = x11_atom(&connection, "WANDPAD_SELECTION")?;
+        for target in ["UTF8_STRING", "TEXT"] {
+            let target = x11_atom(&connection, target)?;
+            match convert_x11_selection(
+                &connection,
+                window,
+                selection_atom,
+                target,
+                property,
+                self.read_timeout,
+            )? {
+                Some(bytes) => return text_from_utf8(&bytes),
+                None => continue,
+            }
+        }
+        Err(ClipboardError::no_text(format!(
+            "the {} holds no text selection",
+            selection.label()
+        )))
+    }
+
+    fn own(&self, selection: Selection, text: &str) -> Result<(), ClipboardError> {
+        let (connection, screen_num) = x11rb::connect(None).map_err(|error| {
+            ClipboardError::new(format!("could not connect to the X server: {error}"))
+        })?;
+        let root = connection
+            .setup()
+            .roots
+            .get(screen_num)
+            .ok_or_else(|| ClipboardError::new("the X server has no screen"))?
+            .root;
+        let window = connection.generate_id().map_err(|error| {
+            ClipboardError::new(format!("could not make an X11 window: {error}"))
+        })?;
+        connection
+            .create_window(
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                window,
+                root,
+                0,
+                0,
+                1,
+                1,
+                0,
+                WindowClass::INPUT_ONLY,
+                x11rb::COPY_FROM_PARENT,
+                &Default::default(),
+            )
+            .map_err(|error| ClipboardError::new(format!("could not make an X11 window: {error}")))?
+            .check()
+            .map_err(|error| {
+                ClipboardError::new(format!("could not make an X11 window: {error}"))
+            })?;
+
+        let selection_atom = x11_atom(&connection, selection.x11_name())?;
+        let targets = x11_atom(&connection, "TARGETS")?;
+        let utf8 = x11_atom(&connection, "UTF8_STRING")?;
+        let text_atom = x11_atom(&connection, "TEXT")?;
+        let string_atom = x11_atom(&connection, "STRING")?;
+
+        connection
+            .set_selection_owner(window, selection_atom, x11rb::CURRENT_TIME)
+            .map_err(|error| {
+                ClipboardError::new(format!("could not set the {}: {error}", selection.label()))
+            })?
+            .check()
+            .map_err(|error| {
+                ClipboardError::new(format!("could not set the {}: {error}", selection.label()))
+            })?;
+        connection.flush().map_err(|error| {
+            ClipboardError::new(format!("could not set the {}: {error}", selection.label()))
+        })?;
+
+        let text = text.to_owned();
+        std::thread::spawn(move || {
+            serve_x11_selection(
+                connection,
+                selection_atom,
+                targets,
+                utf8,
+                text_atom,
+                string_atom,
+                text,
+            );
+        });
+        // Mutter needs to see the owner change and publish the new Wayland
+        // selection before Shift+Insert makes the target read it.
+        std::thread::sleep(X11_SELECTION_SETTLE);
+        Ok(())
+    }
+
+    fn clear_selection(&self, selection: Selection) -> Result<(), ClipboardError> {
+        let (connection, _) = x11rb::connect(None).map_err(|error| {
+            ClipboardError::new(format!("could not connect to the X server: {error}"))
+        })?;
+        let selection_atom = x11_atom(&connection, selection.x11_name())?;
+        connection
+            .set_selection_owner(x11rb::NONE, selection_atom, x11rb::CURRENT_TIME)
+            .map_err(|error| {
+                ClipboardError::new(format!(
+                    "could not clear the {}: {error}",
+                    selection.label()
+                ))
+            })?
+            .check()
+            .map_err(|error| {
+                ClipboardError::new(format!(
+                    "could not clear the {}: {error}",
+                    selection.label()
+                ))
+            })?;
+        connection.flush().map_err(|error| {
+            ClipboardError::new(format!(
+                "could not clear the {}: {error}",
+                selection.label()
+            ))
+        })?;
+        std::thread::sleep(X11_SELECTION_SETTLE);
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Clipboard for X11Clipboard {
+    fn get_text(&mut self) -> Result<Option<String>, ClipboardError> {
+        self.read(Selection::Regular)
+    }
+
+    fn set_text(&mut self, text: &str) -> Result<(), ClipboardError> {
+        self.own(Selection::Regular, text)
+    }
+
+    fn clear(&mut self) -> Result<(), ClipboardError> {
+        self.clear_selection(Selection::Regular)
+    }
+
+    fn get_primary_text(&mut self) -> Result<Option<String>, ClipboardError> {
+        self.read(Selection::Primary)
+    }
+
+    fn set_primary_text(&mut self, text: &str) -> Result<(), ClipboardError> {
+        self.own(Selection::Primary, text)
+    }
+
+    fn clear_primary(&mut self) -> Result<(), ClipboardError> {
+        self.clear_selection(Selection::Primary)
+    }
+}
+
+/// Intern one X11 atom.
+#[cfg(target_os = "linux")]
+fn x11_atom(connection: &RustConnection, name: &str) -> Result<Atom, ClipboardError> {
+    connection
+        .intern_atom(false, name.as_bytes())
+        .map_err(|error| ClipboardError::new(format!("could not intern {name}: {error}")))?
+        .reply()
+        .map(|reply| reply.atom)
+        .map_err(|error| ClipboardError::new(format!("could not intern {name}: {error}")))
+}
+
+/// Ask the selection owner for one target and read the answer.
+///
+/// `Ok(None)` means the owner exists but does not offer this target; the
+/// caller can try the next text target.
+#[cfg(target_os = "linux")]
+fn convert_x11_selection(
+    connection: &RustConnection,
+    window: u32,
+    selection: Atom,
+    target: Atom,
+    property: Atom,
+    timeout: Duration,
+) -> Result<Option<Vec<u8>>, ClipboardError> {
+    connection
+        .convert_selection(window, selection, target, property, x11rb::CURRENT_TIME)
+        .map_err(|error| ClipboardError::new(format!("could not request the selection: {error}")))?
+        .check()
+        .map_err(|error| {
+            ClipboardError::new(format!("could not request the selection: {error}"))
+        })?;
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        if Instant::now() >= deadline {
+            return Err(ClipboardError::new(
+                "the selection owner did not answer in time",
+            ));
+        }
+        match connection.poll_for_event() {
+            Ok(Some(X11Event::SelectionNotify(event)))
+                if event.requestor == window && event.selection == selection =>
+            {
+                if event.property == u32::from(AtomEnum::NONE) {
+                    return Ok(None);
+                }
+                let reply = connection
+                    .get_property(true, window, event.property, AtomEnum::ANY, 0, u32::MAX)
+                    .map_err(|error| {
+                        ClipboardError::new(format!("could not read the selection: {error}"))
+                    })?
+                    .reply()
+                    .map_err(|error| {
+                        ClipboardError::new(format!("could not read the selection: {error}"))
+                    })?;
+                return Ok(Some(reply.value));
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => std::thread::sleep(Duration::from_millis(2)),
+            Err(error) => {
+                return Err(ClipboardError::new(format!(
+                    "could not read the selection: {error}"
+                )));
+            }
+        }
+    }
+}
+
+/// Serve selection requests until another client takes the selection.
+///
+/// The thread keeps the window and connection alive; when the selection is
+/// lost (`SelectionClear`), it returns and the connection is dropped.
+#[cfg(target_os = "linux")]
+fn serve_x11_selection(
+    connection: RustConnection,
+    selection: Atom,
+    targets: Atom,
+    utf8: Atom,
+    text_atom: Atom,
+    string_atom: Atom,
+    text: String,
+) {
+    loop {
+        let Ok(event) = connection.wait_for_event() else {
+            return;
+        };
+        match event {
+            X11Event::SelectionRequest(request) if request.selection == selection => {
+                let property = if request.property == u32::from(AtomEnum::NONE) {
+                    request.target
+                } else {
+                    request.property
+                };
+                let ok = if request.target == targets {
+                    connection
+                        .change_property32(
+                            PropMode::REPLACE,
+                            request.requestor,
+                            property,
+                            AtomEnum::ATOM,
+                            &[utf8, text_atom, string_atom],
+                        )
+                        .map(|cookie| cookie.check().is_ok())
+                        .unwrap_or(false)
+                } else if request.target == utf8
+                    || request.target == text_atom
+                    || request.target == string_atom
+                {
+                    connection
+                        .change_property8(
+                            PropMode::REPLACE,
+                            request.requestor,
+                            property,
+                            request.target,
+                            text.as_bytes(),
+                        )
+                        .map(|cookie| cookie.check().is_ok())
+                        .unwrap_or(false)
+                } else {
+                    false
+                };
+                let notify = SelectionNotifyEvent {
+                    response_type: SELECTION_NOTIFY_EVENT,
+                    sequence: 0,
+                    time: request.time,
+                    requestor: request.requestor,
+                    selection: request.selection,
+                    target: request.target,
+                    property: if ok {
+                        property
+                    } else {
+                        u32::from(AtomEnum::NONE)
+                    },
+                };
+                if connection
+                    .send_event(false, request.requestor, EventMask::NO_EVENT, notify)
+                    .is_err()
+                {
+                    return;
+                }
+                if connection.flush().is_err() {
+                    return;
+                }
+            }
+            X11Event::SelectionClear(clear) if clear.selection == selection => return,
+            _ => {}
+        }
+    }
+}
+
+/// Whether the XWayland bridge is available in this session.
+#[cfg(target_os = "linux")]
+pub fn x11_clipboard_available() -> bool {
+    X11Clipboard::connect().is_ok()
+}
+
+/// Whether GNOME/KDE should use the XWayland bridge instead of `wl-clipboard`.
+#[cfg(target_os = "linux")]
+pub fn x11_clipboard_selected() -> bool {
+    Compositor::current() == Compositor::Other && x11_clipboard_available()
+}
+
 /// Decode a selection as UTF-8, refusing to restore mojibake.
 ///
 /// `from_utf8_lossy` would replace invalid bytes with U+FFFD and later write
@@ -890,12 +1325,29 @@ pub fn data_control_available() -> bool {
 }
 
 /// The platform clipboard used by the Host.
+///
+/// On GNOME/KDE the XWayland bridge is preferred because it can fill both
+/// selections without stealing focus; `wl-clipboard` is the fallback for a
+/// session without XWayland. wlroots keeps the in-process data-control path.
 #[cfg(target_os = "linux")]
 pub fn system_clipboard() -> Box<dyn Clipboard> {
-    if regular_clipboard_selected()
-        && let Some((copy, paste)) = regular_clipboard_paths()
-    {
-        return Box::new(WlCopyClipboard::new(copy, paste));
+    if Compositor::current() == Compositor::Other {
+        match X11Clipboard::connect() {
+            Ok(clipboard) => {
+                eprintln!("wandpad: full text through the XWayland clipboard");
+                return Box::new(clipboard);
+            }
+            Err(error) => {
+                eprintln!(
+                    "wandpad: the XWayland clipboard is unavailable ({error}); \
+                     falling back to wl-clipboard"
+                );
+            }
+        }
+        if let Some((copy, paste)) = regular_clipboard_paths() {
+            return Box::new(WlCopyClipboard::new(copy, paste));
+        }
+        return Box::new(WlClipboard::new());
     }
     Box::new(WlClipboard::new())
 }
@@ -1356,6 +1808,56 @@ mod tests {
         match previous {
             Some(text) => clipboard.set_text(&text).expect("restore the selection"),
             None => clipboard.clear().expect("clear the probe selection"),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_two_selections_use_the_standard_x11_atoms() {
+        assert_eq!(Selection::Regular.x11_name(), "CLIPBOARD");
+        assert_eq!(Selection::Primary.x11_name(), "PRIMARY");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs a running XWayland session"]
+    fn the_real_x11_clipboard_round_trips_and_restores() {
+        let mut clipboard = X11Clipboard::connect().expect("connect to XWayland");
+        let previous = clipboard.get_text().expect("read the previous clipboard");
+        let previous_primary = clipboard
+            .get_primary_text()
+            .expect("read the previous primary selection");
+
+        clipboard
+            .set_text("wandpad probe 🎉")
+            .expect("set the clipboard");
+        clipboard
+            .set_primary_text("wandpad primary 🎉")
+            .expect("set the primary selection");
+
+        assert_eq!(
+            clipboard.get_text().expect("read back").as_deref(),
+            Some("wandpad probe 🎉")
+        );
+        assert_eq!(
+            clipboard
+                .get_primary_text()
+                .expect("read the primary back")
+                .as_deref(),
+            Some("wandpad primary 🎉")
+        );
+
+        match previous {
+            Some(text) => clipboard.set_text(&text).expect("restore the clipboard"),
+            None => clipboard.clear().expect("clear the probe clipboard"),
+        }
+        match previous_primary {
+            Some(text) => clipboard
+                .set_primary_text(&text)
+                .expect("restore the primary selection"),
+            None => clipboard
+                .clear_primary()
+                .expect("clear the probe primary selection"),
         }
     }
 

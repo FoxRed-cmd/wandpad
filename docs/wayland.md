@@ -8,12 +8,12 @@ or consumer-control device. There is no root daemon, no ydotool dependency and
 no per-event IPC.
 
 The Host uses uinput only for input. Text is a separate problem: on GNOME and
-KDE Wayland full Unicode goes through the regular `wl-copy`/`wl-paste`
-clipboard; on wlroots-like compositors (Sway, Hyprland, …) it goes through
-data-control. Both fill the regular clipboard and the primary selection and
+KDE Wayland full Unicode goes through the X11 (XWayland) clipboard bridge, with
+`wl-copy`/`wl-paste` as the fallback; on wlroots-like compositors (Sway,
+Hyprland, …) it goes through data-control. All fill the regular clipboard and the primary selection and
 paste with Shift+Insert. The RemoteDesktop portal keysym path remains a
-fallback when `wl-clipboard` is missing, and layout keycodes keep the Session
-usable when no clipboard route exists.
+fallback when no clipboard route exists, and layout keycodes keep the Session
+usable then.
 
 ## Runtime selection
 
@@ -173,8 +173,11 @@ waits for the focused application to fetch the selection, and restores both
 previous selections best effort. Both are needed because terminal emulators
 (GNOME Terminal/VTE, GNOME Console, xterm) paste the primary selection on
 Shift+Insert, while browsers and most other applications paste the regular
-clipboard. GNOME and KDE use the regular `wl-copy`/`wl-paste` tools
-(`wl_data_device`); Sway, Hyprland and other wlroots-like compositors use
+clipboard. GNOME and KDE fill both selections through the X11 (XWayland)
+bridge, which needs no keyboard focus; without XWayland they fall back to the
+regular `wl-copy`/`wl-paste` tools (`wl_data_device`), and each such call can
+briefly blink the focused window because Mutter only lets the focused client
+set the selection. Sway, Hyprland and other wlroots-like compositors use
 `wlr-data-control`/`ext-data-control` in process (`wl-clipboard-rs`). uinput
 still owns pointer motion, buttons, scroll, plain keys and media; the clipboard
 is only a text injector (ADR-0001/0002, ADR-0009).
@@ -191,9 +194,11 @@ instead of being written back as replacement characters. A selection with no
 text MIME (an image, a file list) or one that could not be read is left as the
 pasted text rather than cleared: the Host never captured it, so it does not
 write a guess back. An application that ignores Shift+Insert cannot receive
-pasted text. The primary selection is a best-effort mirror: a compositor whose
-data-control cannot serve PRIMARY still gets the regular clipboard, so
-browsers paste normally and a terminal keeps its old primary.
+pasted text. The X11 bridge keeps the focus where it is: Mutter's XWayland
+mirror takes and serves both selections inside the compositor, with no popup
+and no focus change. The X11 adapter connects per operation and waits 40 ms
+after taking a selection, so Mutter has published the new Wayland selection
+before the paste keys arrive.
 
 X11 and Windows do not use the clipboard: Windows sends UTF-16 code units
 through `KEYEVENTF_UNICODE`, and X11 remaps a spare keycode to the character's
@@ -347,9 +352,10 @@ device: play/pause, next, previous, volume up/down and mute.
   compositor/route policy, restore decision and Shift+Insert order, a
   `Clipboard` seam with a fake that captures the regular clipboard and the
   primary selection separately, the `ClipboardInjector` over the uinput key
-  path, and both the `wl-clipboard-rs` (data-control) and `wl-copy`/`wl-paste`
-  adapters. The real compositor probe is an ignored test that is expected to
-  fail on GNOME/KDE for data-control.
+  path, and three adapters: X11/XWayland (no focus change), `wl-copy`/`wl-paste`
+  (fallback) and `wl-clipboard-rs` data-control (wlroots). The real compositor
+  probes are ignored tests: data-control is expected to fail on GNOME/KDE, the
+  X11 one needs XWayland.
 - `host/src/input/unicode.rs` — the pure Unicode → event plan shared by
   Windows (UTF-16 units, surrogate pairs) and X11 (keysyms); newlines become
   Return, tabs Tab and CRLF one Return. `windows_batches` puts every 128-record
@@ -422,7 +428,8 @@ wlroots paste still need a human on the named desktop:
       `Привет, мир! 🎉` from the Client, and confirm the whole string arrives
       under both EN and RU Host layouts; check both the previous clipboard and
       the previous primary selection are restored and `wandpad status` says
-      `clipboard`.
+      `clipboard`. The focused field must not blink or lose its focus ring
+      (with XWayland the bridge does not touch focus).
 - [ ] Terminal paste: focus a terminal (GNOME Terminal/VTE, GNOME Console,
       xterm), send `echo Привет, hello` and confirm the command arrives.
       These paste the primary selection on Shift+Insert, so the Host fills it
@@ -507,9 +514,11 @@ through this machine's existing `uaccess` ACL:
   dialog, create a session or grant anything, so the grant, keysym typing and
   restore rows below still need a human click.
 
-The regular `wl-copy`/`wl-paste` adapter was exercised on this GNOME session:
-set, read back and restore of the previous clipboard and primary selection
-worked. The fake-clipboard
+Both live paths were exercised on this GNOME session. The X11 (XWayland)
+adapter set, read back and restored both selections; the full injector offered
+`Привет, hello 🎉` in the regular clipboard and PRIMARY, restored both previous
+values, and pressed Shift+Insert, in 325 ms. The regular `wl-copy`/`wl-paste`
+fallback was exercised the same way earlier. The fake-clipboard
 flow (text → set → Shift+Insert → restore, failure → layout fallback with a
 warning and `text_full: false`) is automated. The real paste into an
 application, the portal fallback grant and the wlroots data-control route still
