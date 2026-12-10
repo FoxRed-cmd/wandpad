@@ -51,6 +51,7 @@ impl WindowProcess for FakeChild {
 }
 
 struct FakeLauncher {
+    path: PathBuf,
     pages: Mutex<Vec<Option<WindowPage>>>,
     focuses: Mutex<Vec<bool>>,
     launches: AtomicUsize,
@@ -60,6 +61,7 @@ struct FakeLauncher {
 impl FakeLauncher {
     fn new() -> Arc<Self> {
         Arc::new(Self {
+            path: PathBuf::from("stub").join(wandpad::window::WINDOW_EXE_NAME),
             pages: Mutex::new(Vec::new()),
             focuses: Mutex::new(Vec::new()),
             launches: AtomicUsize::new(0),
@@ -82,7 +84,7 @@ impl FakeLauncher {
 
 impl WindowLauncher for FakeLauncher {
     fn executable_path(&self) -> &Path {
-        Path::new(r"C:\stub\Wandpad.HostWindow.exe")
+        &self.path
     }
 
     fn spawn(&self, page: Option<WindowPage>, focus: bool) -> io::Result<Box<dyn WindowProcess>> {
@@ -262,11 +264,10 @@ fn a_one_shot_client_never_receives_window_commands() {
 
 #[test]
 fn the_window_executable_override_names_the_stub() {
-    let core = PathBuf::from(r"C:\Program Files\Wandpad\wandpad.exe");
-    let resolved = wandpad::window::resolve_window_executable(
-        Some(std::ffi::OsString::from(r"D:\stub\Wandpad.HostWindow.exe")),
-        &core,
-    )
-    .expect("the override resolves");
-    assert_eq!(resolved, PathBuf::from(r"D:\stub\Wandpad.HostWindow.exe"));
+    let core = PathBuf::from("install").join("wandpad");
+    let stub = PathBuf::from("stub").join("custom-window");
+    let resolved =
+        wandpad::window::resolve_window_executable(Some(stub.clone().into_os_string()), &core)
+            .expect("the override resolves");
+    assert_eq!(resolved, stub);
 }

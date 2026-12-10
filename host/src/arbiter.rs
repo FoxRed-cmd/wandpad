@@ -7,8 +7,9 @@
 //! then admits the requester. Denying leaves the old Session untouched.
 //!
 //! This module is transport-free on purpose: the WebSocket server in
-//! [`crate::net`] drives the handshake and the state, and the window in
-//! [`crate::ui`] resolves pending requests. Nothing here touches a socket.
+//! [`crate::net`] drives the handshake and the state, and the Host window
+//! resolves pending requests over the local channel. Nothing here touches a
+//! socket.
 
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
