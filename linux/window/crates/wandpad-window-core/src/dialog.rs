@@ -385,6 +385,42 @@ mod tests {
     }
 
     #[test]
+    fn a_second_takeover_waits_behind_the_first_and_never_stacks() {
+        let mut queue = DialogQueue::new();
+        assert!(queue.enqueue(DialogRequest::takeover(takeover("1"))));
+        assert!(queue.enqueue(DialogRequest::takeover(takeover("2"))));
+        assert_eq!(
+            queue.dequeue().map(|request| request.key.clone()),
+            Some("takeover:1".to_owned())
+        );
+        assert_eq!(queue.pending().len(), 1);
+        assert_eq!(queue.pending()[0].key, "takeover:2");
+        assert!(queue.complete("takeover:1"));
+        assert_eq!(
+            queue.dequeue().map(|request| request.key.clone()),
+            Some("takeover:2".to_owned())
+        );
+    }
+
+    #[test]
+    fn the_same_takeover_cannot_stack_twice() {
+        let mut queue = DialogQueue::new();
+        assert!(queue.enqueue(DialogRequest::takeover(takeover("1"))));
+        assert!(!queue.enqueue(DialogRequest::takeover(takeover("1"))));
+        queue.dequeue();
+        assert!(!queue.enqueue(DialogRequest::takeover(takeover("1"))));
+        assert!(queue.pending().is_empty());
+    }
+
+    #[test]
+    fn the_same_revoke_cannot_stack_twice() {
+        let mut queue = DialogQueue::new();
+        assert!(queue.enqueue(DialogRequest::revoke(pairing("pair-1", "Phone A"))));
+        assert!(!queue.enqueue(DialogRequest::revoke(pairing("pair-1", "Phone A"))));
+        assert_eq!(queue.pending().len(), 1);
+    }
+
+    #[test]
     fn a_pending_request_is_queued_from_core_state_not_from_a_page() {
         let state = state_with(Some(pending("request-1", "Phone B")), None, Vec::new());
         let mut coordinator = DialogCoordinator::new();

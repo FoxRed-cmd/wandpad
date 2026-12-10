@@ -6,6 +6,7 @@
 
 mod backend;
 mod banner;
+mod clients_page;
 mod dialogs;
 mod i18n;
 mod pair_page;
@@ -36,6 +37,9 @@ fn main() {
 
     app.connect_activate(move |app| {
         if let Some(window) = app.active_window() {
+            // A second launch and the tray's Open raise the existing window.
+            // Focus is best effort: Wayland compositors decide whether a
+            // client may activate itself, and `set_visible` never grabs it.
             if args.no_focus {
                 window.set_visible(true);
             } else {
