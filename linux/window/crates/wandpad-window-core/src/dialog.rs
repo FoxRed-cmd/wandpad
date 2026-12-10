@@ -564,6 +564,64 @@ mod tests {
     }
 
     #[test]
+    fn a_pairing_request_frees_the_lane_once_the_core_decides() {
+        let mut coordinator = DialogCoordinator::new();
+        coordinator.apply_state(&state_with(
+            Some(pending("request-1", "Phone B")),
+            None,
+            Vec::new(),
+        ));
+
+        let request = coordinator
+            .queue_mut()
+            .dequeue()
+            .expect("the pairing request opens")
+            .clone();
+        assert_eq!(request.kind, DialogKind::PairingConsent);
+        assert_eq!(request.key, "pairing:request-1");
+        assert_eq!(request.pairing.as_ref().unwrap().id, "request-1");
+        assert_eq!(request.pairing.as_ref().unwrap().client_name, "Phone B");
+        assert_eq!(request.pairing.as_ref().unwrap().remote, "192.168.1.11");
+
+        // The core's decision clears the request from state; the lane drops it
+        // and is free for the next dialog.
+        coordinator.apply_state(&state_with(None, None, Vec::new()));
+        assert!(coordinator.queue().current().is_none());
+        assert!(coordinator.queue().pending().is_empty());
+        assert!(!coordinator.queue_mut().complete(&request.key));
+    }
+
+    #[test]
+    fn a_second_pairing_request_waits_for_the_first_decision() {
+        let mut coordinator = DialogCoordinator::new();
+        coordinator.apply_state(&state_with(
+            Some(pending("request-1", "Phone B")),
+            None,
+            Vec::new(),
+        ));
+        coordinator.queue_mut().dequeue();
+        coordinator.apply_state(&state_with(
+            Some(pending("request-2", "Phone C")),
+            None,
+            Vec::new(),
+        ));
+
+        // The replaced request is no longer current, and the new one waits
+        // rather than stacking a second modal.
+        assert!(coordinator.queue().current().is_none());
+        assert_eq!(coordinator.queue().pending().len(), 1);
+        assert_eq!(coordinator.queue().pending()[0].key, "pairing:request-2");
+        assert_eq!(
+            coordinator
+                .queue_mut()
+                .dequeue()
+                .map(|request| request.key.clone()),
+            Some("pairing:request-2".to_owned())
+        );
+        assert!(coordinator.queue_mut().complete("pairing:request-2"));
+    }
+
+    #[test]
     fn host_state_sections_are_not_required_for_dialog_work() {
         // Guards against the dialog lane quietly depending on a connected Host:
         // an empty projection has no pending request and clears everything.

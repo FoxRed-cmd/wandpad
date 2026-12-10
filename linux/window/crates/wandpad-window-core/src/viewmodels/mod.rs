@@ -8,6 +8,7 @@ use crate::bridge::CommandResult;
 use crate::protocol::Notice;
 
 pub mod clients;
+pub mod pairing;
 pub mod status;
 pub mod takeover;
 

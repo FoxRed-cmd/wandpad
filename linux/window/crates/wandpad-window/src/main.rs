@@ -9,6 +9,8 @@ mod banner;
 mod clients_page;
 mod dialogs;
 mod i18n;
+mod pair_page;
+mod qr;
 mod shell;
 mod status_page;
 
