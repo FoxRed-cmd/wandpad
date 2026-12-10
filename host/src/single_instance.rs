@@ -143,10 +143,10 @@ impl Control {
 
     /// Block until a quit request arrives, then consume it.
     ///
-    /// Used by a headless core (Windows today) where no window event loop
-    /// consumes [`Control::take_quit_request`]. The condition variable means
-    /// this is a real sleep, not a poll. A request that arrives before this
-    /// call is not lost.
+    /// Used by the core, which has no window event loop of its own: the Host
+    /// window is a separate process on every platform. The condition variable
+    /// means this is a real sleep, not a poll. A request that arrives before
+    /// this call is not lost.
     pub fn wait_for_quit(&self) {
         let mut guard = self.quit_wait_lock.lock().expect("control quit lock");
         while !self.quit_requested.load(Ordering::SeqCst) {

@@ -1,11 +1,11 @@
 //! Desktop notifications for Session start, takeover and takeover requests.
 //!
 //! The window is often hidden — that is the point of the tray and the
-//! single-instance socket — so the network layer cannot ask egui whether a
-//! notification is welcome. Instead it publishes a [`SessionEvent`] on the
-//! shared status, and this worker reads the same atomic visibility flag the
-//! window writes. A visible window is its own notification; nothing is shown
-//! then, so an open window never gets a duplicate popup.
+//! single-instance socket — so the network layer cannot ask the window process
+//! whether a notification is welcome. Instead it publishes a [`SessionEvent`]
+//! on the shared status, and this worker reads the same atomic visibility flag
+//! the window writes. A visible window is its own notification; nothing is
+//! shown then, so an open window never gets a duplicate popup.
 //!
 //! [`SessionEvent::TakeoverRequested`] is published only when the window was
 //! hidden or minimized. Visibility is re-checked here at send time, because a

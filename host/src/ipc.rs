@@ -84,8 +84,8 @@ fn set_timeouts(stream: &Stream) -> io::Result<()> {
 pub fn dispatch(command: Command, handles: &HostHandles) -> ServerMessage {
     let text = match command {
         Command::Show => {
-            // The manager wakes an in-process window (Linux) and otherwise
-            // focuses a connected window or starts one.
+            // The manager focuses a connected window or starts one; no window
+            // process ever runs inside the core.
             handles.window().request_show(true);
             "ok".to_owned()
         }
@@ -109,7 +109,7 @@ pub fn dispatch(command: Command, handles: &HostHandles) -> ServerMessage {
             "ok".to_owned()
         }
         Command::Quit => {
-            // The headless core waits on this flag, so the reply is queued
+            // The core waits on this flag, so the reply is queued
             // before the core begins shutting the listener down.
             handles.control().request_quit();
             "quitting".to_owned()

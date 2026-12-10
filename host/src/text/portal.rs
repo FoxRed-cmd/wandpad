@@ -7,7 +7,7 @@
 //!
 //! The parent-window identifier is deliberately `None`: the portal then uses
 //! an empty identifier, which is accepted by GNOME and KDE and documented as
-//! such. Wiring the egui window's Wayland surface would add a `wayland-client`
+//! such. Wiring the window's Wayland surface would add a `wayland-client`
 //! dependency for a cosmetic dialog-parenting detail; the dialog is still
 //! modal to the desktop and the Host window stays the only surface that asks.
 //!
