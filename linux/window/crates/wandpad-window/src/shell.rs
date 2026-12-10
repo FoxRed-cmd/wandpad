@@ -203,15 +203,9 @@ pub fn build(app: &adw::Application, args: &WindowArgs) {
 
     let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
     content.append(&header);
-    for widget in [
-        full_text_banner.widget(),
-        config_banner.widget(),
-        takeover_banner.widget(),
-    ] {
-        widget.set_margin_top(12);
-        widget.set_margin_start(16);
-        widget.set_margin_end(16);
-        content.append(widget);
+    for banner in [&full_text_banner, &config_banner, &takeover_banner] {
+        banner.set_outer_margins(12, 16, 16);
+        content.append(banner.widget());
     }
     content.append(&stack);
     content.append(&view_switcher_bar);
@@ -761,7 +755,15 @@ impl Shell {
         dialog.set_version(Some(env!("CARGO_PKG_VERSION")));
         dialog.set_comments(Some(&comments));
         dialog.set_license_type(gtk::License::MitX11);
-        dialog.set_logo_icon_name(Some(ICON_NAME));
+        // Embed the packaged icon so the About logo also appears when running
+        // the binary from a checkout, where the hicolor theme has no `wandpad`.
+        let logo = glib::Bytes::from_static(include_bytes!(
+            "../../../../../packaging/linux/wandpad-256.png"
+        ));
+        match gtk::gdk::Texture::from_bytes(&logo) {
+            Ok(logo) => dialog.set_logo(Some(&logo)),
+            Err(_) => dialog.set_logo_icon_name(Some(ICON_NAME)),
+        }
         dialog.set_modal(true);
         dialog.set_transient_for(Some(&self.window));
 
