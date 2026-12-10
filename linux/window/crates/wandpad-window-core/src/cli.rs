@@ -5,40 +5,9 @@
 //! and only then constructs the GTK application, which is why `--version`
 //! works with no `DISPLAY`.
 
-use clap::{Parser, ValueEnum};
-use std::fmt;
+use clap::Parser;
 
-/// The page the window opens on, matching the core's `--page` argument.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
-pub enum WindowPage {
-    /// Host status: listener, fingerprint and the live Session.
-    #[default]
-    Status,
-    /// Pairing: the offer, its code and its countdown.
-    Pair,
-    /// The paired Clients.
-    Clients,
-    /// Host settings.
-    Settings,
-}
-
-impl WindowPage {
-    /// The spelling used by the core when it launches the window.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Status => "status",
-            Self::Pair => "pair",
-            Self::Clients => "clients",
-            Self::Settings => "settings",
-        }
-    }
-}
-
-impl fmt::Display for WindowPage {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
+pub use crate::protocol::WindowPage;
 
 /// Parse the process arguments, exiting for `--help`/`--version`/errors.
 pub fn parse() -> WindowArgs {
