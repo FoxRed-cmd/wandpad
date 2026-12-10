@@ -12,6 +12,7 @@ import android.net.wifi.WifiManager
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
+import dev.wandpad.client.BuildConfig
 import dev.wandpad.client.MainActivity
 import dev.wandpad.client.R
 import dev.wandpad.client.pad.PadCommand
@@ -440,7 +441,7 @@ class SessionService : Service() {
             hostName = hostName,
         )
         pairingRequest = request
-        val version = packageManager.getPackageInfo(packageName, 0).versionName ?: "0.1.0"
+        val version = packageManager.getPackageInfo(packageName, 0).versionName ?: BuildConfig.VERSION_NAME
         val attempt = PairingConnection(
             scope = scope,
             clientName = Build.MODEL?.ifBlank { "Android" } ?: "Android",
@@ -546,7 +547,7 @@ class SessionService : Service() {
         current?.close()
         pinnedHost = pinned
         hostPairing = credentials
-        val version = packageManager.getPackageInfo(packageName, 0).versionName ?: "0.1.0"
+        val version = packageManager.getPackageInfo(packageName, 0).versionName ?: BuildConfig.VERSION_NAME
         connection = HostConnection(
             scope = scope,
             clientName = Build.MODEL?.ifBlank { "Android" } ?: "Android",
