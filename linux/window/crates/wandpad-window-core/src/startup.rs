@@ -261,6 +261,35 @@ impl StartupCommands {
         self.current().map(|handle| handle.quit(timeout))
     }
 
+    /// Allow a pending takeover through the current connection, if any.
+    ///
+    /// Returns the ticket for the core's reply so the caller can poll it from
+    /// its main loop instead of blocking a UI thread.
+    pub fn allow_takeover(&self, id: &str) -> Option<crate::bridge::CommandTicket> {
+        self.current().map(|handle| handle.allow_takeover(id))
+    }
+
+    /// Deny a pending takeover through the current connection, if any.
+    ///
+    /// `reason` is the text the requester receives; `None` lets the core use
+    /// its own denial reason. Returns the reply ticket instead of waiting.
+    pub fn deny_takeover_with(
+        &self,
+        id: &str,
+        reason: Option<&str>,
+    ) -> Option<crate::bridge::CommandTicket> {
+        self.current()
+            .map(|handle| handle.deny_takeover_with(id, reason))
+    }
+
+    /// Remove one saved Pairing through the current connection, if any.
+    ///
+    /// Returns the ticket for the core's reply so the caller can poll it from
+    /// its main loop instead of blocking a UI thread.
+    pub fn revoke_pairing(&self, id: &str) -> Option<crate::bridge::CommandTicket> {
+        self.current().map(|handle| handle.revoke_pairing(id))
+    }
+
     /// Report this window's visibility through the current connection.
     pub fn report_visibility(&self, visible: bool) {
         if let Some(handle) = self.current() {
@@ -533,6 +562,18 @@ mod tests {
             window.join(CORE_FILE_NAME)
         );
         let _ = std::fs::remove_dir_all(install);
+    }
+
+    #[test]
+    fn consent_and_revoke_commands_are_absent_without_a_connection_and_do_not_block() {
+        let commands = StartupCommands::default();
+        assert!(commands.allow_takeover("takeover-1").is_none());
+        assert!(
+            commands
+                .deny_takeover_with("takeover-1", Some("the Host denied it"))
+                .is_none()
+        );
+        assert!(commands.revoke_pairing("pair-1").is_none());
     }
 
     #[test]

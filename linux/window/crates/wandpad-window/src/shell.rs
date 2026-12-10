@@ -15,15 +15,20 @@ use std::time::Duration;
 use adw::prelude::*;
 use gtk::glib;
 
+use wandpad_window_core::bridge::{CommandResult, CommandTicket};
 use wandpad_window_core::cli::WindowArgs;
-use wandpad_window_core::dialog::{ABOUT_KEY, DialogCoordinator, DialogKind};
+use wandpad_window_core::dialog::{ABOUT_KEY, DialogCoordinator, DialogKind, DialogRequest};
 use wandpad_window_core::placement::{MIN_HEIGHT, MIN_WIDTH, PlacementStore, WindowSize};
 use wandpad_window_core::protocol::WindowPage;
 use wandpad_window_core::startup::StartupCommands;
+use wandpad_window_core::viewmodels::clients::ClientsViewModel;
 use wandpad_window_core::viewmodels::status::StatusViewModel;
+use wandpad_window_core::viewmodels::takeover::{TakeoverAction, TakeoverViewModel};
 
 use crate::backend::{self, Backend, UiEvent};
 use crate::banner::{self, Banner};
+use crate::clients_page::ClientsPage;
+use crate::dialogs;
 use crate::i18n::tr;
 use crate::status_page::StatusPage;
 
@@ -38,6 +43,8 @@ const QUIT_TIMEOUT: Duration = Duration::from_secs(2);
 
 struct UiState {
     status: StatusViewModel,
+    takeover: TakeoverViewModel,
+    clients: ClientsViewModel,
     coordinator: DialogCoordinator,
     dialog_open: bool,
 }
@@ -71,6 +78,20 @@ pub fn build(app: &adw::Application, args: &WindowArgs) {
         }
     }));
     let config_banner = banner::config_banner();
+    let takeover_banner = Banner::new("dialog-error-symbolic", None);
+
+    // The Clients page asks the shell to queue a revoke confirmation; the shell
+    // does not exist until the window is built, so the page receives a slot
+    // that is filled immediately afterwards.
+    let self_slot: Rc<RefCell<Option<Shell>>> = Rc::new(RefCell::new(None));
+    let clients_page = {
+        let slot = Rc::clone(&self_slot);
+        ClientsPage::new(move |id| {
+            if let Some(shell) = slot.borrow().as_ref() {
+                shell.request_revoke(&id);
+            }
+        })
+    };
 
     let stack = adw::ViewStack::new();
     stack.set_vexpand(true);
@@ -94,11 +115,7 @@ pub fn build(app: &adw::Application, args: &WindowArgs) {
     );
     add_page(
         &stack,
-        &placeholder_page(
-            &tr("Clients"),
-            &tr("Paired phones will appear here. This page is not available in this build yet."),
-            "system-users-symbolic",
-        ),
+        &clients_page.root,
         WindowPage::Clients,
         &tr("Clients"),
         "system-users-symbolic",
@@ -162,6 +179,11 @@ pub fn build(app: &adw::Application, args: &WindowArgs) {
     config_widget.set_margin_start(12);
     config_widget.set_margin_end(12);
     content.append(config_widget);
+    let takeover_widget = takeover_banner.widget();
+    takeover_widget.set_margin_top(8);
+    takeover_widget.set_margin_start(12);
+    takeover_widget.set_margin_end(12);
+    content.append(takeover_widget);
     content.append(&stack);
     content.append(&view_switcher_bar);
 
@@ -179,20 +201,27 @@ pub fn build(app: &adw::Application, args: &WindowArgs) {
         window,
         stack,
         status_page,
+        clients_page,
         full_text_banner,
         config_banner,
+        takeover_banner,
         disconnect_button,
         commands,
         cancel,
         visible,
         state: Rc::new(RefCell::new(UiState {
             status: StatusViewModel::new(),
+            takeover: TakeoverViewModel::new(),
+            clients: ClientsViewModel::new(),
             coordinator: DialogCoordinator::new(),
             dialog_open: false,
         })),
+        open_dialog: Rc::new(RefCell::new(None)),
+        self_slot: Rc::clone(&self_slot),
         placement,
         closing: Rc::new(Cell::new(false)),
     };
+    *self_slot.borrow_mut() = Some(shell.clone());
 
     shell.install_signals();
     shell.install_actions(app);
@@ -215,13 +244,17 @@ struct Shell {
     window: adw::ApplicationWindow,
     stack: adw::ViewStack,
     status_page: StatusPage,
+    clients_page: ClientsPage,
     full_text_banner: Banner,
     config_banner: Banner,
+    takeover_banner: Banner,
     disconnect_button: gtk::Button,
     commands: Option<StartupCommands>,
     cancel: Option<Arc<AtomicBool>>,
     visible: Arc<AtomicBool>,
     state: Rc<RefCell<UiState>>,
+    open_dialog: Rc<RefCell<Option<gtk::Window>>>,
+    self_slot: Rc<RefCell<Option<Shell>>>,
     placement: PlacementStore,
     closing: Rc<Cell<bool>>,
 }
@@ -301,12 +334,19 @@ impl Shell {
                 }
             }
             UiEvent::State(state) => {
-                let projection = {
+                {
                     let mut ui = self.state.borrow_mut();
                     ui.status.apply_state(*state);
-                    ui.status.state().clone()
-                };
-                self.state.borrow_mut().coordinator.apply_state(&projection);
+                    let projection = ui.status.state().clone();
+                    ui.takeover.apply_state(&projection);
+                    ui.clients.apply_state(&projection);
+                    ui.coordinator.apply_state(&projection);
+                }
+                // A request can expire or be decided elsewhere while its
+                // dialog is open; close it rather than leave stale consent on
+                // screen. The close never sends a decision for a request the
+                // lane no longer has.
+                self.sync_open_dialog();
             }
             UiEvent::WindowShow { focus } => self.show(focus),
             UiEvent::WindowNavigate(page) => {
@@ -322,6 +362,7 @@ impl Shell {
         let view = &ui.status;
 
         self.status_page.render(view);
+        self.clients_page.render(&ui.clients);
 
         if view.show_full_text_notice() {
             let text = view
@@ -331,6 +372,11 @@ impl Shell {
                 .render(Some(&text), view.text_action_label());
         } else {
             self.full_text_banner.render(None, None);
+        }
+
+        match ui.takeover.failure_text() {
+            Some(text) => self.takeover_banner.render(Some(&text), None),
+            None => self.takeover_banner.render(None, None),
         }
 
         match view.config_warning_text() {
@@ -355,6 +401,10 @@ impl Shell {
         if focus {
             self.window.present();
         } else {
+            // The core's takeover prompt wants a raise without activation.
+            // `set_visible` does not grab focus, and on Wayland a client cannot
+            // raise or focus itself anyway: the compositor makes the final
+            // call. This is intentionally best effort.
             self.window.set_visible(true);
         }
     }
@@ -378,32 +428,67 @@ impl Shell {
         }
     }
 
-    fn pump_dialogs(&self) {
-        let next = {
+    fn request_revoke(&self, id: &str) {
+        let queued = {
             let mut ui = self.state.borrow_mut();
-            if ui.dialog_open {
+            let Some(pairing) = ui
+                .clients
+                .pairings()
+                .iter()
+                .find(|pairing| pairing.id == id)
+                .cloned()
+            else {
+                return;
+            };
+            if !ui.clients.request_revoke(id) {
                 return;
             }
-            let next = ui.coordinator.queue_mut().dequeue().cloned();
-            match next {
-                Some(request) if request.kind == DialogKind::About => {
+            ui.coordinator.request_revoke(pairing)
+        };
+        if queued {
+            self.pump_dialogs();
+        }
+    }
+
+    /// Drain the one dialog lane, skipping a dialog kind this ticket does not
+    /// render (pairing consent belongs to the Pair page) so it cannot block the
+    /// lane.
+    fn pump_dialogs(&self) {
+        loop {
+            let next = {
+                let mut ui = self.state.borrow_mut();
+                if ui.dialog_open {
+                    return;
+                }
+                let Some(request) = ui.coordinator.queue_mut().dequeue().cloned() else {
+                    return;
+                };
+                if matches!(
+                    request.kind,
+                    DialogKind::About | DialogKind::TakeoverConsent | DialogKind::RevokeConfirm
+                ) {
                     ui.dialog_open = true;
                     Some(request)
-                }
-                Some(request) => {
-                    // Only About is part of this ticket. Clear any other queued
-                    // kind so it cannot block the lane; later tickets render it.
+                } else {
+                    // Pairing consent is implemented with the Pair page; drop
+                    // it here rather than leaving the lane stuck.
                     ui.coordinator.queue_mut().complete(&request.key);
                     None
                 }
-                None => None,
-            }
-        };
+            };
 
-        if let Some(request) = next
-            && request.kind == DialogKind::About
-        {
-            self.show_about();
+            match next {
+                Some(request) => {
+                    match request.kind {
+                        DialogKind::About => self.show_about(),
+                        DialogKind::TakeoverConsent => self.show_takeover(request),
+                        DialogKind::RevokeConfirm => self.show_revoke(request),
+                        _ => {}
+                    }
+                    return;
+                }
+                None => continue,
+            }
         }
     }
 
@@ -432,11 +517,206 @@ impl Shell {
                 ui.dialog_open = false;
                 ui.coordinator.queue_mut().complete(ABOUT_KEY);
             }
+            shell.open_dialog.borrow_mut().take();
             let shell = shell.clone();
             glib::idle_add_local_once(move || shell.pump_dialogs());
             glib::Propagation::Proceed
         });
+        *self.open_dialog.borrow_mut() = Some(dialog.clone().upcast());
         dialog.present();
+    }
+
+    fn show_takeover(&self, request: DialogRequest) {
+        let Some(pending) = request.takeover else {
+            self.complete_dialog(&request.key);
+            return;
+        };
+        let key = request.key;
+        let shell = self.clone();
+        let dialog = dialogs::takeover(&self.window, &pending, move |allow| {
+            shell.finish_takeover(&key, allow);
+        });
+        *self.open_dialog.borrow_mut() = Some(dialog.upcast());
+    }
+
+    fn show_revoke(&self, request: DialogRequest) {
+        let Some(pairing) = request.revoke else {
+            self.complete_dialog(&request.key);
+            return;
+        };
+        let key = request.key;
+        let id = pairing.id.clone();
+        let shell = self.clone();
+        let dialog = dialogs::revoke(&self.window, &pairing, move |remove| {
+            shell.finish_revoke(&key, &id, remove);
+        });
+        *self.open_dialog.borrow_mut() = Some(dialog.upcast());
+    }
+
+    fn finish_takeover(&self, key: &str, allow: bool) {
+        let action = {
+            let mut ui = self.state.borrow_mut();
+            let still_current = ui
+                .coordinator
+                .queue()
+                .current()
+                .map(|request| request.key.as_str())
+                == Some(key);
+            if still_current {
+                ui.coordinator.queue_mut().complete(key);
+            }
+            ui.dialog_open = false;
+            if still_current {
+                if allow {
+                    ui.takeover.allow()
+                } else {
+                    ui.takeover.deny(None)
+                }
+            } else {
+                None
+            }
+        };
+        self.open_dialog.borrow_mut().take();
+        if let Some(action) = action {
+            self.send_takeover_action(action);
+        }
+        self.pump_dialogs_from_idle();
+    }
+
+    fn finish_revoke(&self, key: &str, id: &str, remove: bool) {
+        let action = {
+            let mut ui = self.state.borrow_mut();
+            let still_current = ui
+                .coordinator
+                .queue()
+                .current()
+                .map(|request| request.key.as_str())
+                == Some(key);
+            if still_current {
+                ui.coordinator.queue_mut().complete(key);
+            }
+            ui.dialog_open = false;
+            if !still_current {
+                None
+            } else if remove {
+                if ui.clients.request_revoke(id) {
+                    ui.clients.confirm_revoke()
+                } else {
+                    ui.clients.cancel_revoke();
+                    None
+                }
+            } else {
+                ui.clients.cancel_revoke();
+                None
+            }
+        };
+        self.open_dialog.borrow_mut().take();
+        if let Some(id) = action {
+            self.send_revoke(id);
+        }
+        self.pump_dialogs_from_idle();
+    }
+
+    fn send_takeover_action(&self, action: TakeoverAction) {
+        let Some(commands) = &self.commands else {
+            self.state
+                .borrow_mut()
+                .takeover
+                .record_result(CommandResult::NotAvailable);
+            return;
+        };
+        let ticket = match &action {
+            TakeoverAction::Allow { id } => commands.allow_takeover(id),
+            TakeoverAction::Deny { id, reason } => {
+                commands.deny_takeover_with(id, reason.as_deref())
+            }
+        };
+        match ticket {
+            Some(ticket) => self.track_takeover_result(ticket),
+            None => self
+                .state
+                .borrow_mut()
+                .takeover
+                .record_result(CommandResult::NotAvailable),
+        }
+        self.render();
+    }
+
+    fn send_revoke(&self, id: String) {
+        let Some(commands) = &self.commands else {
+            self.state
+                .borrow_mut()
+                .clients
+                .record_result(CommandResult::NotAvailable);
+            return;
+        };
+        match commands.revoke_pairing(&id) {
+            Some(ticket) => self.track_revoke_result(ticket),
+            None => self
+                .state
+                .borrow_mut()
+                .clients
+                .record_result(CommandResult::NotAvailable),
+        }
+        self.render();
+    }
+
+    fn track_takeover_result(&self, ticket: CommandTicket) {
+        let shell = self.clone();
+        glib::timeout_add_local(EVENT_POLL, move || {
+            if let Some(result) = ticket.try_result() {
+                shell.state.borrow_mut().takeover.record_result(result);
+                shell.render();
+                glib::ControlFlow::Break
+            } else {
+                glib::ControlFlow::Continue
+            }
+        });
+    }
+
+    fn track_revoke_result(&self, ticket: CommandTicket) {
+        let shell = self.clone();
+        glib::timeout_add_local(EVENT_POLL, move || {
+            if let Some(result) = ticket.try_result() {
+                shell.state.borrow_mut().clients.record_result(result);
+                shell.render();
+                glib::ControlFlow::Break
+            } else {
+                glib::ControlFlow::Continue
+            }
+        });
+    }
+
+    fn complete_dialog(&self, key: &str) {
+        {
+            let mut ui = self.state.borrow_mut();
+            ui.coordinator.queue_mut().complete(key);
+            ui.dialog_open = false;
+        }
+        self.pump_dialogs_from_idle();
+    }
+
+    fn pump_dialogs_from_idle(&self) {
+        let shell = self.clone();
+        glib::idle_add_local_once(move || shell.pump_dialogs());
+    }
+
+    /// Close a consent dialog whose request disappeared from core state.
+    fn sync_open_dialog(&self) {
+        let should_close = {
+            let ui = self.state.borrow();
+            ui.dialog_open && ui.coordinator.queue().current().is_none()
+        };
+        if !should_close {
+            return;
+        }
+        let dialog = self.open_dialog.borrow_mut().take();
+        self.state.borrow_mut().dialog_open = false;
+        if let Some(dialog) = dialog {
+            // The response handler sees that the request is no longer current
+            // and sends nothing; the core already answered it.
+            dialog.close();
+        }
     }
 
     fn quit(&self) {
@@ -486,6 +766,9 @@ impl Shell {
             commands.report_visibility(false);
         }
         self.save_size();
+        // Break the page callback's strong reference to this shell so the
+        // window's widgets can be dropped when the process exits.
+        self.self_slot.borrow_mut().take();
     }
 
     fn save_size(&self) {
