@@ -293,20 +293,27 @@ mod lifecycle {
             vec!["--page status", "--page status"]
         );
 
-        // The previous stub has exited; give the manager a moment to reap it
-        // before `pair` asks for the next window.
-        std::thread::sleep(STEP);
-
-        let pair = fixture
-            .command(None)
-            .arg("pair")
-            .output()
-            .expect("run wandpad pair");
-        assert!(pair.status.success());
-        assert_eq!(
-            String::from_utf8_lossy(&pair.stdout).trim(),
-            "opening the Pair page"
-        );
+        // The previous stub exits immediately; the manager may still consider
+        // it booting for a moment, so repeat the request until it is reaped.
+        let deadline = Instant::now() + DEADLINE;
+        while fixture.argv().len() < 3 {
+            let pair = fixture
+                .command(None)
+                .arg("pair")
+                .output()
+                .expect("run wandpad pair");
+            assert!(pair.status.success());
+            assert_eq!(
+                String::from_utf8_lossy(&pair.stdout).trim(),
+                "opening the Pair page"
+            );
+            assert!(
+                Instant::now() < deadline,
+                "pair never opened the window; recorded {:?}",
+                fixture.argv()
+            );
+            std::thread::sleep(STEP);
+        }
         assert_eq!(
             fixture.wait_for_argv(3),
             vec!["--page status", "--page status", "--page pair"],
