@@ -266,9 +266,67 @@ impl StartupCommands {
         self.current().map(|handle| handle.text_open())
     }
 
+    /// Ask the core for a new one-time pairing offer through the current
+    /// connection.
+    ///
+    /// Returns the ticket for the core's reply, so the caller can poll it from
+    /// its main loop instead of blocking a UI thread.
+    pub fn start_pairing(&self) -> Option<crate::bridge::CommandTicket> {
+        self.current().map(|handle| handle.start_pairing())
+    }
+
+    /// Cancel the live pairing offer and deny a waiting request.
+    pub fn cancel_pairing(&self) -> Option<crate::bridge::CommandTicket> {
+        self.current().map(|handle| handle.cancel_pairing())
+    }
+
+    /// Approve the pending pairing request with its id.
+    pub fn approve_pairing(&self, id: &str) -> Option<crate::bridge::CommandTicket> {
+        self.current().map(|handle| handle.approve_pairing(id))
+    }
+
+    /// Deny the pending pairing request with its id and an optional reason.
+    pub fn deny_pairing_with(
+        &self,
+        id: &str,
+        reason: Option<&str>,
+    ) -> Option<crate::bridge::CommandTicket> {
+        self.current()
+            .map(|handle| handle.deny_pairing_with(id, reason))
+    }
+
     /// Ask the core to stop through the current connection, if any.
     pub fn quit(&self, timeout: Duration) -> Option<crate::bridge::CommandTicket> {
         self.current().map(|handle| handle.quit(timeout))
+    }
+
+    /// Allow a pending takeover through the current connection, if any.
+    ///
+    /// Returns the ticket for the core's reply so the caller can poll it from
+    /// its main loop instead of blocking a UI thread.
+    pub fn allow_takeover(&self, id: &str) -> Option<crate::bridge::CommandTicket> {
+        self.current().map(|handle| handle.allow_takeover(id))
+    }
+
+    /// Deny a pending takeover through the current connection, if any.
+    ///
+    /// `reason` is the text the requester receives; `None` lets the core use
+    /// its own denial reason. Returns the reply ticket instead of waiting.
+    pub fn deny_takeover_with(
+        &self,
+        id: &str,
+        reason: Option<&str>,
+    ) -> Option<crate::bridge::CommandTicket> {
+        self.current()
+            .map(|handle| handle.deny_takeover_with(id, reason))
+    }
+
+    /// Remove one saved Pairing through the current connection, if any.
+    ///
+    /// Returns the ticket for the core's reply so the caller can poll it from
+    /// its main loop instead of blocking a UI thread.
+    pub fn revoke_pairing(&self, id: &str) -> Option<crate::bridge::CommandTicket> {
+        self.current().map(|handle| handle.revoke_pairing(id))
     }
 
     /// Report this window's visibility through the current connection.
@@ -276,6 +334,28 @@ impl StartupCommands {
         if let Some(handle) = self.current() {
             handle.report_visibility(visible);
         }
+    }
+}
+
+impl crate::viewmodels::pairing::PairingCommands for StartupCommands {
+    fn start_pairing(&self) -> Option<crate::bridge::CommandTicket> {
+        StartupCommands::start_pairing(self)
+    }
+
+    fn cancel_pairing(&self) -> Option<crate::bridge::CommandTicket> {
+        StartupCommands::cancel_pairing(self)
+    }
+
+    fn approve_pairing(&self, id: &str) -> Option<crate::bridge::CommandTicket> {
+        StartupCommands::approve_pairing(self, id)
+    }
+
+    fn deny_pairing_with(
+        &self,
+        id: &str,
+        reason: Option<&str>,
+    ) -> Option<crate::bridge::CommandTicket> {
+        StartupCommands::deny_pairing_with(self, id, reason)
     }
 }
 
@@ -546,6 +626,18 @@ mod tests {
     }
 
     #[test]
+    fn consent_and_revoke_commands_are_absent_without_a_connection_and_do_not_block() {
+        let commands = StartupCommands::default();
+        assert!(commands.allow_takeover("takeover-1").is_none());
+        assert!(
+            commands
+                .deny_takeover_with("takeover-1", Some("the Host denied it"))
+                .is_none()
+        );
+        assert!(commands.revoke_pairing("pair-1").is_none());
+    }
+
+    #[test]
     fn the_retry_delay_doubles_up_to_the_ceiling() {
         let policy = RetryPolicy {
             initial_delay: Duration::from_millis(100),
@@ -575,5 +667,21 @@ mod tests {
         assert_eq!(policy.initial_delay, Duration::from_millis(100));
         assert_eq!(policy.maximum_delay, Duration::from_secs(1));
         assert_eq!(policy.budget, Duration::from_secs(10));
+    }
+
+    #[test]
+    fn pairing_commands_are_no_ops_without_a_connection() {
+        let commands = StartupCommands::default();
+        assert!(commands.start_pairing().is_none());
+        assert!(commands.cancel_pairing().is_none());
+        assert!(commands.approve_pairing("request-1").is_none());
+        assert!(commands.deny_pairing_with("request-1", None).is_none());
+    }
+
+    #[test]
+    fn startup_commands_implement_the_pairing_command_trait() {
+        // The view model takes a trait object; the window passes these.
+        fn accepts(_: std::sync::Arc<dyn crate::viewmodels::pairing::PairingCommands>) {}
+        accepts(std::sync::Arc::new(StartupCommands::default()));
     }
 }

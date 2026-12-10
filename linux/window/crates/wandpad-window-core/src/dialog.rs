@@ -385,6 +385,42 @@ mod tests {
     }
 
     #[test]
+    fn a_second_takeover_waits_behind_the_first_and_never_stacks() {
+        let mut queue = DialogQueue::new();
+        assert!(queue.enqueue(DialogRequest::takeover(takeover("1"))));
+        assert!(queue.enqueue(DialogRequest::takeover(takeover("2"))));
+        assert_eq!(
+            queue.dequeue().map(|request| request.key.clone()),
+            Some("takeover:1".to_owned())
+        );
+        assert_eq!(queue.pending().len(), 1);
+        assert_eq!(queue.pending()[0].key, "takeover:2");
+        assert!(queue.complete("takeover:1"));
+        assert_eq!(
+            queue.dequeue().map(|request| request.key.clone()),
+            Some("takeover:2".to_owned())
+        );
+    }
+
+    #[test]
+    fn the_same_takeover_cannot_stack_twice() {
+        let mut queue = DialogQueue::new();
+        assert!(queue.enqueue(DialogRequest::takeover(takeover("1"))));
+        assert!(!queue.enqueue(DialogRequest::takeover(takeover("1"))));
+        queue.dequeue();
+        assert!(!queue.enqueue(DialogRequest::takeover(takeover("1"))));
+        assert!(queue.pending().is_empty());
+    }
+
+    #[test]
+    fn the_same_revoke_cannot_stack_twice() {
+        let mut queue = DialogQueue::new();
+        assert!(queue.enqueue(DialogRequest::revoke(pairing("pair-1", "Phone A"))));
+        assert!(!queue.enqueue(DialogRequest::revoke(pairing("pair-1", "Phone A"))));
+        assert_eq!(queue.pending().len(), 1);
+    }
+
+    #[test]
     fn a_pending_request_is_queued_from_core_state_not_from_a_page() {
         let state = state_with(Some(pending("request-1", "Phone B")), None, Vec::new());
         let mut coordinator = DialogCoordinator::new();
@@ -525,6 +561,64 @@ mod tests {
                 .iter()
                 .all(|request| request.kind != DialogKind::RevokeConfirm)
         );
+    }
+
+    #[test]
+    fn a_pairing_request_frees_the_lane_once_the_core_decides() {
+        let mut coordinator = DialogCoordinator::new();
+        coordinator.apply_state(&state_with(
+            Some(pending("request-1", "Phone B")),
+            None,
+            Vec::new(),
+        ));
+
+        let request = coordinator
+            .queue_mut()
+            .dequeue()
+            .expect("the pairing request opens")
+            .clone();
+        assert_eq!(request.kind, DialogKind::PairingConsent);
+        assert_eq!(request.key, "pairing:request-1");
+        assert_eq!(request.pairing.as_ref().unwrap().id, "request-1");
+        assert_eq!(request.pairing.as_ref().unwrap().client_name, "Phone B");
+        assert_eq!(request.pairing.as_ref().unwrap().remote, "192.168.1.11");
+
+        // The core's decision clears the request from state; the lane drops it
+        // and is free for the next dialog.
+        coordinator.apply_state(&state_with(None, None, Vec::new()));
+        assert!(coordinator.queue().current().is_none());
+        assert!(coordinator.queue().pending().is_empty());
+        assert!(!coordinator.queue_mut().complete(&request.key));
+    }
+
+    #[test]
+    fn a_second_pairing_request_waits_for_the_first_decision() {
+        let mut coordinator = DialogCoordinator::new();
+        coordinator.apply_state(&state_with(
+            Some(pending("request-1", "Phone B")),
+            None,
+            Vec::new(),
+        ));
+        coordinator.queue_mut().dequeue();
+        coordinator.apply_state(&state_with(
+            Some(pending("request-2", "Phone C")),
+            None,
+            Vec::new(),
+        ));
+
+        // The replaced request is no longer current, and the new one waits
+        // rather than stacking a second modal.
+        assert!(coordinator.queue().current().is_none());
+        assert_eq!(coordinator.queue().pending().len(), 1);
+        assert_eq!(coordinator.queue().pending()[0].key, "pairing:request-2");
+        assert_eq!(
+            coordinator
+                .queue_mut()
+                .dequeue()
+                .map(|request| request.key.clone()),
+            Some("pairing:request-2".to_owned())
+        );
+        assert!(coordinator.queue_mut().complete("pairing:request-2"));
     }
 
     #[test]
