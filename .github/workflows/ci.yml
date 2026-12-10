@@ -96,6 +96,12 @@ jobs:
             *) echo "The libadwaita 1.1 baseline is required, got $adw_version"; exit 1 ;;
           esac
 
+      - name: Validate the translation template
+        run: |
+          test -f linux/window/po/LINGUAS
+          test ! -s linux/window/po/LINGUAS
+          msgfmt --check --output-file=/dev/null linux/window/po/wandpad.pot
+
       - name: Format, lint, test and build
         working-directory: linux/window
         run: |

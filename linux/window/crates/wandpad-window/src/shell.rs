@@ -17,9 +17,11 @@ use gtk::glib;
 
 use wandpad_window_core::bridge::{CommandResult, CommandTicket};
 use wandpad_window_core::cli::WindowArgs;
-use wandpad_window_core::dialog::{ABOUT_KEY, DialogCoordinator, DialogKind, DialogRequest};
+use wandpad_window_core::dialog::{ABOUT_KEY, DialogCoordinator, DialogPayload};
 use wandpad_window_core::placement::{MIN_HEIGHT, MIN_WIDTH, PlacementStore, WindowSize};
-use wandpad_window_core::protocol::WindowPage;
+use wandpad_window_core::protocol::{
+    PairingView, PendingPairingView, TakeoverPendingView, WindowPage,
+};
 use wandpad_window_core::startup::StartupCommands;
 use wandpad_window_core::viewmodels::clients::ClientsViewModel;
 use wandpad_window_core::viewmodels::pairing::{
@@ -27,6 +29,7 @@ use wandpad_window_core::viewmodels::pairing::{
 };
 use wandpad_window_core::viewmodels::status::StatusViewModel;
 use wandpad_window_core::viewmodels::takeover::{TakeoverAction, TakeoverViewModel};
+use wandpad_window_core::visibility::window_visible;
 
 use crate::backend::{self, Backend, UiEvent};
 use crate::banner::{self, Banner};
@@ -240,6 +243,8 @@ pub fn build(app: &adw::Application, args: &WindowArgs) {
         commands,
         cancel,
         visible,
+        mapped: Rc::new(Cell::new(false)),
+        state_watched: Rc::new(Cell::new(false)),
         pairing_tickets,
         countdown: Rc::new(RefCell::new(None)),
         pairing_dialog: Rc::new(RefCell::new(None)),
@@ -292,6 +297,8 @@ struct Shell {
     commands: Option<StartupCommands>,
     cancel: Option<Arc<AtomicBool>>,
     visible: Arc<AtomicBool>,
+    mapped: Rc<Cell<bool>>,
+    state_watched: Rc<Cell<bool>>,
     pairing_tickets: Rc<RefCell<Vec<CommandTicket>>>,
     countdown: Rc<RefCell<Option<glib::SourceId>>>,
     pairing_dialog: Rc<RefCell<Option<OpenPairingDialog>>>,
@@ -314,23 +321,18 @@ impl Shell {
             });
         }
         {
-            let visible = Arc::clone(&self.visible);
-            let commands = self.commands.clone();
+            let shell = self.clone();
             self.window.connect_map(move |_| {
-                visible.store(true, Ordering::SeqCst);
-                if let Some(commands) = &commands {
-                    commands.report_visibility(true);
-                }
+                shell.mapped.set(true);
+                shell.watch_toplevel_state();
+                shell.update_visibility();
             });
         }
         {
-            let visible = Arc::clone(&self.visible);
-            let commands = self.commands.clone();
+            let shell = self.clone();
             self.window.connect_unmap(move |_| {
-                visible.store(false, Ordering::SeqCst);
-                if let Some(commands) = &commands {
-                    commands.report_visibility(false);
-                }
+                shell.mapped.set(false);
+                shell.update_visibility();
             });
         }
         {
@@ -372,6 +374,14 @@ impl Shell {
         match event {
             UiEvent::Connection(status) => {
                 let connected = status.is_connected();
+                if status.offers_close() {
+                    // The core is gone for good. Nothing from its last feed is
+                    // still true: clear the pages and the dialog lane before
+                    // showing the unavailable card.
+                    self.clear_projection();
+                    self.reconcile_pairing_dialog();
+                    self.sync_open_dialog();
+                }
                 self.state.borrow_mut().status.apply_connection(status);
                 if connected {
                     self.report_visibility();
@@ -451,14 +461,29 @@ impl Shell {
         self.sync_countdown();
     }
 
+    /// Drop every projection that belonged to a core that has stopped.
+    fn clear_projection(&self) {
+        {
+            let mut ui = self.state.borrow_mut();
+            ui.status.reset();
+            ui.pairing.reset();
+            ui.takeover.reset();
+            ui.clients.reset();
+            ui.coordinator.reset();
+        }
+        self.settings_page.clear();
+    }
+
     fn show(&self, focus: bool) {
         if focus {
             self.window.present();
         } else {
             // The core's takeover prompt wants a raise without activation.
-            // `set_visible` does not grab focus, and on Wayland a client cannot
+            // `unminimize` restores a minimized window and `set_visible` maps a
+            // hidden one; neither activates it. On Wayland a client cannot
             // raise or focus itself anyway: the compositor makes the final
             // call. This is intentionally best effort.
+            self.window.unminimize();
             self.window.set_visible(true);
         }
     }
@@ -466,6 +491,41 @@ impl Shell {
     fn report_visibility(&self) {
         if let Some(commands) = &self.commands {
             commands.report_visibility(self.visible.load(Ordering::SeqCst));
+        }
+    }
+
+    /// Attach one `notify::state` listener to the surface, once it exists.
+    fn watch_toplevel_state(&self) {
+        if self.state_watched.replace(true) {
+            return;
+        }
+        let Some(toplevel) = self.toplevel() else {
+            self.state_watched.set(false);
+            return;
+        };
+        let shell = self.clone();
+        toplevel.connect_state_notify(move |_| shell.update_visibility());
+    }
+
+    fn toplevel(&self) -> Option<gtk::gdk::Toplevel> {
+        self.window
+            .surface()
+            .and_then(|surface| surface.dynamic_cast::<gtk::gdk::Toplevel>().ok())
+    }
+
+    /// The truth table is `mapped && !minimized`; Wayland may not expose
+    /// `MINIMIZED`, in which case the mapped report is the honest best effort.
+    fn update_visibility(&self) {
+        let minimized = self.toplevel().is_some_and(|toplevel| {
+            toplevel
+                .state()
+                .contains(gtk::gdk::ToplevelState::MINIMIZED)
+        });
+        let visible = window_visible(self.mapped.get(), minimized);
+        if self.visible.swap(visible, Ordering::SeqCst) != visible
+            && let Some(commands) = &self.commands
+        {
+            commands.report_visibility(visible);
         }
     }
 
@@ -522,28 +582,30 @@ impl Shell {
             return;
         };
 
-        match request.kind {
-            DialogKind::About => self.show_about(),
-            DialogKind::PairingConsent => self.show_pairing_consent(&request),
-            DialogKind::TakeoverConsent => self.show_takeover(request),
-            DialogKind::RevokeConfirm => self.show_revoke(request),
+        match &request.payload {
+            DialogPayload::About => self.show_about(),
+            DialogPayload::Pairing(pending) => {
+                self.show_pairing_consent(&request.key, pending);
+            }
+            DialogPayload::Takeover(pending) => {
+                self.show_takeover(&request.key, pending);
+            }
+            DialogPayload::Revoke(pairing) => {
+                self.show_revoke(&request.key, pairing);
+            }
         }
     }
 
-    fn show_pairing_consent(&self, request: &DialogRequest) {
-        let id = request
-            .pairing
-            .as_ref()
-            .map(|pending| pending.id.clone())
-            .unwrap_or_default();
-        let key = request.key.clone();
+    fn show_pairing_consent(&self, key: &str, pending: &PendingPairingView) {
+        let id = pending.id.clone();
+        let key = key.to_owned();
         // A request that disappears from core state closes without sending a
         // decision: the core already answered it.
         let dismissed = Rc::new(Cell::new(false));
 
         let shell = self.clone();
         let dismissed_for_decision = Rc::clone(&dismissed);
-        let dialog = dialogs::present_pairing_consent(&self.window, request, move |decision| {
+        let dialog = dialogs::present_pairing_consent(&self.window, pending, move |decision| {
             if dismissed_for_decision.get() {
                 return;
             }
@@ -721,28 +783,20 @@ impl Shell {
         dialog.present();
     }
 
-    fn show_takeover(&self, request: DialogRequest) {
-        let Some(pending) = request.takeover else {
-            self.complete_dialog(&request.key);
-            return;
-        };
-        let key = request.key;
+    fn show_takeover(&self, key: &str, pending: &TakeoverPendingView) {
+        let key = key.to_owned();
         let shell = self.clone();
-        let dialog = dialogs::takeover(&self.window, &pending, move |allow| {
+        let dialog = dialogs::takeover(&self.window, pending, move |allow| {
             shell.finish_takeover(&key, allow);
         });
         *self.open_dialog.borrow_mut() = Some(dialog.upcast());
     }
 
-    fn show_revoke(&self, request: DialogRequest) {
-        let Some(pairing) = request.revoke else {
-            self.complete_dialog(&request.key);
-            return;
-        };
-        let key = request.key;
+    fn show_revoke(&self, key: &str, pairing: &PairingView) {
+        let key = key.to_owned();
         let id = pairing.id.clone();
         let shell = self.clone();
-        let dialog = dialogs::revoke(&self.window, &pairing, move |remove| {
+        let dialog = dialogs::revoke(&self.window, pairing, move |remove| {
             shell.finish_revoke(&key, &id, remove);
         });
         *self.open_dialog.borrow_mut() = Some(dialog.upcast());
@@ -882,15 +936,6 @@ impl Shell {
         });
     }
 
-    fn complete_dialog(&self, key: &str) {
-        {
-            let mut ui = self.state.borrow_mut();
-            ui.coordinator.queue_mut().complete(key);
-            ui.dialog_open = false;
-        }
-        self.pump_dialogs_from_idle();
-    }
-
     fn pump_dialogs_from_idle(&self) {
         let shell = self.clone();
         glib::idle_add_local_once(move || shell.pump_dialogs());
@@ -917,6 +962,9 @@ impl Shell {
     }
 
     fn quit(&self) {
+        // Quit is a close too: remember the resized window and tell the core
+        // this window is no longer visible before the process exits.
+        self.prepare_to_close();
         let Some(commands) = &self.commands else {
             self.app.quit();
             return;
@@ -969,11 +1017,12 @@ impl Shell {
     }
 
     fn save_size(&self) {
-        let width = self.window.default_width();
-        let height = self.window.default_height();
+        // The construction defaults are not the user's size: read the current
+        // logical allocation instead. `PlacementStore::save` clamps it.
+        let width = self.window.width();
+        let height = self.window.height();
         if width > 0 && height > 0 {
-            self.placement
-                .save(WindowSize::restore(Some(WindowSize { width, height })));
+            self.placement.save(WindowSize { width, height });
         }
     }
 }

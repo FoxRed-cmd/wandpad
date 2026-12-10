@@ -98,11 +98,19 @@ pub fn channel_name() -> String {
     build_channel_name(override_name.as_deref(), &user_identity())
 }
 
+/// The default name for one OS-user identity.
+///
+/// Kept separate from the environment so the shared `protocol/ipc/channel.json`
+/// fixture can assert the same rule the Host core implements.
+pub fn channel_name_with_identity(user: &str) -> String {
+    format!("{CHANNEL_PREFIX}-{user}")
+}
+
 /// The pure naming rule, so it can be tested without touching the environment.
 pub fn build_channel_name(override_name: Option<&str>, user: &str) -> String {
     match override_name.filter(|name| !name.is_empty()) {
         Some(name) => name.to_owned(),
-        None => format!("{CHANNEL_PREFIX}-{user}"),
+        None => channel_name_with_identity(user),
     }
 }
 
@@ -341,5 +349,33 @@ mod tests {
     fn the_read_poll_is_short_enough_to_keep_a_feed_responsive() {
         assert!(READ_POLL <= Duration::from_millis(100));
         assert_eq!(CONNECT_TIMEOUT, Duration::from_secs(2));
+    }
+
+    #[test]
+    fn the_channel_name_matches_the_shared_identity_contract() {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../../protocol/ipc/channel.json");
+        let text = std::fs::read_to_string(path).expect("read the shared channel contract");
+        let contract: serde_json::Value =
+            serde_json::from_str(&text).expect("parse the shared channel contract");
+
+        assert_eq!(
+            CHANNEL_PREFIX,
+            contract["prefix"].as_str().expect("a prefix")
+        );
+        assert_eq!(
+            INSTANCE_NAME_VARIABLE,
+            contract["overrideEnvironment"]
+                .as_str()
+                .expect("an override variable")
+        );
+
+        let expected = contract["format"]
+            .as_str()
+            .expect("a format")
+            .replace("{prefix}", CHANNEL_PREFIX)
+            .replace("{identity}", "1000");
+        assert_eq!(channel_name_with_identity("1000"), expected);
+        assert_eq!(build_channel_name(None, "1000"), expected);
     }
 }

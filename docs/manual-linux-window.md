@@ -142,8 +142,8 @@ Requires two paired phones.
 | D1 | Takeover consent names both phones | Connect phone A. From phone B request a takeover. Expected: a modal names B as the requester, A as the current Client, the remote address and the 30-second decision window. |
 | D2 | Deny leaves the Session untouched | Press **Deny**. Expected: phone A keeps controlling the computer, phone B is told it was denied, and no Session changes. |
 | D3 | Allow evicts with a reason | Request again and press **Allow**. Expected: phone A's Session ends with a visible reason, phone B becomes the active Session, and the Clients/Status rows update. |
-| D4 | No-focus raise is best effort | Close the window, focus a text editor and type, then request a takeover from phone B. Expected: the core starts a window with `--no-focus` (or raises it); the window shows the consent dialog **without taking keyboard focus from the editor where the compositor allows it**. Record exactly what GNOME/KDE did: raised without focus, appeared behind, only urgent, or not raised. A compositor that refuses is a documented limitation, not a failure. |
-| D5 | Notification when no window is visible | With the window closed, request a takeover. Expected: a desktop notification announces the request when no visible window reported `window_visible`; if the window is open and visible, there is no extra notification. |
+| D4 | No-focus raise is best effort | Close the window (or minimize it), focus a text editor and type, then request a takeover from phone B. Expected: the core starts a window with `--no-focus`, or the running window calls `unminimize()` and `set_visible(true)` without `present()`; the consent dialog appears **without taking keyboard focus from the editor where the compositor allows it**. Record exactly what GNOME/KDE did: restored and raised without focus, appeared behind, only urgent, or not raised. A compositor that refuses is a documented limitation, not a failure. |
+| D5 | Notification when no window is visible | With the window closed or minimized, request a takeover. Expected: a desktop notification announces the request when no visible window reported `window_visible`; if the window is open, mapped and not minimized, there is no extra notification. Visibility means mapped **and** not minimized; on Wayland the compositor may not expose the minimized state, so record what the session reported. |
 
 ### E. Clients and Revoke
 
@@ -158,12 +158,12 @@ Requires two paired phones.
 
 | ID | Check | How to observe |
 | --- | --- | --- |
-| F1 | Start Host after the core stops | Start the core in a terminal, open the window, then stop the core from that terminal (Ctrl+C, or `kill` it). Expected: the window stays open, shows the connection bar (**Host has stopped**) and a **Start Host** button, and never shows stale Session numbers. Click **Start Host**: the core starts, the window reconnects and the values are live again. |
+| F1 | Start Host after the core stops | Start the core in a terminal, open the window, create a pairing offer and connect a phone, then stop the core from that terminal (Ctrl+C, or `kill` it). Expected: the window stays open, shows the connection bar (**Host has stopped**) and a **Start Host** button. Status details are hidden, and Pair, Clients and Settings return to their empty/default values: no countdown, Pairing request, takeover, saved Client or accepted setting from the dead core remains. Any open consent dialog closes without a decision. Click **Start Host**: the core starts, the window reconnects and the values are live again. |
 | F2 | Closing the window leaves the Host alive | With a phone Session live, close the window. Expected: the window process exits; the phone keeps controlling the computer; `wandpad status` still reports a running Host; the tray icon stays where a tray exists. |
 | F3 | Tray Open reopens the window | With the window closed, use the tray's **Open** (KDE, XFCE, Ubuntu GNOME with AppIndicator). Expected: one window opens with live state and asks for focus, which the compositor may grant or refuse on Wayland. On plain GNOME record **N/A** (no tray) and use F4/F5. |
 | F4 | Second launch reopens the window | Run `./target/release/wandpad` again. Expected: no second core starts, the window opens or is focused, and live state returns. |
 | F5 | `wandpad pair` opens the Pair page | With the window closed, run `./target/release/wandpad pair`. Expected: the window opens on **Pair** and a code can be created immediately. |
-| F6 | Disconnect versus Quit | With a Session live, press the header **Disconnect**. Expected: only the Session ends and the Host keeps listening. Reconnect works. Then choose **Quit** from the menu. Expected: the core stops, the window closes, the tray disappears and `wandpad status` prints `not running`. |
+| F6 | Disconnect versus Quit | With a Session live, press the header **Disconnect**. Expected: only the Session ends and the Host keeps listening. Reconnect works. Resize the window, then choose **Quit** from the menu. Expected: the resized width and height are written to `window.toml`, the core stops, the window closes, the tray disappears and `wandpad status` prints `not running`. Reopen the window and check it returns at the resized size. |
 | F7 | A pending Pairing survives reopening | Close the window, then request a Pairing from a phone. Expected: no window starts by itself for a Pairing (only a takeover raises one); the request waits while its offer is valid. Reopen within 120 s with `wandpad pair` or a second launch: the consent dialog appears from the snapshot, naming the phone. If the offer expires first, the phone is refused and nothing is stored. |
 
 ### G. Settings
@@ -288,10 +288,16 @@ Copy this table for each environment and fill every row. `P` = PASS,
   KDE accent choices do not reach it. Record the observation under A2.
 - **No window placement.** Wayland forbids client-side placement, so the
   window restores size only, never position, on Wayland or X11.
-- **Focus raising is compositor policy.** `--no-focus` shows the window without
-  activation; whether it is raised, marked urgent or left behind is up to
-  GNOME or KDE. The notification is the backstop. Record what happened under
-  D4.
+- **Focus raising is compositor policy.** The no-focus path asks GTK to
+  `unminimize()` a minimized window and `set_visible(true)` a hidden one, and
+  never calls `present()`. Whether the compositor restores, raises, marks
+  urgent or leaves it behind is up to GNOME or KDE. The notification is the
+  backstop. Record what happened under D4.
+- **Minimized visibility is best effort.** `window_visible` is true only while
+  the window is mapped and not minimized. GTK reads `ToplevelState::MINIMIZED`
+  from the surface; Wayland may not expose that state, in which case a
+  minimized-but-mapped window can still report visible. Record the session
+  behaviour under D5 rather than promising a notification.
 - **No tray on plain GNOME.** GNOME without AppIndicator has no tray icon;
   F3 is N/A there and reopening is by second launch or `wandpad pair`.
 - **Adw 1.1 widget set.** `AdwBanner`, `AdwToolbarView` and

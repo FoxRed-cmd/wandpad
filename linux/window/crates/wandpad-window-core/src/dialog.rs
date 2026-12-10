@@ -18,54 +18,80 @@ pub enum DialogKind {
     About,
 }
 
+/// The data a dialog names. The variant is the kind, so a pairing request can
+/// never carry a takeover payload or an absent one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DialogPayload {
+    Pairing(PendingPairingView),
+    Takeover(TakeoverPendingView),
+    Revoke(PairingView),
+    About,
+}
+
 /// One dialog the shell should show, with the data it names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DialogRequest {
     pub key: String,
-    pub kind: DialogKind,
-    pub pairing: Option<PendingPairingView>,
-    pub takeover: Option<TakeoverPendingView>,
-    pub revoke: Option<PairingView>,
+    pub payload: DialogPayload,
 }
 
 impl DialogRequest {
+    fn new(key: String, payload: DialogPayload) -> Self {
+        Self { key, payload }
+    }
+
     pub fn pairing(pending: PendingPairingView) -> Self {
-        Self {
-            key: pairing_key(&pending.id),
-            kind: DialogKind::PairingConsent,
-            pairing: Some(pending),
-            takeover: None,
-            revoke: None,
-        }
+        Self::new(pairing_key(&pending.id), DialogPayload::Pairing(pending))
     }
 
     pub fn takeover(pending: TakeoverPendingView) -> Self {
-        Self {
-            key: takeover_key(&pending.id),
-            kind: DialogKind::TakeoverConsent,
-            pairing: None,
-            takeover: Some(pending),
-            revoke: None,
-        }
+        Self::new(takeover_key(&pending.id), DialogPayload::Takeover(pending))
     }
 
     pub fn revoke(pairing: PairingView) -> Self {
-        Self {
-            key: revoke_key(&pairing.id),
-            kind: DialogKind::RevokeConfirm,
-            pairing: None,
-            takeover: None,
-            revoke: Some(pairing),
-        }
+        Self::new(revoke_key(&pairing.id), DialogPayload::Revoke(pairing))
     }
 
     pub fn about() -> Self {
-        Self {
-            key: ABOUT_KEY.to_owned(),
-            kind: DialogKind::About,
-            pairing: None,
-            takeover: None,
-            revoke: None,
+        Self::new(ABOUT_KEY.to_owned(), DialogPayload::About)
+    }
+
+    /// What the request asks the person at the Host.
+    pub fn kind(&self) -> DialogKind {
+        match self.payload {
+            DialogPayload::Pairing(_) => DialogKind::PairingConsent,
+            DialogPayload::Takeover(_) => DialogKind::TakeoverConsent,
+            DialogPayload::Revoke(_) => DialogKind::RevokeConfirm,
+            DialogPayload::About => DialogKind::About,
+        }
+    }
+
+    /// The lane key; the shell completes or drops the dialog by this key.
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    /// The pending pairing request, when this is a pairing consent.
+    pub fn pairing_request(&self) -> Option<&PendingPairingView> {
+        match &self.payload {
+            DialogPayload::Pairing(pending) => Some(pending),
+            _ => None,
+        }
+    }
+
+    /// The pending takeover request, when this is a takeover consent.
+    pub fn takeover_request(&self) -> Option<&TakeoverPendingView> {
+        match &self.payload {
+            DialogPayload::Takeover(pending) => Some(pending),
+            _ => None,
+        }
+    }
+
+    /// The saved Pairing, when this is a revoke confirmation.
+    pub fn revoke_pairing(&self) -> Option<&PairingView> {
+        match &self.payload {
+            DialogPayload::Revoke(pairing) => Some(pairing),
+            _ => None,
         }
     }
 }
@@ -147,6 +173,15 @@ impl DialogQueue {
         true
     }
 
+    /// Drop every queued and current request.
+    ///
+    /// Used when the core stops: the dialog lane belongs to that connection,
+    /// so its requests must not reappear behind the unavailable card.
+    pub fn clear(&mut self) {
+        self.pending.clear();
+        self.current = None;
+    }
+
     /// Drop a request that no longer exists.
     ///
     /// A current dialog is cleared for the shell to hide; the queue only stops
@@ -197,6 +232,13 @@ impl DialogCoordinator {
         self.sync_revoke(state.pairings());
     }
 
+    /// Forget the lane when the core connection is gone.
+    pub fn reset(&mut self) {
+        self.pairing_pending_id = None;
+        self.takeover_pending_id = None;
+        self.queue.clear();
+    }
+
     /// Queue About through the same lane so it cannot stack on a consent dialog.
     pub fn request_about(&mut self) -> bool {
         self.queue.enqueue(DialogRequest::about())
@@ -242,14 +284,14 @@ impl DialogCoordinator {
             .current
             .iter()
             .chain(self.queue.pending.iter())
-            .filter(|request| request.kind == DialogKind::RevokeConfirm)
-            .filter(|request| {
-                request
-                    .revoke
-                    .as_ref()
-                    .is_some_and(|pairing| !pairings.iter().any(|entry| entry.id == pairing.id))
+            .filter_map(|request| match &request.payload {
+                DialogPayload::Revoke(pairing)
+                    if !pairings.iter().any(|entry| entry.id == pairing.id) =>
+                {
+                    Some(request.key.clone())
+                }
+                _ => None,
             })
-            .map(|request| request.key.clone())
             .collect();
         for key in stale {
             self.queue.remove(&key);
@@ -330,7 +372,7 @@ mod tests {
         assert!(queue.enqueue(request));
         assert!(!queue.enqueue(DialogRequest::pairing(pending("request-1", "Phone B"))));
         assert_eq!(
-            queue.dequeue().map(|request| request.kind),
+            queue.dequeue().map(|request| request.kind()),
             Some(DialogKind::PairingConsent)
         );
         assert!(!queue.enqueue(DialogRequest::pairing(pending("request-1", "Phone B"))));
@@ -374,12 +416,12 @@ mod tests {
         queue.enqueue(DialogRequest::takeover(takeover("1")));
         queue.enqueue(DialogRequest::about());
         assert_eq!(
-            queue.dequeue().map(|request| request.kind),
+            queue.dequeue().map(|request| request.kind()),
             Some(DialogKind::TakeoverConsent)
         );
         queue.complete("takeover:1");
         assert_eq!(
-            queue.dequeue().map(|request| request.kind),
+            queue.dequeue().map(|request| request.kind()),
             Some(DialogKind::About)
         );
     }
@@ -427,9 +469,9 @@ mod tests {
         coordinator.apply_state(&state);
 
         let request = coordinator.queue_mut().dequeue().expect("queued");
-        assert_eq!(request.kind, DialogKind::PairingConsent);
-        assert_eq!(request.pairing.as_ref().unwrap().client_name, "Phone B");
-        assert_eq!(request.pairing.as_ref().unwrap().remote, "192.168.1.11");
+        assert_eq!(request.kind(), DialogKind::PairingConsent);
+        assert_eq!(request.pairing_request().unwrap().client_name, "Phone B");
+        assert_eq!(request.pairing_request().unwrap().remote, "192.168.1.11");
     }
 
     #[test]
@@ -470,7 +512,7 @@ mod tests {
             coordinator
                 .queue_mut()
                 .dequeue()
-                .map(|request| request.kind),
+                .map(|request| request.kind()),
             Some(DialogKind::PairingConsent)
         );
         coordinator.queue_mut().complete("pairing:request-1");
@@ -478,7 +520,7 @@ mod tests {
             coordinator
                 .queue_mut()
                 .dequeue()
-                .map(|request| request.kind),
+                .map(|request| request.kind()),
             Some(DialogKind::About)
         );
     }
@@ -495,7 +537,7 @@ mod tests {
             coordinator
                 .queue_mut()
                 .dequeue()
-                .map(|request| request.kind),
+                .map(|request| request.kind()),
             Some(DialogKind::PairingConsent)
         );
         assert_eq!(coordinator.queue().pending().len(), 1);
@@ -506,7 +548,7 @@ mod tests {
             coordinator
                 .queue_mut()
                 .dequeue()
-                .map(|request| request.kind),
+                .map(|request| request.kind()),
             Some(DialogKind::TakeoverConsent)
         );
 
@@ -532,7 +574,7 @@ mod tests {
             coordinator
                 .queue_mut()
                 .dequeue()
-                .map(|request| request.kind),
+                .map(|request| request.kind()),
             Some(DialogKind::RevokeConfirm)
         );
         assert_eq!(coordinator.queue().pending().len(), 1);
@@ -542,7 +584,7 @@ mod tests {
             coordinator
                 .queue_mut()
                 .dequeue()
-                .map(|request| request.kind),
+                .map(|request| request.kind()),
             Some(DialogKind::PairingConsent)
         );
     }
@@ -559,7 +601,7 @@ mod tests {
                 .queue()
                 .pending()
                 .iter()
-                .all(|request| request.kind != DialogKind::RevokeConfirm)
+                .all(|request| request.kind() != DialogKind::RevokeConfirm)
         );
     }
 
@@ -577,11 +619,11 @@ mod tests {
             .dequeue()
             .expect("the pairing request opens")
             .clone();
-        assert_eq!(request.kind, DialogKind::PairingConsent);
+        assert_eq!(request.kind(), DialogKind::PairingConsent);
         assert_eq!(request.key, "pairing:request-1");
-        assert_eq!(request.pairing.as_ref().unwrap().id, "request-1");
-        assert_eq!(request.pairing.as_ref().unwrap().client_name, "Phone B");
-        assert_eq!(request.pairing.as_ref().unwrap().remote, "192.168.1.11");
+        assert_eq!(request.pairing_request().unwrap().id, "request-1");
+        assert_eq!(request.pairing_request().unwrap().client_name, "Phone B");
+        assert_eq!(request.pairing_request().unwrap().remote, "192.168.1.11");
 
         // The core's decision clears the request from state; the lane drops it
         // and is free for the next dialog.
@@ -619,6 +661,53 @@ mod tests {
             Some("pairing:request-2".to_owned())
         );
         assert!(coordinator.queue_mut().complete("pairing:request-2"));
+    }
+
+    #[test]
+    fn a_request_kind_comes_from_its_payload() {
+        let pairing_request = DialogRequest::pairing(pending("request-1", "Phone B"));
+        assert_eq!(pairing_request.kind(), DialogKind::PairingConsent);
+        assert_eq!(pairing_request.key(), "pairing:request-1");
+        assert_eq!(
+            pairing_request
+                .pairing_request()
+                .map(|pending| pending.id.as_str()),
+            Some("request-1")
+        );
+        assert!(pairing_request.takeover_request().is_none());
+        assert!(pairing_request.revoke_pairing().is_none());
+
+        let takeover = DialogRequest::takeover(takeover("takeover-1"));
+        assert_eq!(takeover.kind(), DialogKind::TakeoverConsent);
+        assert!(takeover.takeover_request().is_some());
+        assert!(takeover.pairing_request().is_none());
+
+        let revoke = DialogRequest::revoke(pairing("pair-1", "Phone A"));
+        assert_eq!(revoke.kind(), DialogKind::RevokeConfirm);
+        assert!(revoke.revoke_pairing().is_some());
+
+        let about = DialogRequest::about();
+        assert_eq!(about.kind(), DialogKind::About);
+        assert_eq!(about.key(), ABOUT_KEY);
+        assert!(about.pairing_request().is_none());
+    }
+
+    #[test]
+    fn a_core_reset_clears_queued_and_current_requests() {
+        let mut coordinator = DialogCoordinator::new();
+        coordinator.apply_state(&state_with(
+            Some(pending("request-1", "Phone B")),
+            Some(takeover("takeover-1")),
+            Vec::new(),
+        ));
+        coordinator.queue_mut().dequeue();
+        assert!(coordinator.queue().current().is_some());
+        assert!(!coordinator.queue().pending().is_empty());
+
+        coordinator.reset();
+
+        assert!(coordinator.queue().current().is_none());
+        assert!(coordinator.queue().pending().is_empty());
     }
 
     #[test]

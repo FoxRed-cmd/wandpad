@@ -40,8 +40,11 @@ fn main() {
         if let Some(window) = app.active_window() {
             // A second launch and the tray's Open raise the existing window.
             // Focus is best effort: Wayland compositors decide whether a
-            // client may activate itself, and `set_visible` never grabs it.
+            // client may activate itself. The no-focus path restores a
+            // minimized window and maps a hidden one without presenting or
+            // grabbing focus.
             if args.no_focus {
+                window.unminimize();
                 window.set_visible(true);
             } else {
                 window.present();

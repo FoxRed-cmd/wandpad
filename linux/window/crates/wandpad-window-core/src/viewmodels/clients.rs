@@ -98,6 +98,14 @@ impl ClientsViewModel {
         }
     }
 
+    /// Forget the Pairings, pending revoke and failure of a stopped core.
+    pub fn reset(&mut self) {
+        self.pairings.clear();
+        self.entries.clear();
+        self.pending_revoke = None;
+        self.failure = None;
+    }
+
     /// Every saved Pairing, exactly as the core sent it.
     pub fn pairings(&self) -> &[PairingView] {
         &self.pairings

@@ -255,6 +255,48 @@ jobs:
           test ! -e /usr/share/applications/dev.wandpad.Host.desktop
           test ! -e /usr/lib/systemd/user/wandpad.service
 
+          # Upgrade from the previous package layout: an old package that
+          # installs only `wandpad` and the old wandpad.desktop.
+          old="$RUNNER_TEMP/wandpad-old"
+          mkdir -p "$old/root/usr/share/applications"
+          printf '%s\n' \
+            '[Desktop Entry]' \
+            'Type=Application' \
+            'Name=Wandpad' \
+            'Exec=wandpad' \
+            > "$old/root/usr/share/applications/wandpad.desktop"
+          cat > "$old/nfpm.yaml" <<EOF
+          name: wandpad
+          arch: amd64
+          platform: linux
+          version: 0.0.9
+          section: utils
+          priority: optional
+          maintainer: Kirill Blinov <blinovk955@gmail.com>
+          description: Synthetic old-format package for the upgrade smoke.
+          contents:
+            - src: $PWD/target/release/wandpad
+              dst: /usr/bin/wandpad
+            - src: $old/root/usr/share/applications/wandpad.desktop
+              dst: /usr/share/applications/wandpad.desktop
+          EOF
+          nfpm package --config "$old/nfpm.yaml" --packager deb --target "$old"
+          old_deb=$(ls "$old"/wandpad_0.0.9*.deb | head -1)
+          sudo apt-get install -y "$old_deb"
+          test -x /usr/bin/wandpad
+          test -f /usr/share/applications/wandpad.desktop
+          test ! -e /usr/bin/wandpad-window
+
+          sudo apt-get install -y "./$(ls dist/*.deb | head -1)"
+          test -x /usr/bin/wandpad
+          test -x /usr/bin/wandpad-window
+          test ! -e /usr/share/applications/wandpad.desktop
+          test -f /usr/share/applications/dev.wandpad.Host.desktop
+          sudo apt-get remove -y wandpad
+          test ! -e /usr/bin/wandpad
+          test ! -e /usr/bin/wandpad-window
+          test ! -e /usr/share/applications/dev.wandpad.Host.desktop
+
       - name: Smoke-test the .rpm on Fedora
         run: |
           sudo docker run --rm -v "$PWD/dist:/dist:ro" fedora:latest sh -ec '
@@ -268,6 +310,10 @@ jobs:
             test -f /usr/share/icons/hicolor/scalable/apps/wandpad.svg
             test ! -e /usr/share/applications/wandpad.desktop
             test ! -e /etc/udev/rules.d/60-wandpad-uinput.rules
+            dnf remove -y wandpad
+            test ! -e /usr/bin/wandpad
+            test ! -e /usr/bin/wandpad-window
+            test ! -e /usr/share/applications/dev.wandpad.Host.desktop
           '
 
       - name: Write checksums

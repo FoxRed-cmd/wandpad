@@ -218,6 +218,12 @@ impl SettingsPage {
         self.render();
     }
 
+    /// Forget the stopped core's accepted values and redraw the empty page.
+    pub fn clear(&self) {
+        self.view.borrow_mut().reset();
+        self.render();
+    }
+
     /// Redraw every control from the accepted state.
     pub fn render(&self) {
         render_widgets(&self.widgets, &self.view.borrow());

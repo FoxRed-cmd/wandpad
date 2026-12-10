@@ -289,7 +289,7 @@ impl HostState {
                 revision, state, ..
             } => {
                 self.apply_snapshot(state);
-                self.revision = floor(*revision);
+                self.bump(*revision);
                 self.has_snapshot = true;
                 true
             }
@@ -309,15 +309,13 @@ impl HostState {
                 revision, listener, ..
             } => {
                 self.listener = Some(listener.clone());
-                self.revision = floor(*revision);
-                true
+                self.bump(*revision)
             }
             ServerMessage::SessionChanged {
                 revision, session, ..
             } => {
                 self.session = Some(session.clone());
-                self.revision = floor(*revision);
-                true
+                self.bump(*revision)
             }
             ServerMessage::SessionEvent {
                 revision,
@@ -329,34 +327,29 @@ impl HostState {
                 self.session = Some(session.clone());
                 self.last_session_event = Some(*event);
                 self.last_session_event_client = Some(client_name.clone());
-                self.revision = floor(*revision);
-                true
+                self.bump(*revision)
             }
             ServerMessage::TextChanged { revision, text, .. } => {
                 self.text = Some(text.clone());
-                self.revision = floor(*revision);
-                true
+                self.bump(*revision)
             }
             ServerMessage::PairingsChanged {
                 revision, pairings, ..
             } => {
                 self.pairings = pairings.clone();
-                self.revision = floor(*revision);
-                true
+                self.bump(*revision)
             }
             ServerMessage::PairingOfferChanged {
                 revision, offer, ..
             } => {
                 self.pairing_offer = offer.clone();
-                self.revision = floor(*revision);
-                true
+                self.bump(*revision)
             }
             ServerMessage::PairingPendingChanged {
                 revision, pending, ..
             } => {
                 self.pairing_pending = pending.clone();
-                self.revision = floor(*revision);
-                true
+                self.bump(*revision)
             }
             ServerMessage::PairingDecided {
                 revision,
@@ -377,15 +370,13 @@ impl HostState {
                 if self.pairing_pending.as_ref().is_some_and(|p| &p.id == id) {
                     self.pairing_pending = None;
                 }
-                self.revision = floor(*revision);
-                true
+                self.bump(*revision)
             }
             ServerMessage::TakeoverPendingChanged {
                 revision, pending, ..
             } => {
                 self.takeover_pending = pending.clone();
-                self.revision = floor(*revision);
-                true
+                self.bump(*revision)
             }
             ServerMessage::TakeoverDecided {
                 revision,
@@ -404,8 +395,7 @@ impl HostState {
                 if self.takeover_pending.as_ref().is_some_and(|p| &p.id == id) {
                     self.takeover_pending = None;
                 }
-                self.revision = floor(*revision);
-                true
+                self.bump(*revision)
             }
             ServerMessage::AutostartChanged {
                 revision,
@@ -413,22 +403,19 @@ impl HostState {
                 ..
             } => {
                 self.autostart = Some(autostart.clone());
-                self.revision = floor(*revision);
-                true
+                self.bump(*revision)
             }
             ServerMessage::ConfigChanged {
                 revision, config, ..
             } => {
                 self.config = Some(config.clone());
-                self.revision = floor(*revision);
-                true
+                self.bump(*revision)
             }
             ServerMessage::ConfigWarningChanged {
                 revision, warning, ..
             } => {
                 self.config_warning = warning.clone();
-                self.revision = floor(*revision);
-                true
+                self.bump(*revision)
             }
 
             ServerMessage::SetAck { config, .. } => {
@@ -459,6 +446,13 @@ impl HostState {
             | ServerMessage::WindowShow { .. }
             | ServerMessage::WindowNavigate { .. } => false,
         }
+    }
+
+    /// Record an applied revision. Every projection arm returns `true` here,
+    /// so a new arm cannot forget the bookkeeping.
+    fn bump(&mut self, revision: u64) -> bool {
+        self.revision = floor(revision);
+        true
     }
 
     fn apply_snapshot(&mut self, snapshot: &HostSnapshot) {

@@ -199,4 +199,39 @@ mod tests {
         assert!(parse("version = 1\nwidth = 0\nheight = 720\n").is_none());
         assert!(parse("version = 1\nwidth = 980\nheight = -1\n").is_none());
     }
+
+    #[test]
+    fn a_resized_size_is_saved_and_reloaded_instead_of_the_default() {
+        let directory =
+            std::env::temp_dir().join(format!("wandpad-placement-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        let store = PlacementStore::new(directory.join("window.toml"));
+
+        store.save(WindowSize {
+            width: 1234,
+            height: 777,
+        });
+        assert_eq!(
+            store.load(),
+            Some(WindowSize {
+                width: 1234,
+                height: 777
+            }),
+            "the resized window, not DEFAULT_SIZE, is what a close writes"
+        );
+
+        store.save(WindowSize {
+            width: 10,
+            height: 9000,
+        });
+        assert_eq!(
+            store.load(),
+            Some(WindowSize {
+                width: MIN_WIDTH,
+                height: MAX_HEIGHT
+            }),
+            "a corrupt size is clamped on save"
+        );
+        let _ = std::fs::remove_dir_all(directory);
+    }
 }

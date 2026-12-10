@@ -19,6 +19,7 @@
 //! - [`notices`] formats the core's machine-readable notices;
 //! - [`placement`] remembers the window size without GTK;
 //! - [`viewmodels`] project core state into what each page shows;
+//! - [`visibility`] is the mapped-and-not-minimized truth table;
 //! - [`cli`] keeps `--page` parsing testable without a display.
 //!
 //! The GTK binary is the only place that imports a toolkit. It drives this
@@ -35,3 +36,4 @@ pub mod startup;
 pub mod state;
 pub mod transport;
 pub mod viewmodels;
+pub mod visibility;

@@ -560,6 +560,32 @@ mod tests {
     }
 
     #[test]
+    fn the_socket_name_matches_the_shared_channel_contract() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../protocol/ipc/channel.json");
+        let text = std::fs::read_to_string(path).expect("read the shared channel contract");
+        let contract: serde_json::Value =
+            serde_json::from_str(&text).expect("parse the shared channel contract");
+
+        assert_eq!(
+            SOCKET_PREFIX,
+            contract["prefix"].as_str().expect("a prefix")
+        );
+        assert_eq!(
+            TEST_SOCKET_NAME_ENV,
+            contract["overrideEnvironment"]
+                .as_str()
+                .expect("an override variable")
+        );
+
+        let expected = contract["format"]
+            .as_str()
+            .expect("a format")
+            .replace("{prefix}", SOCKET_PREFIX)
+            .replace("{identity}", &user_identity());
+        assert_eq!(socket_name(), expected);
+    }
+
+    #[test]
     fn a_request_without_a_running_host_fails() {
         let name = unique_name();
 
