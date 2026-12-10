@@ -22,8 +22,8 @@ strings live in `.resw` with `x:Uid`; the core sends a machine-readable code
 plus parameters for the user-facing notices it originates, and the window falls
 back to the core's English text for codes it does not know, so adding a
 translation later is a file, not a refactor. Linux gets GTK4/libadwaita as its
-native frontend later (ADR-0008); egui stays its window in the meantime
-(ADR-0006).
+native frontend (ADR-0008), a separate `wandpad-window` process over the same
+local channel (ADR-0006).
 
 **Considered options**: C++/WinRT (smaller, no CLR, but COM by hand, Visual
 Studio templates and a much slower loop); Slint or egui with a Fluent theme (one

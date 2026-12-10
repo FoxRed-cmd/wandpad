@@ -367,6 +367,12 @@ Unicode directly (and the fake backend records it). The backend selection and
 
 ## Manual checks still needed
 
+The Host window's own rows — native look, light/dark, accent, HiDPI, copy
+actions, QR pairing, consent, takeover focus, Revoke, Start Host, close/reopen,
+Quit, settings, autostart, full text and icon grouping — are in
+[manual-linux-window.md](manual-linux-window.md). This list covers the input
+and text backends underneath it.
+
 The encoding, backend selection, EACCES mapping, setup plan, keysym policy,
 token permissions and the fake-portal and fake-clipboard flows are automated.
 The real portal grant, the real wlroots clipboard and typing still need a

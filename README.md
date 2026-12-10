@@ -8,7 +8,7 @@ Host runs on Windows and Linux; Client is a native Android app. Pair once by sca
 
 The full design is in [docs/spec.md](docs/spec.md), vocabulary in [GLOSSARY.md](GLOSSARY.md), decisions in [docs/adr/](docs/adr/). On Linux Wayland, run [`wandpad setup`](docs/wayland.md) once, then log out and back in.
 
-Platform support: Windows 10/11; Linux Wayland (GNOME, KDE, wlroots) and X11; Android 8.0+. Wayland permissions and the manual check matrix are in [docs/wayland.md](docs/wayland.md).
+Platform support: Windows 10/11; Linux Wayland (GNOME, KDE, wlroots) and X11; Android 8.0+. Wayland permissions are in [docs/wayland.md](docs/wayland.md); the person-runnable window matrix is in [docs/manual-linux-window.md](docs/manual-linux-window.md).
 
 ## Windows
 
@@ -17,17 +17,21 @@ Grab `Wandpad-<version>-setup.exe` from a GitHub Release and run it; it installs
 ## Repository layout
 
 ```
-host/        Rust crate: the headless Host core
-windows/ui/  C# WinUI 3 Host window, UI-free library and view-model tests
-client/      Android Gradle project: the Client
-protocol/    shared JSON fixtures (wire protocol and local channel) used by both sides
-packaging/   NSIS installer; nfpm, AUR and package-removal scripts
-docs/        spec, ADRs, platform notes, release notes and agent notes
+host/          Rust crate: the headless Host core
+linux/window/  nested Cargo workspace: the GTK4/libadwaita Host window
+windows/ui/    C# WinUI 3 Host window, UI-free library and view-model tests
+client/        Android Gradle project: the Client
+protocol/      shared JSON fixtures (wire protocol and local channel) used by both sides
+packaging/     NSIS installer; nfpm, AUR and package-removal scripts
+docs/          spec, ADRs, platform notes, release notes and agent notes
 ```
+
+The Linux window is a separate `wandpad-window` binary built from `linux/window`; the core workspace excludes it, so the core build never needs GTK. In a development build both binaries land side by side in `target/release/`; the packages and tarball install them side by side too (`/usr/bin/wandpad` and `/usr/bin/wandpad-window`).
 
 ## Prerequisites
 
-- [rustup](https://rustup.rs). The pinned toolchain in `rust-toolchain.toml` is installed automatically on the first `cargo` command.
+- [rustup](https://rustup.rs). The pinned toolchain in `rust-toolchain.toml` is installed automatically on the first `cargo` command: Rust 1.100.1, with `rust-version = 1.89` as the minimum for both workspaces.
+- `pkg-config` and the GTK 4.6 / libadwaita 1.1 development packages **only** to build the Linux Host window from source (Ubuntu 22.04: `sudo apt install build-essential pkg-config libgtk-4-dev libadwaita-1-dev`). The core build and the Windows window need neither.
 - .NET SDK 10 **only** to build or run the Windows Host window from source. The Rust core, its tests, the Linux build and the installed Windows app need no .NET SDK or Windows App SDK.
 - JDK 21 (for example Temurin) for Gradle and the Android build.
 - Android SDK with platform 36 and build-tools 36.0.0. Point `ANDROID_HOME` at it, or create the ignored `client/local.properties` with `sdk.dir=/path/to/android-sdk`.
@@ -49,7 +53,7 @@ This is the whole core: on Windows it builds `wandpad.exe` with the listener, tr
 
 ## Build and test the Linux Host window
 
-The GTK4/libadwaita window is a nested Cargo workspace outside the core one, so the core build never needs GTK. With the GTK 4.6 and libadwaita 1.1 development packages installed (Ubuntu 22.04: `libgtk-4-dev libadwaita-1-dev`):
+The GTK4/libadwaita window is a nested Cargo workspace outside the core one, so the core build never needs GTK. It compiles against the Ubuntu 22.04 baseline — GTK 4.6 and libadwaita 1.1 — and uses only Adw 1.1 APIs (ADR-0008), so install the development packages and `pkg-config` first (Ubuntu 22.04: `sudo apt install build-essential pkg-config libgtk-4-dev libadwaita-1-dev`):
 
 ```sh
 cd linux/window
@@ -78,7 +82,8 @@ The publish is unpackaged and self-contained, so it needs neither the .NET runti
 
 Release artifacts are a `.deb` (Ubuntu/Debian), `.rpm` (Fedora), a
 `wandpad-$version-linux-x86_64.tar.gz`, and AUR `wandpad-git` / `wandpad`
-recipes. The packages install both halves — `/usr/bin/wandpad` (core) and
+recipes. There is no AppImage in this release: the tarball is the generic
+fallback. The packages install both halves — `/usr/bin/wandpad` (core) and
 `/usr/bin/wandpad-window` (GTK4/libadwaita) — plus the icons, the
 `dev.wandpad.Host.desktop` entry and a systemd user unit. The tarball has the
 same files but does not pull dependencies: it needs GTK4 4.6+ and libadwaita
@@ -136,6 +141,7 @@ not depend on Google Play Services.
 `.github/workflows/ci.yml` runs on every push to `main` and every pull request:
 
 - Host: `cargo fmt --check`, clippy with warnings denied and tests, on Linux and Windows; no UI toolkit is needed.
+- Linux Host window: on Ubuntu 22.04 with GTK 4.6/libadwaita 1.1 dev packages, `cargo fmt`, clippy, tests and a release build in `linux/window`, then a `--version` check without a display and a `--self-test` that presents the real window under Xvfb; the desktop entry identity is validated too.
 - Windows Host window: `dotnet build -warnaserror` and the UI-free view-model tests.
 - Windows installer: builds the core and the self-contained publish, runs `makensis`, and gates the artifact with `Test-Packaging.ps1` (including a 7-Zip listing of both executables and the .NET runtime).
 - Client: `assembleDebug`, unit tests and lint with JDK 21, plus gates that fail
@@ -147,6 +153,13 @@ self-contained, builds and verifies the NSIS installer for a `v*` tag and
 uploads `Wandpad-<version>-setup.exe` as a workflow artifact; it does not
 create the GitHub Release. `docs/windows.md` describes the artifact, the
 installed `window\` layout and the measured size.
+
+`.github/workflows/release-linux.yml` builds on `ubuntu-22.04` with the GTK
+4.6/libadwaita 1.1 baseline: it builds and smoke-tests the window, builds the
+core, validates the desktop entry and systemd unit, produces the `.deb`, `.rpm`
+and tarball, checks both binaries and the GTK dependencies, and installs each
+package once. On a `v*` tag it attaches them to the GitHub Release.
+`docs/linux.md` describes the install and uninstall paths.
 
 `.github/workflows/release-android.yml` builds and signs the APK for a strict
 `vMAJOR.MINOR.PATCH` tag (or a manual `workflow_dispatch` run), requires the tag

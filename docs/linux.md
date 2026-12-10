@@ -11,10 +11,15 @@ package that can be published as-is, and `wandpad` is a release template whose
 tarball checksum is filled in after a `v$pkgver` tag exists. Nothing has been
 uploaded to the AUR yet; install from the recipe or from a release artifact.
 
+There is **no AppImage** in this release. The supported artifacts are the
+packages and the tarball; the tarball is the generic fallback for a desktop
+without a package. AppImage may return as a separate packaging effort.
+
 The wayland-specific details — uinput backends, the RemoteDesktop portal and
 the wlroots clipboard — are in [wayland.md](wayland.md). The short version:
 after installing, run `wandpad setup` once, log out and back in, then start
-Wandpad normally.
+Wandpad normally. The person-runnable window checks are in
+[manual-linux-window.md](manual-linux-window.md).
 
 ## Quick start (packages and tarball)
 
@@ -31,6 +36,64 @@ created in `/var/lib/wandpad/setup-state.json`; `wandpad setup --remove`
 reverses exactly that record. The package pre-remove hooks run the same command
 before the binary is deleted, so removing a package does not leave the rule or
 the memberships behind.
+
+## The Host window
+
+Every artifact installs the same two binaries side by side: `wandpad`, the
+headless Host core, and `wandpad-window`, the GTK4/libadwaita Host window. The
+window is a separate process that projects core state over the user-scoped
+unix socket, so closing or crashing it cannot end the live Session. It never
+writes `config.toml` and never sees a Pairing secret.
+
+The desktop entry is `dev.wandpad.Host.desktop` with `Exec=wandpad`,
+`Icon=wandpad` and `StartupWMClass=dev.wandpad.Host`. On Wayland, GNOME matches
+the window's application id (`dev.wandpad.Host`) to the entry; on X11 it
+matches the WM class. Both installed icons use the `wandpad` name, so the
+window groups under the Wandpad icon and name rather than showing as a second
+application called `wandpad-window`.
+
+How the window behaves:
+
+- A normal `wandpad` launch starts the core and opens the window. `--minimized`
+  (which the autostart unit passes) starts the core and tray only. Running
+  `wandpad-window` directly also starts the core when none is running, with
+  `--minimized --from-window`, and reports a failure on the Status page.
+- Closing the window exits only the window process. The core keeps listening,
+  the tray stays where the desktop has one, and the live Session continues.
+  Reopen it with the tray's **Open**, by starting `wandpad` again, or with
+  `wandpad pair`, which opens the window on the **Pair** page. Plain GNOME has
+  no tray icon, so there the second launch and `wandpad pair` are the way back.
+- **Quit** in the window menu sends `quit` and stops the core. **Disconnect**
+  ends only the live Session. Closing the window does neither.
+- The window remembers its size in
+  `$XDG_CONFIG_HOME/wandpad/window.toml` and restores it on the next launch.
+
+### Wayland focus and placement
+
+Wayland does not let a client place itself, so the window never restores its
+position — only its size — on Wayland or X11. When the core starts the window
+for a takeover request it passes `--no-focus`, and a running window asks for a
+raise without activation. This is **best effort**: the window calls
+`set_visible` without grabbing focus, and the compositor makes the final call.
+GNOME and KDE may raise the window without focus, may only mark it urgent, or
+may leave it where it is depending on focus-stealing policy. If the window is
+closed, the takeover request starts a new one, and the core sends a desktop
+notification when no visible window reported `window_visible`.
+
+### Runtime libraries
+
+The packages pull these automatically. A tarball installation must install
+them itself:
+
+| Distribution | GTK4 | libadwaita |
+| --- | --- | --- |
+| Debian / Ubuntu | `libgtk-4-1` (>= 4.6) | `libadwaita-1-0` (>= 1.1) |
+| Fedora | `gtk4` (>= 4.6) | `libadwaita` (>= 1.1) |
+| Arch | `gtk4` | `libadwaita` |
+
+The core additionally needs `libxkbcommon`, the Wayland client/EGL libraries
+and the X11/XCB/Xcursor/Xi/Xrender libraries it links against; the package
+dependencies name them and the tarball needs the same set.
 
 ## Ubuntu / Debian
 
@@ -161,6 +224,23 @@ executable that installed it. A compositor that never starts
 `graphical-session.target` (some bare wlroots sessions) will not autostart;
 launch Wandpad manually there.
 
+## Upgrade
+
+Install the newer package over the old one (`apt install ./…`, `dnf upgrade
+./…`, `pacman -U …`, or rebuild the AUR recipe). The package replaces both
+binaries and the desktop entry, so the window and core stay in step: they are
+released together and refuse a mismatched local-channel version at the
+handshake. The old `wandpad.desktop` leaves the file list, so package managers
+drop it; the new `dev.wandpad.Host.desktop` takes its place and the icon
+grouping is unchanged.
+
+Settings, saved Pairings, the certificate and the full-text restore token in
+`$XDG_CONFIG_HOME/wandpad/` are user data and are not touched by an upgrade.
+The window's `window.toml` in the same directory is also kept. A running core
+keeps the old executable until it restarts, so Quit and start Wandpad again
+after an upgrade; the window and core should report the same version in
+**About**.
+
 ## Uninstall and rollback
 
 The `.deb`, `.rpm` and Arch `pre_remove` hooks run `wandpad setup --remove`
@@ -186,6 +266,11 @@ sudo dnf remove wandpad                          # Fedora
 sudo pacman -Rns wandpad-git                     # Arch
 ```
 
+That removes both `/usr/bin/wandpad` and `/usr/bin/wandpad-window`, the desktop
+entry, the icons and the packaged systemd unit. A window that is still open
+afterwards shows **Start Host** once its core is gone; close it, or quit the
+Host first.
+
 For packages the hook does the rollback automatically; if it reported a
 failure, run `sudo wandpad setup --remove` again while the binary is still
 installed. The canonical manual rollback and the legacy-state fallback are
@@ -208,6 +293,7 @@ window workspace, both AUR recipes and the desktop entry identity in agreement.
 
 The AUR recipes are built by their users on Arch, not by this workflow. This
 repository's development machine is Fedora with GNOME Wayland. The binary,
-unit text, desktop file and icon are checked locally; the real portal grant and
-the real wlroots clipboard still need the manual matrix in
-[wayland.md](wayland.md).
+unit text, desktop file and icon are checked locally; the native look, wayland
+focus behaviour, HiDPI, consent flows and the real portal grant still need the
+manual matrix in [manual-linux-window.md](manual-linux-window.md), with the
+input and text rows in [wayland.md](wayland.md).
