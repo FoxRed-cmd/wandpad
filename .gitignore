@@ -29,6 +29,9 @@ windows/ui/artifacts/
 .env
 .DS_Store
 
+# Linux window smoke output
+/linux/window/smoke.log
+
 # Python caches from the icon generator
 __pycache__/
 *.pyc

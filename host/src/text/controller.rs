@@ -248,7 +248,7 @@ impl TextController {
         Self::closed(status, Event::Native)
     }
 
-    /// A controller for the wlroots data-control clipboard path.
+    /// A controller for the clipboard text path.
     ///
     /// The clipboard needs no grant, so `text_full` is true while it is
     /// usable; [`TextController::clipboard_lost`] flips it to false and keeps
@@ -614,7 +614,7 @@ async fn poll_lock(probe: Box<dyn LockProbe>, requests: mpsc::UnboundedSender<Re
     }
 }
 
-/// Poll logind for a route with no worker (the wlroots clipboard).
+/// Poll logind for a route with no worker (the clipboard route).
 ///
 /// The portal path reports lock changes through [`Request::Locked`]; the
 /// clipboard controller has no worker channel, so this applies the event

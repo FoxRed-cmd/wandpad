@@ -1,142 +1,163 @@
-# Wandpad
+<p align="center">
+  <b>Read in:</b>
+  <b>English</b> ·
+  <a href="README.ru.md">Русский</a>
+</p>
 
-Turn an Android phone into a wireless touchpad, keyboard and media remote for a computer on the local network.
+<div align="center">
+  <img src="packaging/linux/wandpad.svg" width="112" alt="Wandpad icon">
+  <h1>Wandpad</h1>
+  <p>
+    <strong>Your phone as a wireless Pad, keyboard and media remote.</strong><br>
+    A native Android Client for a Windows or Linux Host, on the local network.<br>
+    No cloud, no account, no telemetry.
+  </p>
 
-Host runs on Windows and Linux; Client is a native Android app. Pair once by scanning a QR from the Host window, then reconnect automatically. Control stays on the LAN: no cloud, no account, no telemetry. The Host is a headless Rust core plus an optional window: WinUI 3 on Windows (ADR-0006, ADR-0007), the interim egui window on Linux.
+  [![Release](https://img.shields.io/github/v/release/FoxRed-cmd/wandpad?style=flat-square&label=release&color=3584e4)](https://github.com/FoxRed-cmd/wandpad/releases/latest)
+  [![License](https://img.shields.io/badge/license-MIT-3584e4?style=flat-square)](LICENSE-MIT)
+  [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20Android-3584e4?style=flat-square)](#quick-start)
+  [![Privacy](https://img.shields.io/badge/privacy-LAN--only-2ea043?style=flat-square)](#security)
+</div>
 
-**Status:** early v1. The Host has a TLS 1.3 WebSocket Session with QR Pairing, saved Pairings, tray and autostart, plus X11, Windows and Wayland/uinput input backends; the Client has the Pad, keyboard, media, text and saved Hosts. Remaining v1 polish (full gesture set, RU/EN, release packaging) is landing in later slices.
+<p align="center">
+  <img src="docs/assets/win-ui.png" width="49%" alt="Wandpad Host window on Windows">
+  <img src="docs/assets/linux-ui.png" width="49%" alt="Wandpad Host window on Linux">
+</p>
+<p align="center"><sub>Native WinUI 3 and GTK4/libadwaita Host windows</sub></p>
 
-The full design is in [docs/spec.md](docs/spec.md), vocabulary in [GLOSSARY.md](GLOSSARY.md), decisions in [docs/adr/](docs/adr/). On Linux Wayland, run [`wandpad setup`](docs/wayland.md) once, then log out and back in.
+<p align="center">
+  <img src="docs/assets/android-pad.png" width="24%" alt="Wandpad Client Pad">
+  <img src="docs/assets/android-keyboard.png" width="24%" alt="Wandpad Client keyboard">
+</p>
+<p align="center"><sub>Pad and keyboard in the Android Client</sub></p>
 
-Platform support: Windows 10/11; Linux Wayland (GNOME, KDE, wlroots) and X11; Android 8.0+. Wayland permissions and the manual check matrix are in [docs/wayland.md](docs/wayland.md).
+---
 
-## Windows
+**Quick start:** [Windows](#windows) · [Linux](#linux) · [Android](#android) · [Build from source](#build-from-source)
 
-Grab `Wandpad-<version>-setup.exe` from a GitHub Release and run it; it installs per-user under `%LOCALAPPDATA%\Programs\Wandpad` with no administrator rights and adds a Start Menu shortcut. The installer carries the Host core and the self-contained WinUI 3 window (in `window\`), so it needs no prerequisites and no download at install time; the window opens on first launch. Accept the standard Windows firewall prompt on first launch. Builds are unsigned, so SmartScreen needs **More info → Run anyway**, and controlling elevated windows needs the Host started as administrator. Install, uninstall, autostart, firewall, toast and installer-size details are in [docs/windows.md](docs/windows.md).
+## What it is
 
-## Repository layout
+Wandpad turns an Android phone into a Pad, keyboard and media remote for one
+computer. Pair once by scanning a QR code in the Host window; the Client
+reconnects on its own afterwards. Traffic stays on the LAN over pinned TLS 1.3.
 
-```
-host/        Rust crate: the headless Host core
-windows/ui/  C# WinUI 3 Host window, UI-free library and view-model tests
-client/      Android Gradle project: the Client
-protocol/    shared JSON fixtures (wire protocol and local channel) used by both sides
-packaging/   NSIS installer; nfpm, AUR, AppImage and package-removal scripts
-docs/        spec, ADRs, platform notes, release notes and agent notes
-```
+- **Pad** — pointer, click, scroll, drag and inertia.
+- **Keyboard** — EN/RU layouts, modifier lock, function and navigation keys, and
+  a Text field that sends a whole Unicode string, including mixed scripts and
+  emoji.
+- **Media** — play/pause, next/previous and volume.
+- **Consent** — a Pairing or Takeover only happens after the person at the Host
+  window allows it.
+- **Native Host windows** — WinUI 3 on Windows and GTK4/libadwaita on Linux.
+  The GTK window builds against the Ubuntu 22.04 baseline (GTK 4.6,
+  libadwaita 1.1).
 
-## Prerequisites
+## Quick start
 
-- [rustup](https://rustup.rs). The pinned toolchain in `rust-toolchain.toml` is installed automatically on the first `cargo` command.
-- .NET SDK 10 **only** to build or run the Windows Host window from source. The Rust core, its tests, the Linux build and the installed Windows app need no .NET SDK or Windows App SDK.
-- JDK 21 (for example Temurin) for Gradle and the Android build.
-- Android SDK with platform 36 and build-tools 36.0.0. Point `ANDROID_HOME` at it, or create the ignored `client/local.properties` with `sdk.dir=/path/to/android-sdk`.
+### Windows
 
-No global Gradle install is needed: use the checked-in wrapper.
+Download `Wandpad-<version>-setup.exe` from the latest release and run it. It
+installs per user under `%LOCALAPPDATA%\Programs\Wandpad`, needs no administrator
+rights and adds a Start Menu shortcut. Accept the firewall prompt on first
+launch. Builds are unsigned, so SmartScreen needs **More info → Run anyway**.
 
-## Build and test the Host
+### Linux
 
-Run from the repository root:
+Download the `.deb`, `.rpm`, Arch package or tarball from the latest release.
+The packages install `wandpad` (the Host core) and `wandpad-window` (the GTK
+window). Then grant the Wayland input permission once and log out and back in:
 
 ```sh
-cargo run -p wandpad -- --version   # prints "wandpad 0.1.0"
-cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-```
-
-This is the whole core: on Windows it builds `wandpad.exe` with the listener, tray and CLI and opens no window of its own; on Linux it still carries the interim egui window. None of it needs the .NET SDK.
-
-## Build and test the Windows Host window
-
-The WinUI 3 window is a separate .NET project outside the Cargo workspace:
-
-```powershell
-dotnet build windows/ui/Wandpad.HostWindow/Wandpad.HostWindow.csproj -warnaserror
-dotnet test windows/ui/Wandpad.HostWindow.Core.Tests/Wandpad.HostWindow.Core.Tests.csproj -warnaserror
-pwsh -File windows/ui/scripts/publish.ps1
-pwsh -File windows/ui/scripts/run-published.ps1
-```
-
-The publish is unpackaged and self-contained, so it needs neither the .NET runtime nor the Windows App SDK installed. The installer build (`makensis`) and the packaging gate are in [docs/windows.md](docs/windows.md).
-
-## Install on Linux
-
-Release artifacts are a `.deb` (Ubuntu/Debian), `.rpm` (Fedora), a
-`wandpad-$version-linux-x86_64.tar.gz`, an AppImage, and an AUR `wandpad-git`
-recipe. The system packages install the Host binary, icons, desktop entry and
-a systemd user unit; the AppImage does not install the unit. Then run the
-one-time permission setup and log out and back in:
-
-```sh
-sudo apt install ./wandpad_<version>-1_amd64.deb   # or dnf / AUR / tarball / AppImage
 wandpad setup
 ```
 
-`wandpad setup` creates the dedicated `uinput` group, installs the udev rule
-for `/dev/uinput` and loads the module through one `pkexec` prompt. It records
-what it created; the package pre-remove hooks run `wandpad setup --remove`,
-which removes that rule and only the memberships setup added. Install commands,
-portal/clipboard notes and uninstall/rollback are in
-[docs/linux.md](docs/linux.md).
+On X11 the Host types text natively. On Wayland it uses the XWayland clipboard
+bridge on GNOME/KDE (no focus blinking, no portal dialog), data-control on
+wlroots, and `wl-clipboard` as a fallback. Details: [docs/linux.md](docs/linux.md)
+and [docs/wayland.md](docs/wayland.md).
 
-## Build and test the Client
+### Android
+
+Download `app-release.apk` from the latest release and install it on Android
+8.0 or newer. Google Play Services are not needed. Allow **Install unknown
+apps** for the browser or file manager you use.
+
+Open **Pair** in the Host window, scan the QR code and approve the request on
+the Host. Without a camera, enter the Host address and the 6-digit code by hand
+and compare the fingerprint at both ends. Updates are manual: the app only
+links to the release page and never installs an APK by itself.
+
+## Build from source
+
+The repository has three build units: the Rust Host core, the GTK window as a
+nested Cargo workspace, and the Android Gradle project. The Windows window is a
+separate .NET project.
+
+Prerequisites are small but differ per target: Rust is installed by the pinned
+`rust-toolchain.toml`; GTK 4.6 / libadwaita 1.1 development packages are needed
+only for the Linux window; the .NET SDK 10 is needed only for the Windows
+window. For Android, install JDK 21 and Android SDK platform 36 with
+build-tools 36.0.0, then either set `ANDROID_HOME` or write the ignored
+`client/local.properties` with `sdk.dir=/path/to/android-sdk`.
 
 ```sh
+# Host core (Linux and Windows)
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+
+# Linux Host window (GTK 4.6 / libadwaita 1.1 dev packages required)
+cd linux/window
+cargo test --workspace --locked
+cargo build --release --locked
+
+# Windows Host window (.NET SDK 10)
+dotnet build windows/ui/Wandpad.HostWindow/Wandpad.HostWindow.csproj -warnaserror
+
+# Android Client (JDK 21, Android SDK 36)
 cd client
-./gradlew assembleDebug
-./gradlew test
-./gradlew lint
+./gradlew test lint assembleDebug
 ```
 
-The unit tests read the shared fixtures from `protocol/fixtures`; Gradle passes their location to the tests, so no extra setup is needed.
+The Android unit tests read the shared fixtures from `protocol/fixtures`; Gradle
+passes their path automatically. No global Gradle install is needed.
 
-## Install the Android Client
+### Release builds
 
-Every [GitHub Release](https://github.com/FoxRed-cmd/wandpad/releases) carries a signed
-`app-release.apk`.
+- **Windows:** `release-windows.yml` builds the core, publishes the self-contained
+  WinUI window and creates `Wandpad-<version>-setup.exe` with NSIS. The installer
+  is unsigned.
+- **Linux:** `release-linux.yml` builds on Ubuntu 22.04 so the packages keep the
+  GTK 4.6 / libadwaita 1.1 / glibc 2.35 baseline. It produces `.deb`, `.rpm` and
+  a tarball. The AUR recipes live in `packaging/aur/`.
+- **Android:** `release-android.yml` builds and signs the APK with the repository
+  secrets. It checks `minSdk` 26 and `targetSdk` 36 before attaching it.
 
-1. On the phone, open the release page and download `app-release.apk`.
-2. Allow installs from that source: Android 8.0+ asks once under **Install unknown
-   apps**; enable it for the browser or file manager you use.
-3. Open the downloaded file and install it. The Client needs Android 8.0 or newer.
-   It does **not** need Google Play Services, a Play Store account or any Google
-   app.
-4. First run: open **Pair** in the Host window, scan the QR code, then approve the
-   request at the Host. Without a camera, enter the Host address and the 6-digit
-   code by hand and compare the fingerprint shown at both ends.
+The version is kept in `Cargo.toml`, `linux/window/Cargo.toml` and
+`client/gradle.properties`. A release tag `vX.Y.Z` must match all three;
+`packaging/linux/check-versions.sh` also checks the AUR recipes and package
+metadata.
 
-Updates are manual downloads. The app asks GitHub for the latest release and, when
-it is newer, shows a non-blocking **Open release** link. The check is owned by the
-application and a successful answer is cached for the process, so rotating or
-reopening the Activity does not query GitHub again; failures are retried. The
-banner can be dismissed for that version. The app never downloads or installs an
-APK on its own. The Client contains no telemetry and no analytics SDK, and does
-not depend on Google Play Services.
+## Security
 
-## CI
+- Pairing and every later Session use TLS 1.3 with a pinned Host certificate.
+- The Host only accepts a Pairing or Takeover after an explicit **Allow** in its
+  window. Nothing is approved by merely connecting.
+- There is no cloud service, account, analytics SDK or telemetry. The Host
+  listens on the LAN; nothing is sent to a third party.
+- The Client stores its pairing secrets in Android's private app storage. The
+  Host stores its identity and saved Pairings owner-only.
 
-`.github/workflows/ci.yml` runs on every push to `main` and every pull request:
+## Documentation
 
-- Host: `cargo fmt --check`, clippy with warnings denied and tests, on Linux and Windows; no UI toolkit is needed.
-- Windows Host window: `dotnet build -warnaserror` and the UI-free view-model tests.
-- Windows installer: builds the core and the self-contained publish, runs `makensis`, and gates the artifact with `Test-Packaging.ps1` (including a 7-Zip listing of both executables and the .NET runtime).
-- Client: `assembleDebug`, unit tests and lint with JDK 21, plus gates that fail
-  on Play Services/Firebase/analytics/Crashlytics in the release runtime
-  classpath or merged manifest.
-
-`.github/workflows/release-windows.yml` builds the core, publishes the window
-self-contained, builds and verifies the NSIS installer for a `v*` tag and
-uploads `Wandpad-<version>-setup.exe` as a workflow artifact; it does not
-create the GitHub Release. `docs/windows.md` describes the artifact, the
-installed `window\` layout and the measured size.
-
-`.github/workflows/release-android.yml` builds and signs the APK for a strict
-`vMAJOR.MINOR.PATCH` tag (or a manual `workflow_dispatch` run), requires the tag
-to match `wandpad.version`, asserts `minSdk` 26 / `targetSdk` 36, and attaches the
-APK to the GitHub Release. The signing secrets are documented in
-[docs/release-android.md](docs/release-android.md).
+- [Protocol and behaviour](docs/spec.md)
+- [Architecture decisions](docs/adr/)
+- [Linux install and permissions](docs/linux.md)
+- [Wayland input and text](docs/wayland.md)
+- [Windows install and packaging](docs/windows.md)
+- [Manual Linux window matrix](docs/manual-linux-window.md)
+- [Glossary](GLOSSARY.md)
 
 ## License
 
-MIT.
+MIT. See [LICENSE-MIT](LICENSE-MIT).

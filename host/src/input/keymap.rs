@@ -31,15 +31,21 @@ pub const X11_KEYCODE_OFFSET: u8 = 8;
 
 /// The evdev code of the left Ctrl key.
 ///
-/// Shared by the key table and the wlroots clipboard's Ctrl+V shortcut, so the
-/// physical position has exactly one definition.
+/// Shared by the key table so the physical position has one definition.
 pub const KEY_LEFTCTRL: u32 = 29;
 
+/// The evdev code of the left Shift key.
+pub const KEY_LEFTSHIFT: u32 = 42;
+
 /// The evdev code of the physical key at the QWERTY V position.
-///
-/// This is a *position*, not the letter: see the clipboard docs for the layout
-/// scope of Ctrl+V.
 pub const KEY_V: u32 = 47;
+
+/// The evdev code of the dedicated Insert key.
+///
+/// Shift+Insert is the layout-independent paste shortcut: every XKB layout
+/// carries `Insert`, while Ctrl+V depends on the letter V being in the active
+/// layout (it is not in a Russian layout).
+pub const KEY_INSERT: u32 = 110;
 
 /// One supported physical key: its evdev code, display name and Windows scan
 /// code. The X11 keycode is derived with [`X11_KEYCODE_OFFSET`].

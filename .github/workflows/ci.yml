@@ -62,6 +62,70 @@ jobs:
       - name: Run the Host window view-model tests
         run: dotnet test windows/ui/Wandpad.HostWindow.Core.Tests/Wandpad.HostWindow.Core.Tests.csproj -warnaserror
 
+  # The Linux Host window is a nested Cargo workspace, excluded from the core
+  # workspace, so the Windows and Host jobs never need GTK. It must build
+  # against the Ubuntu 22.04 baseline (GTK 4.6, libadwaita 1.1), not whatever
+  # the runner ships later, and a --version check alone never exercises the
+  # toolkit: --self-test presents the real window under Xvfb and quits.
+  linux-window:
+    name: Linux Host window
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v5
+
+      - name: Install the pinned Rust toolchain
+        run: rustup show
+
+      - name: Install GTK, Adw and headless tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libgtk-4-dev libadwaita-1-dev \
+            xvfb dbus-x11 gettext desktop-file-utils libgl1-mesa-dri
+          gtk_version=$(pkg-config --modversion gtk4)
+          adw_version=$(pkg-config --modversion libadwaita-1)
+          echo "GTK $gtk_version, libadwaita $adw_version"
+          case "$gtk_version" in
+            4.6*) ;;
+            *) echo "The GTK 4.6 baseline is required, got $gtk_version"; exit 1 ;;
+          esac
+          case "$adw_version" in
+            1.1*) ;;
+            *) echo "The libadwaita 1.1 baseline is required, got $adw_version"; exit 1 ;;
+          esac
+
+      - name: Validate the translation template
+        run: |
+          test -f linux/window/po/LINGUAS
+          test ! -s linux/window/po/LINGUAS
+          msgfmt --check --output-file=/dev/null linux/window/po/wandpad.pot
+
+      - name: Format, lint, test and build
+        working-directory: linux/window
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --workspace --locked
+          cargo build --release --locked
+
+      - name: Headless version and Xvfb smoke
+        working-directory: linux/window
+        run: |
+          env -u DISPLAY -u WAYLAND_DISPLAY ../../target/release/wandpad-window --version
+          timeout 30 xvfb-run -a dbus-run-session -- \
+            env GDK_BACKEND=x11 GSETTINGS_BACKEND=memory NO_AT_BRIDGE=1 \
+                LIBGL_ALWAYS_SOFTWARE=1 \
+            ../../target/release/wandpad-window --self-test 2> smoke.log
+          cat smoke.log
+          ! grep -Eq 'Adw-ERROR|Gtk-CRITICAL' smoke.log
+
+      - name: Validate the desktop entry
+        run: |
+          desktop-file-validate packaging/linux/dev.wandpad.Host.desktop
+          grep -qx 'StartupWMClass=dev.wandpad.Host' packaging/linux/dev.wandpad.Host.desktop
+
   # The packaged artifact: core + self-contained window inside the per-user
   # NSIS installer. It builds the same release layout the tag workflow uses, so
   # a packaging break fails a pull request instead of a release. The Rust jobs

@@ -175,9 +175,9 @@ pub struct StatusHandle {
     changes: broadcast::Sender<StatusChange>,
     /// True only while the window is shown and not minimized.
     ///
-    /// The window updates it on every UI pass; the net layer and the notifier
-    /// read it to decide whether a notification is the only way to reach the
-    /// user.
+    /// The window process reports it when it shows, minimizes, hides or closes;
+    /// the net layer and the notifier read it to decide whether a notification
+    /// is the only way to reach the user.
     window_visible: Arc<AtomicBool>,
 }
 

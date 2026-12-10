@@ -4,8 +4,9 @@
 //! `wandpad pair` all ask this module for the window. When a live window is
 //! connected it gets a typed `window_show` (and possibly `window_navigate`)
 //! message over the local channel. When no window is connected the module
-//! starts the sibling `Wandpad.HostWindow.exe` (or the installer's
-//! `window\Wandpad.HostWindow.exe` payload) with `--page <page>`.
+//! starts the sibling window: `Wandpad.HostWindow.exe` (or the installer's
+//! `window\Wandpad.HostWindow.exe` payload) on Windows and `wandpad-window`
+//! beside the core on Linux (ADR-0008), always with `--page <page>`.
 //!
 //! Nothing here starts a window at core startup by itself; [`crate::cli`]
 //! decides that a normal (not `--minimized`) launch should show one. A window
@@ -37,13 +38,26 @@ use crate::single_instance::Control;
 use crate::status::StatusHandle;
 
 /// The window executable shipped beside the core.
+///
+/// Windows runs the WinUI 3 window (ADR-0006/0007); Linux runs the GTK4
+/// window (ADR-0008), which packages install beside the core binary.
+#[cfg(windows)]
 pub const WINDOW_EXE_NAME: &str = "Wandpad.HostWindow.exe";
+/// The window executable shipped beside the core.
+#[cfg(target_os = "linux")]
+pub const WINDOW_EXE_NAME: &str = "wandpad-window";
+#[cfg(not(any(windows, target_os = "linux")))]
+compile_error!(
+    "define WINDOW_EXE_NAME for this target instead of inheriting another platform's binary name"
+);
 
 /// The subdirectory of the install directory that carries the window payload.
 ///
-/// The installer keeps the several hundred self-contained .NET and Windows App
-/// SDK files in their own folder so an uninstall can delete exactly what it
-/// owns. A development or flat layout beside the core is still found first.
+/// The Windows installer keeps the several hundred self-contained .NET and
+/// Windows App SDK files in their own folder so an uninstall can delete exactly
+/// what it owns. A development or flat layout beside the core is still found
+/// first. Linux packages install the window beside the core, so this folder is
+/// only consulted on Windows.
 pub const WINDOW_SUBDIR: &str = "window";
 
 /// Test-only override of the window executable path.
@@ -99,8 +113,9 @@ struct State {
 impl WindowManager {
     /// A manager that only delivers typed commands, with no process launcher.
     ///
-    /// Linux uses this: its egui window runs in-process and is woken through
-    /// [`Control`], so the manager must never start a WinUI executable there.
+    /// This is the fallback when no window executable could be resolved (and
+    /// the manager the tests use): the core keeps answering the CLI and the
+    /// Session, but a show request cannot start a process.
     pub fn headless(status: StatusHandle, control: Arc<Control>) -> Self {
         Self::new(status, control, None)
     }
@@ -195,7 +210,7 @@ impl WindowManager {
 
     fn spawn(&self, page: Option<WindowPage>, focus: bool) {
         let Some(launcher) = &self.inner.launcher else {
-            // The in-process window (Linux) has no separate executable.
+            // No window executable was resolved; the core runs headless.
             return;
         };
 
@@ -306,12 +321,14 @@ impl WindowLauncher for ProcessLauncher {
 }
 
 /// Resolve the window executable: the test override, otherwise a sibling of
-/// the core executable named [`WINDOW_EXE_NAME`], otherwise the same name in
-/// the installer's [`WINDOW_SUBDIR`] payload folder.
+/// the core executable named [`WINDOW_EXE_NAME`], otherwise (Windows only) the
+/// same name in the installer's [`WINDOW_SUBDIR`] payload folder.
 ///
 /// A flat layout is preferred so a developer's publish folder beside the core
-/// keeps working; the packaged layout is the installer's. When neither exists
-/// the sibling path is returned, so a failure message names the usual place.
+/// keeps working; the packaged layout is the Windows installer's. Linux
+/// packages install the window beside the core, so there is no payload folder
+/// to search there. When neither exists the sibling path is returned, so a
+/// failure message names the usual place.
 pub fn resolve_window_executable(
     override_path: Option<OsString>,
     core_exe: &Path,
@@ -329,9 +346,12 @@ pub fn resolve_window_executable(
     if sibling.is_file() {
         return Ok(sibling);
     }
-    let packaged = directory.join(WINDOW_SUBDIR).join(WINDOW_EXE_NAME);
-    if packaged.is_file() {
-        return Ok(packaged);
+    #[cfg(windows)]
+    {
+        let packaged = directory.join(WINDOW_SUBDIR).join(WINDOW_EXE_NAME);
+        if packaged.is_file() {
+            return Ok(packaged);
+        }
     }
     Ok(sibling)
 }
@@ -382,7 +402,7 @@ mod tests {
     impl FakeLauncher {
         fn new() -> Arc<Self> {
             Arc::new(Self {
-                path: PathBuf::from(r"C:\stub\Wandpad.HostWindow.exe"),
+                path: PathBuf::from("stub").join(WINDOW_EXE_NAME),
                 pages: Mutex::new(Vec::new()),
                 focuses: Mutex::new(Vec::new()),
                 exited: Arc::new(AtomicBool::new(false)),
@@ -557,7 +577,7 @@ mod tests {
 
         manager.request_show(true);
         let error = manager.last_error().expect("the failure is recorded");
-        assert!(error.contains("Wandpad.HostWindow.exe"), "{error}");
+        assert!(error.contains(WINDOW_EXE_NAME), "{error}");
         assert!(error.contains("stub failed"), "{error}");
 
         launcher.fail.store(false, Ordering::SeqCst);
@@ -670,6 +690,61 @@ mod tests {
     }
 
     #[test]
+    fn the_window_executable_sits_beside_the_core() {
+        let install = InstallDir::new("sibling");
+        let sibling = install.window(&install.0);
+
+        assert_eq!(
+            resolve_window_executable(None, &install.core()).expect("resolve the sibling"),
+            sibling
+        );
+    }
+
+    #[test]
+    fn the_window_executable_name_is_the_platform_window() {
+        // The Linux packages install the GTK window beside the core, and the
+        // window-side launcher looks for `wandpad` beside itself.
+        #[cfg(windows)]
+        assert_eq!(WINDOW_EXE_NAME, "Wandpad.HostWindow.exe");
+        #[cfg(target_os = "linux")]
+        assert_eq!(WINDOW_EXE_NAME, "wandpad-window");
+    }
+
+    #[test]
+    fn the_window_executable_override_wins_over_the_sibling() {
+        let install = InstallDir::new("override");
+        install.window(&install.0);
+        let stub = install.0.join("stub-window");
+
+        assert_eq!(
+            resolve_window_executable(Some(OsString::from(&stub)), &install.core())
+                .expect("use the override"),
+            stub
+        );
+        assert_eq!(
+            resolve_window_executable(Some(OsString::new()), &install.core())
+                .expect("an empty override falls back to the sibling"),
+            install.0.join(WINDOW_EXE_NAME)
+        );
+    }
+
+    // The payload folder is the Windows installer's layout. Linux installs the
+    // window beside the core, so its resolver never searches a subdirectory.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_linux_install_does_not_search_a_window_subdirectory() {
+        let install = InstallDir::new("linux-payload");
+        install.window(&install.0.join(WINDOW_SUBDIR));
+
+        assert_eq!(
+            resolve_window_executable(None, &install.core()).expect("resolve the sibling"),
+            install.0.join(WINDOW_EXE_NAME),
+            "a stray window/ payload is not a Linux install"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn the_installer_payload_is_found_in_its_subdirectory() {
         let install = InstallDir::new("packaged");
         let window = install.window(&install.0.join(WINDOW_SUBDIR));
@@ -680,6 +755,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_flat_window_beside_the_core_wins_over_the_payload_subdirectory() {
         let install = InstallDir::new("flat");
@@ -689,6 +765,47 @@ mod tests {
         assert_eq!(
             resolve_window_executable(None, &install.core()).expect("resolve the sibling"),
             sibling
+        );
+    }
+
+    // A real spawn of a stub, so the exact command line the window receives is
+    // pinned: `--page <page>` always and `--no-focus` only for a raise that
+    // must not activate the window.
+    #[cfg(unix)]
+    #[test]
+    fn a_real_spawn_passes_the_page_and_no_focus_arguments() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let install = InstallDir::new("argv");
+        let log = install.0.join("argv.log");
+        let window = install.0.join("window-stub");
+        let script = format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n", log.display());
+        std::fs::write(&window, script).expect("write the window stub");
+        std::fs::set_permissions(&window, std::fs::Permissions::from_mode(0o755))
+            .expect("make the stub executable");
+
+        let launcher = ProcessLauncher { window_exe: window };
+        let spawn = |page, focus| {
+            let mut child = launcher.spawn(page, focus).expect("start the stub");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !child.has_exited() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the stub exits after writing its arguments"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+
+        spawn(Some(WindowPage::Pair), false);
+        spawn(None, true);
+        spawn(Some(WindowPage::Settings), true);
+
+        let lines = std::fs::read_to_string(&log).expect("read the recorded arguments");
+        assert_eq!(
+            lines.lines().collect::<Vec<_>>(),
+            vec!["--page pair --no-focus", "--page status", "--page settings"],
+            "the window gets the page, and only a no-focus raise gets --no-focus"
         );
     }
 

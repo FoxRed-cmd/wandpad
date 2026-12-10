@@ -15,8 +15,8 @@ Primary scenario: the couch. Media control, cursor, scroll, typing a title into 
 
 | Layer | Choice |
 | --- | --- |
-| Host core | Rust, tokio, axum WebSocket, rustls, rcgen, ashpd (RemoteDesktop portal), wl-clipboard-rs, tray where available |
-| Host window | Windows: C#/.NET + WinUI 3 (Windows App SDK), published self-contained; Linux: interim egui/eframe 0.38, GTK4/libadwaita planned (ADR-0007) |
+| Host core | Rust, tokio, axum WebSocket, rustls, rcgen, wl-clipboard-rs / wl-clipboard, ashpd (portal fallback), tray where available |
+| Host window | Windows: C#/.NET + WinUI 3 (Windows App SDK), published self-contained; Linux: Rust + GTK4/libadwaita (gtk4-rs, libadwaita-rs) against the GTK 4.6 / libadwaita 1.1 baseline, as a separate `wandpad-window` process (ADR-0006, ADR-0008) |
 | Client | Kotlin 2.x, Jetpack Compose + Material 3, minSdk 26, targetSdk 36 |
 | Transport | TLS 1.3 WebSocket, JSON text frames; UDP deferred. Host core ↔ Host window and CLI: one user-scoped local channel, JSON lines (ADR-0006) |
 | Discovery | QR from the Host window, manual IP, saved Hosts; mDNS deferred |
@@ -32,17 +32,17 @@ Android Client                  Host core (Rust, no UI)             Host window
 ┌───────────────┐ TLS 1.3 + WS ┌──────────────────────────┐ local   ┌────────────────┐
 │ Compose UI    │◄────────────►│ net (axum/rustls)        │ channel │ WinUI 3 (C#),  │
 │ Pad │ Keyboard│ JSON Commands│ pairing + capabilities   │◄───────►│ Windows        │
-│ Hosts         │              │ session / takeover       │ JSON    │ egui, Linux    │
-│ Foreground svc│              │ input backend            │ lines   │ (interim)      │
+│ Hosts         │              │ session / takeover       │ JSON    │ GTK4 (Rust),   │
+│ Foreground svc│              │ input backend            │ lines   │ Linux          │
 └───────────────┘              │ config │ tray │ toasts  │         └────────────────┘
                                └──────────────────────────┘
 ```
 
-The channel is one per user: a named pipe on Windows, a unix socket on Linux. It carries the window and the CLI alike, so one ACL covers everything that may read state or ask for consent. On connect the window gets a full snapshot and then deltas; settings are field-level `set` commands; the core is the only writer. If the window finds no core it starts `wandpad.exe` with `--minimized --from-window` (so a racing second core does not ask for another window) and explains itself when that fails.
+The channel is one per user: a named pipe on Windows, a unix socket on Linux. It carries the window and the CLI alike, so one ACL covers everything that may read state or ask for consent. On connect the window gets a full snapshot and then deltas; settings are field-level `set` commands; the core is the only writer. If the window finds no core it starts `wandpad` (`wandpad.exe` on Windows) with `--minimized --from-window` (so a racing second core does not ask for another window) and explains itself when that fails.
 
-The installer keeps the core at the install root and the self-contained window publish in `window\`. Resolution works both ways without configuration: the core looks for a flat `Wandpad.HostWindow.exe` beside itself first (a development publish) and then for `window\Wandpad.HostWindow.exe` (the installed layout); the window looks for `wandpad.exe` beside itself and then one directory up. A live window reports `window_visible`, and the core starts a window that is not running with `--page status|pair|clients|settings` and, for a takeover raise, `--no-focus`. Closing the window exits only that process; the tray's Open, a second launch and `wandpad pair` reuse a connected window or start one.
+The Windows installer keeps the core at the install root and the self-contained window publish in `window\`. Resolution works both ways without configuration: the core looks for a flat `Wandpad.HostWindow.exe` beside itself first (a development publish) and then for `window\Wandpad.HostWindow.exe` (the installed layout); the window looks for `wandpad.exe` beside itself and then one directory up. Linux packages and the tarball install both binaries side by side as `/usr/bin/wandpad` and `/usr/bin/wandpad-window`, so the core finds the sibling window and a window started on its own finds the sibling core. A live window reports `window_visible`, and the core starts a window that is not running with `--page status|pair|clients|settings` and, for a takeover raise, `--no-focus`. Closing the window exits only that process; the tray's Open, a second launch and `wandpad pair` reuse a connected window or start one.
 
-Host modules: `net`, `pairing`, `proto`, `input` (trait + `windows`, `x11`, `uinput`, `fake`), `text` (portal keysyms, wlroots clipboard, xkb fallback), `ipc` (the local channel and its dispatch), `config`, `cli`, and `ui` (the interim egui frontend, compiled on Linux only); `windows/ui` is the C# WinUI frontend. The `fake` backend is for tests and for running the Host without injection.
+Host modules: `net`, `pairing`, `proto`, `input` (trait + `windows`, `x11`, `uinput`, `fake`), `text` (Wayland clipboard, xkb fallback, portal fallback), `ipc` (the local channel and its dispatch), `config`, `cli`, and `window` (the launcher that starts or wakes the Host window); `windows/ui` is the C# WinUI frontend, and `linux/window` is the GTK4/libadwaita frontend (a GTK-free `wandpad-window-core` library plus the GTK `wandpad-window` binary). The `fake` backend is for tests and for running the Host without injection.
 
 ## 4. Identity, pairing, security
 
@@ -54,8 +54,8 @@ Host modules: `net`, `pairing`, `proto`, `input` (trait + `windows`, `x11`, `uin
 - Capabilities per Pairing: mouse, keyboard, media. The Host enforces them and closes the Session on violation. Clipboard is a future Capability.
 - One Session per Host. A second paired Client gets `busy`; takeover requires confirmation in the Host window; the evicted Client is told why.
 - Kill switch: window button, tray item, `wandpad disconnect`. No global hotkey on Wayland; Windows/X11 only.
-- Full text on GNOME/KDE Wayland needs a RemoteDesktop portal **Grant**. The Host asks for it explicitly from its window and stores the **Restore token**. It also probes the portal at startup and shows the truthful state (`Unavailable` without a portal, not `NeedsGrant`), but it never opens the portal automatically: no portal version guarantees a prompt-free start (GNOME < 46 ignores tokens, KDE may have lost them), so booting the Host can never show a dialog. The banner offers one click — **Restore full text…** when a token exists, **Grant full text…** otherwise — and only that click may open the portal. A valid token then restores silently. An invalid token is deleted so it is not replayed forever; a transient failure (portal down or locked) keeps it for next time. On KDE persistence may be lost across reboots (KDE bug 480235); GNOME < 46 asks every session. A wlroots compositor (Sway, Hyprland, …) uses the data-control clipboard instead: that route needs no portal **Grant**, and `text_full` is true while it is usable (outside the lock screen and until the route is lost).
-- Input works at the lock screen while the user session is alive, not at the greeter. The text portal is likely unavailable there, so lock-screen text falls back to layout keycodes.
+- Full text on Wayland is pasted through the system clipboard: the Host writes the whole string to both the regular clipboard and the primary selection, presses Shift+Insert through the virtual keyboard, and restores both previous selections best effort. Terminals paste the primary selection on Shift+Insert and browsers the regular clipboard, so both are filled. GNOME and KDE fill both through the X11 (XWayland) bridge, which needs no keyboard focus, and fall back to the regular `wl-copy`/`wl-paste` tools when XWayland is not running (no portal **Grant**); wlroots uses data-control. The dedicated Insert key is the same in every XKB layout, so this works under a Russian layout as well. `text_full` is true while the selected clipboard route is usable (outside the lock screen and until the route is lost). The RemoteDesktop portal keysym path remains a fallback only when `wl-clipboard` is absent; it can only type keysyms that exist in the current layout.
+- Input works at the lock screen while the user session is alive, not at the greeter. The clipboard is suspended there, so lock-screen text falls back to layout keycodes.
 - No local web UI and no HTTP settings server. Host config is TOML in `$XDG_CONFIG_HOME/wandpad/` or `%APPDATA%\Wandpad\`; certificate and key live beside it with 0600 permissions.
 - No telemetry.
 
@@ -63,7 +63,7 @@ Threat model: attacker on the LAN, malicious app or stolen phone. Not: physical 
 
 ## 5. Protocol
 
-TLS 1.3 WebSocket, one connection, JSON text frames. Envelope: `{"t":"<type>", ...}`. `hello` carries `proto: 1`; a major mismatch closes with a human-readable "update Wandpad". The Host answers `hello` with an informational `hello_ok` (host name, version, `text_full`, backend capabilities) and then a fresh `challenge{nonce}`; neither is authentication, and only `auth_ok` starts a Session. The `auth_ok`/`pair_result` capabilities are intersected with what the chosen backend can inject. Motion may be coalesced per frame; buttons, keys and text are never dropped; if the send queue grows, drop the oldest motion first. One `text` Command is at most 1024 characters (about two seconds of portal typing); a longer one is rejected with `text_too_long`, never silently truncated. `text_too_long` is a recoverable per-Command error, like `injection_failed`: the Session stays open.
+TLS 1.3 WebSocket, one connection, JSON text frames. Envelope: `{"t":"<type>", ...}`. `hello` carries `proto: 1`; a major mismatch closes with a human-readable "update Wandpad". The Host answers `hello` with an informational `hello_ok` (host name, version, `text_full`, backend capabilities) and then a fresh `challenge{nonce}`; neither is authentication, and only `auth_ok` starts a Session. The `auth_ok`/`pair_result` capabilities are intersected with what the chosen backend can inject. Motion may be coalesced per frame; buttons, keys and text are never dropped; if the send queue grows, drop the oldest motion first. One `text` Command is at most 1024 characters (about two seconds of paste preparation); a longer one is rejected with `text_too_long`, never silently truncated. `text_too_long` is a recoverable per-Command error, like `injection_failed`: the Session stays open.
 
 | Direction | Type | Payload |
 | --- | --- | --- |
@@ -87,7 +87,7 @@ TLS 1.3 WebSocket, one connection, JSON text frames. Envelope: `{"t":"<type>", .
 | H→C | `evicted` / `busy` | `reason`, typed `reason_code` (`takeover`/`reconnected`, `in_use`/`waiting`/`denied`) |
 | Both | `error`, `bye` | `code`, `message` |
 
-`text_full` tells the Client whether the Host can type arbitrary Unicode (portal on GNOME/KDE, clipboard on wlroots, native keysym remap on X11, `KEYEVENTF_UNICODE` on Windows) or only layout-mapped keycodes; the Client warns in the text field in the latter case. `hello_ok` reads the value at send time, and while a Session is attached the Host sends `{"t":"text_full","v":bool}` whenever the live value flips (grant made, denied, lost, native keyboard lost, wlroots clipboard lost or recovered, or suspended by the lock screen). The Client stores it and updates its state. The in-app keyboard's text field (#11) is that consumer: `text_full: false` shows a warning that only the Host layout is available, and its **Send** emits one `text` Command per click. The message is a protocol 1 addition shipped on both sides in the same release, like every other fixture backing `protocol/messages.json`; unknown types remain a protocol error rather than being silently ignored.
+`text_full` tells the Client whether the Host can type arbitrary Unicode (clipboard on Wayland, native keysym remap on X11, `KEYEVENTF_UNICODE` on Windows) or only layout-mapped keycodes; the Client warns in the text field in the latter case. `hello_ok` reads the value at send time, and while a Session is attached the Host sends `{"t":"text_full","v":bool}` whenever the live value flips (clipboard lost or recovered, portal fallback grant made or denied, native keyboard lost, or suspended by the lock screen). The Client stores it and updates its state. The in-app keyboard's text field (#11) is that consumer: `text_full: false` shows a warning that only the Host layout is available, and its **Send** emits one `text` Command per click. The message is a protocol 1 addition shipped on both sides in the same release, like every other fixture backing `protocol/messages.json`; unknown types remain a protocol error rather than being silently ignored.
 
 Heartbeat every 1 s; 4 s without a pong means the Session is dead. On any Session end the Host releases every pressed key and button. Reconnect to the last Host with a bounded three-attempt budget (0.5 s and 1 s apart), then stop and wait for the user; an explicit Reconnect starts a fresh budget. Client shows RTT from `ping`/`pong`.
 
@@ -112,13 +112,14 @@ Text is the only place where Wayland needs more than uinput (ADR-0002):
 | --- | --- |
 | Windows | `KEYEVENTF_UNICODE`, no layout involved |
 | X11 | temporary keysym remap on a spare keycode |
-| GNOME/KDE Wayland | RemoteDesktop portal (`ashpd`) + `NotifyKeyboardKeysym`: Latin-1 codepoint as-is, otherwise `0x01000000 + codepoint`, press + release per character; uinput stays in charge of motion, buttons, media and keycodes |
-| wlroots Wayland | clipboard via data-control (`wl-clipboard-rs`) + Ctrl+V; the previous clipboard is restored best effort |
+| GNOME/KDE Wayland | clipboard and primary selection via the X11 (XWayland) bridge, or `wl-copy`/`wl-paste` as a fallback, + Shift+Insert; both previous selections are restored best effort; uinput stays in charge of motion, buttons, media and keycodes |
+| wlroots Wayland | clipboard and primary selection via data-control (`wl-clipboard-rs`) + Shift+Insert; both previous selections are restored best effort |
+| Portal fallback | RemoteDesktop `NotifyKeyboardKeysym` when `wl-clipboard` is absent; only keysyms present in the current layout |
 | Fallback | xkbcommon keycode + Shift level for the configured Host layout; mixed-script strings are not possible |
 
-Portal text is sent as a whole string (compose, then send), 1–5 ms between characters; live per-keystroke text through the portal is not a v1 goal. The portal session is created only when the user clicks Restore/Grant and kept while it lives; the Host watches the portal session's `Closed` signal, so a revocation flips `text_full` immediately, not only when the next text happens to fail. Text and keys/buttons share one ordered injection path, so text followed by Enter cannot overtake; if the grant disappears before the text is typed, the layout-keycode fallback types it instead of dropping it.
+Clipboard text is set as a whole string (compose, then paste) in the regular clipboard and the primary selection; the Host waits 150 ms for the focused application to fetch the selection before restoring both previous selections. Text and keys/buttons share one ordered injection path, so text followed by Enter cannot overtake. If the clipboard route disappears before the text is set, the layout-keycode fallback types it instead of dropping it. The Host re-probes the selected clipboard mechanism on a bounded interval while lost, so a compositor restart returns to full text without restarting the Host.
 
-The wlroots clipboard route is not a portal **Grant**: `text_full` is true while data-control is usable, false while the lock screen suspends it or after the route is lost. The Host re-probes data-control on a bounded interval while lost, so a compositor restart returns to full text without restarting the Host. Ctrl+V is sent as the evdev positions of Ctrl and the QWERTY V key: RU/EN and other positional layouts work, while a remapped layout such as Dvorak can press the wrong letter (layout detection is not implemented).
+Shift+Insert is sent as the evdev positions of Shift and the dedicated Insert key. Unlike Ctrl+V (keycode 47 is `м` under a Russian layout), Insert is the same key in every XKB layout, so pasting does not depend on the Host layout. A rare application that ignores Shift+Insert cannot receive pasted text.
 
 Pointer feel: the Client owns the acceleration curve and sends relative deltas. Desktop pointer acceleration compounds with it; the PoC measures this. If it feels wrong, the Host can switch to absolute output through a virtual tablet without changing the protocol (the Client still sends deltas).
 
@@ -140,11 +141,11 @@ Session lifecycle: foreground service with `foregroundServiceType="connectedDevi
 
 ## 8. Host UX
 
-Host window (WinUI 3 on Windows; egui on Linux until the GTK4 frontend lands): a `NavigationView` with **Status** (port, listener, Host identity fingerprint, Session, full-text state), **Pair** (QR, six-digit code, countdown, Allow/Deny), **Clients** (name, capabilities, Revoke) and **Settings** (port, sensitivity, Host layout, full-text state with the one Restore/Grant action, autostart, start minimized), plus Disconnect in the footer and About in a `ContentDialog`. The fingerprint is selectable and copyable. The window is a projection of core state over the local channel, so it shows what the core accepted rather than what it hoped: a settings edit is a `set` command and the displayed value comes back from the core. On Windows 11 22H2+ the window uses Mica; Windows 10 and Windows 11 builds without Mica get a solid `ApplicationPageBackgroundThemeBrush` background instead. The QR is vector geometry drawn from the core's pairing URI, so it stays crisp when the window is resized or the monitor scaling changes.
+Host window (WinUI 3 on Windows, GTK4/libadwaita on Linux; both a projection of core state over the local channel): **Status** (port, listener, Host identity fingerprint, Session, full-text state), **Pair** (QR, six-digit code, countdown, Allow/Deny), **Clients** (name, capabilities, Revoke) and **Settings** (port, sensitivity, Host layout, full-text state with the one Restore/Grant action, autostart, start minimized), plus Disconnect and About. Windows uses a `NavigationView` and a `ContentDialog` for About; Linux uses an Adwaita header bar with a view switcher, a header-bar menu and a `GtkAboutDialog`. The fingerprint and manual address are selectable and copyable. The window is a projection of core state over the local channel, so it shows what the core accepted rather than what it hoped: a settings edit is a `set` command and the displayed value comes back from the core. On Windows 11 22H2+ the window uses Mica; Windows 10 and Windows 11 builds without Mica get a solid `ApplicationPageBackgroundThemeBrush` background instead. On Linux the window follows the desktop's light/dark preference, font and icons; Adw 1.1 has no system accent-colour API, so selection, focus and suggested-action styling use Adwaita's own accent and KDE's accent colour does not reach it. The QR is vector geometry drawn from the core's pairing URI, so it stays crisp when the window is resized, the monitor scaling changes or the code is drawn for a dark desktop.
 
-Consent is modal because it is a security decision: an incoming Pairing and a takeover request use a `ContentDialog` with Allow/Deny, above every page. One dialog lane serves pairing consent, takeover consent, the Clients Revoke confirmation and About, so a second request waits behind the open dialog instead of stacking another modal in the same XamlRoot. A takeover request raises the window without taking focus (`window_show` with `focus: false` for a connected window, `--no-focus` when the core starts one) and is announced by a toast only when no visible window reported `window_visible`. Full-text limitations are an `InfoBar` on every page whose only action is the Restore/Grant button. Only Revoke asks for confirmation; Disconnect, Quit and closing the window do not — they are the kill switch and the way out.
+Consent is modal because it is a security decision: an incoming Pairing and a takeover request open above every page — a `ContentDialog` on Windows, a `GtkMessageDialog` on Linux — and a second request waits instead of stacking. One dialog lane serves pairing consent, takeover consent, the Clients Revoke confirmation and About. The pairing dialog names the phone and carries an editable deny reason, so Deny tells the phone why; Escape and the window close button count as the safe answer (Deny, or Cancel for a revoke). A takeover request raises the window without taking focus (`window_show` with `focus: false` for a connected window, `--no-focus` when the core starts one) and is announced by a toast only when no visible window reported `window_visible`. On Wayland the raise is best effort: the window shows itself without activation and the compositor decides whether it is raised. Full-text limitations are a banner on every page whose only action is the Restore/Grant button. Only Revoke asks for confirmation; Disconnect, Quit and closing the window do not — they are the kill switch and the way out.
 
-Tray (Windows, KDE, XFCE, Ubuntu GNOME with AppIndicator, wlroots bars): Open, Disconnect, Quit; the icon reflects an active Session; Open shows and focuses a connected window and starts the window process when it is not running. The tray and the toasts live in the core, so they survive a closed or crashed window. On GNOME without a tray, the window is the only surface; closing it keeps the Host running and `wandpad` reopens it through the local channel. A second launch of `wandpad` asks the running core to show the window; a login launch (`--minimized`) starts the core and tray only, with no window process.
+Tray (Windows, KDE, XFCE, Ubuntu GNOME with AppIndicator, wlroots bars): Open, Disconnect, Quit; the icon reflects an active Session; Open shows and focuses a connected window and starts the window process when it is not running. The tray and the toasts live in the core, so they survive a closed or crashed window. On GNOME without a tray, the window is the only surface; closing it keeps the Host running and a second `wandpad` or `wandpad pair` brings it back, while a takeover request starts one. A second launch of `wandpad` asks the running core to show the window; a login launch (`--minimized`) starts the core and tray only, with no window process.
 
 Notifications: Session started / reconnected / taken over while no window is visible, and a takeover request. CLI: `wandpad`, `wandpad status`, `wandpad disconnect`, `wandpad pair`, `wandpad setup`, `wandpad --version`. `status` prints `not running` and exits zero; `disconnect`/`pair` print the Host's own reply and exit zero, or print `not running` and exit non-zero when no Host is running (start Wandpad first). An idle `disconnect` prints `no active Session`, never a false success.
 
@@ -153,39 +154,41 @@ Notifications: Session started / reconnected / taken over while no window is vis
 | Platform | Artifact |
 | --- | --- |
 | Windows 10/11 | NSIS per-user installer in `%LOCALAPPDATA%\Programs\Wandpad` holding the core at the install root plus the self-contained WinUI 3 window in `window\` (**217.0 MB** installed payload, **54.3 MB** installer measured after #32; no prerequisites, no administrator rights, no network at install time), HKCU autostart, no code signing (SmartScreen warning), firewall via the standard Windows prompt |
-| Ubuntu/Debian | `.deb`; `wandpad setup` for group/udev; systemd `--user` unit |
-| Fedora | `.rpm`; same setup; COPR later if wanted |
-| Arch | AUR `wandpad-git` (VCS, publishable now) and a release `wandpad` template whose checksum is filled in after the tag |
-| Any Linux | `wandpad-$version-linux-x86_64.tar.gz` (binary, unit, desktop, icons, docs) and AppImage with `wandpad setup` for permissions; neither installs the unit automatically |
+| Ubuntu/Debian | `.deb` with `wandpad` + `wandpad-window`, GTK4 4.6+/libadwaita 1.1+ dependencies; `wandpad setup` for group/udev; systemd `--user` unit |
+| Fedora | `.rpm` with both binaries and the `gtk4`/`libadwaita` dependencies; same setup; COPR later if wanted |
+| Arch | AUR `wandpad-git` (VCS, publishable now) and a release `wandpad` template whose checksum is filled in after the tag; both depend on `gtk4` and `libadwaita` |
+| Any Linux | `wandpad-$version-linux-x86_64.tar.gz` (both binaries, unit, desktop, icons, docs, GTK4/libadwaita runtime requirement) with `wandpad setup` for permissions; the tarball does not install the unit automatically |
 | Android | Signed APK on GitHub Releases; F-Droid later; no Play Store, no Play Services |
 
-No auto-update: a version check and a link. No Flatpak/Snap (uinput). Support: Windows 10/11; Linux Wayland on GNOME, KDE and wlroots; X11; Ubuntu LTS, Fedora and Arch. Everything else best effort.
+No auto-update: a version check and a link. No AppImage, Flatpak or Snap (uinput); the tarball is the generic fallback and a bundled format can return separately. Support: Windows 10/11; Linux Wayland on GNOME, KDE and wlroots; X11; Ubuntu LTS, Fedora and Arch. Everything else best effort.
 
 ## 10. Repo, CI, release
 
 ```
-host/        Rust core: listener, Pairings, Sessions, input, text, local channel,
-             tray, CLI; the interim egui window is Linux-only
-windows/ui/  C# WinUI 3 Host window, UI-free library and xUnit view-model tests
-client/      Android Gradle project
-protocol/    fixtures (JSON): fixtures/ for the wire, ipc/ for the local channel
-packaging/   per-user NSIS installer (core + window payload); nfpm, AUR, AppImage
-docs/        spec, ADR, Windows/Linux notes, release notes
-GLOSSARY.md  LICENSE-MIT  README.md
+host/         Rust core: listener, Pairings, Sessions, input, text, local channel,
+              tray, CLI, and the launcher that starts the Host window
+linux/window/ GTK4/libadwaita Host window: a nested Cargo workspace with the
+              GTK-free wandpad-window-core library and the wandpad-window binary
+windows/ui/   C# WinUI 3 Host window, UI-free library and xUnit view-model tests
+client/       Android Gradle project
+protocol/     fixtures (JSON): fixtures/ for the wire, ipc/ for the local channel
+packaging/    per-user NSIS installer (core + window payload); nfpm, AUR, packaging scripts
+docs/         spec, ADR, Windows/Linux notes, release notes
+GLOSSARY.md   LICENSE-MIT  README.md
 ```
 
-`cargo build --release -p wandpad` builds a working core without the .NET SDK; the window is built and tested separately (`dotnet build`/`dotnet test` under `windows/ui/`) and published self-contained with `windows/ui/scripts/publish.ps1`. The installer puts the core at the install root and the publish in `window\`. The core resolves a flat `Wandpad.HostWindow.exe` beside itself first and then `window\Wandpad.HostWindow.exe`; the window resolves `wandpad.exe` beside itself and then one directory up. Both fall back to a named expected path so a failure is actionable.
+`cargo build --release -p wandpad` builds a working core without the .NET SDK or GTK. The Linux window is built separately in `linux/window` (`cargo build --release --locked`) and lands beside the core in `target/release/wandpad-window`; the root workspace excludes `linux/window`, so the core build never needs GTK. The Windows window is built and tested separately (`dotnet build`/`dotnet test` under `windows/ui/`) and published self-contained with `windows/ui/scripts/publish.ps1`. The Windows installer puts the core at the install root and the publish in `window\`; Linux packages and the tarball install both binaries in `/usr/bin`. The core resolves the Windows payload by the flat-then-`window\` rule and the Linux sibling `wandpad-window`; a window resolves the core beside itself and then one directory up. Both fall back to a named expected path so a failure is actionable.
 
-CI: `cargo fmt --check`, clippy `-D warnings`, tests on Linux and Windows with no UI toolkit; `dotnet build -warnaserror` plus ViewModel tests for `windows/ui` on every PR, with the real window, DPI and dialogs checked by hand; a Windows installer job builds the publish and gates the NSIS artifact; `./gradlew assembleDebug test lint` with JDK 21; protocol and local-channel fixtures validated on both sides. Release workflow builds Linux (glibc baseline) and Windows binaries, `dotnet publish` into the `window\` payload, `.deb`, `.rpm`, the Linux tarball, AppImage, NSIS and the APK; AUR recipes are built by users. Host and Client share one `vX.Y.Z` tag; wire protocol stays `proto: 1`.
+CI: `cargo fmt --check`, clippy `-D warnings`, tests on Linux and Windows with no UI toolkit; a `linux-window` job on Ubuntu 22.04 that builds, lints and tests `linux/window` against GTK 4.6/libadwaita 1.1 and runs a `--version` check plus an Xvfb `--self-test` that presents the real window; the existing Windows window and installer jobs are unchanged; `dotnet build -warnaserror` plus ViewModel tests for `windows/ui` on every PR, with the real window, DPI and dialogs checked by hand; a Windows installer job builds the publish and gates the NSIS artifact; `./gradlew assembleDebug test lint` with JDK 21; protocol and local-channel fixtures validated on both sides. Release workflow builds Linux (glibc baseline, both binaries, `.deb`, `.rpm`, tarball) and Windows binaries, `dotnet publish` into the `window\` payload, NSIS and the APK; AUR recipes are built by users. Host and Client share one `vX.Y.Z` tag; wire protocol stays `proto: 1`.
 
 ## 11. Milestones
 
 - **M0 — PoC.** Host CLI, no TLS/GUI: Windows SendInput + X11 XTest, WS JSON. Client with a hardcoded IP: Pad move/click/scroll. Measure latency and pointer feel.
-- **M1 — Product skeleton.** Protocol, TLS, QR pairing, Host egui window (status/pair/clients/settings), saved Hosts, auto-reconnect, keyboard keys + text (Windows/X11), media keys, foreground service, signed APK. Spike: RemoteDesktop consent and keysym typing on live GNOME and KDE, including restore-token behaviour.
-- **M2 — Linux Wayland.** uinput backends, `wandpad setup`, lock-screen test, portal keysym text on GNOME/KDE, wlroots clipboard text, xkbcommon fallback, tray, autostart, packaging (.deb/.rpm/AUR/AppImage/NSIS).
+- **M1 — Product skeleton.** Protocol, TLS, QR pairing, Host window (status/pair/clients/settings), saved Hosts, auto-reconnect, keyboard keys + text (Windows/X11), media keys, foreground service, signed APK. Spike: RemoteDesktop consent and keysym typing on live GNOME and KDE, including restore-token behaviour.
+- **M2 — Linux Wayland.** uinput backends, `wandpad setup`, lock-screen test, clipboard text on GNOME/KDE and wlroots, xkbcommon fallback, tray, autostart, packaging (.deb/.rpm/AUR/NSIS).
 - **M3 — Polish.** Full gesture set, inertia, palm rejection, sensitivity calibration, takeover, kill switch, notifications, RU/EN, error states, full test matrix.
 - **M4 — Optional.** libei/EIS backend (no udev), mDNS, UDP, clipboard Capability, precise volume.
-- **Host window.** WinUI 3 on C# over the IPC core (ADR-0006, ADR-0007): NavigationView/ContentDialog/InfoBar redesign, self-contained packaging, Windows 10 solid background and Windows 11 Mica, `.resw` strings; Linux keeps egui until the GTK4/libadwaita frontend.
+- **Host window.** WinUI 3 on C# for Windows (ADR-0006, ADR-0007) and GTK4/libadwaita in Rust for Linux (ADR-0008), both over the IPC core: native page and dialog controls per toolkit, self-contained Windows packaging, Windows 10 solid background and Windows 11 Mica, `.resw` strings, and a two-binary Linux package with the Adw 1.1 baseline and a deferred accent-colour story.
 
 ## 12. Test plan
 
@@ -196,10 +199,11 @@ Automated, run on every pull request:
 - IPC contract: every `protocol/ipc` fixture is parsed from both sides and the index covers every message kind.
 - Kotlin unit tests: gesture math, serialization against the same fixtures, pairing store.
 - Windows Host window: UI-free ViewModel and bridge tests over the same IPC fixtures, plus `dotnet build -warnaserror`; no XAML is instantiated.
-- Packaging: `packaging/windows/Test-Packaging.ps1` checks the NSIS rules and the self-contained publish, and 7-Zips the built installer to prove both executables and the .NET runtime are inside.
+- Linux Host window: GTK-free bridge, state, dialog-queue, placement and view-model tests over the same IPC fixtures, a real unix-socket transport test, and an Xvfb `--self-test` that presents the real window; widget look, HiDPI and compositor behaviour stay manual.
+- Packaging: `packaging/windows/Test-Packaging.ps1` checks the NSIS rules and the self-contained publish, and 7-Zips the built installer to prove both executables and the .NET runtime are inside; the Linux workflow checks both binaries, the GTK/libadwaita dependencies, the desktop entry and the four artifacts.
 - Security: wrong fingerprint, expired token, replayed auth, capability violation, kill switch.
 
-Manual, **pending** until someone records the observed result: the Windows checklist below and the desktop matrix that follows. No row here is covered by the automated suite, and no row is evidence until it has been run.
+Manual, **pending** until someone records the observed result: the Windows checklist below, the Linux Host window matrix in [manual-linux-window.md](manual-linux-window.md), and the desktop matrix that follows. No row here is covered by the automated suite, and no row is evidence until it has been run.
 
 ### Manual checklist: Windows Host window and installer
 
@@ -248,12 +252,13 @@ administrator. For each row, write down what you observed, not just "pass".
 
 **Existing desktop matrix (unchanged, still manual where stated)**
 
-- Manual matrix: Ubuntu GNOME Wayland, Fedora GNOME Wayland, KDE Plasma Wayland, Sway, X11; portal grant, deny and restore-after-reboot; lock screen; Wi-Fi power save; reconnect; two-Client takeover; mixed RU/EN/emoji text via portal, clipboard and the native X11/Windows paths.
+- The Host window's own rows — native look, light/dark, accent, HiDPI, copy actions, QR pairing, consent, takeover focus, Revoke, Start Host, close/reopen, Quit, settings, autostart, full text and icon grouping — are in [manual-linux-window.md](manual-linux-window.md).
+- Input and text matrix: Ubuntu GNOME Wayland, Fedora GNOME Wayland, KDE Plasma Wayland, Sway, X11; clipboard paste and restore; lock screen; Wi-Fi power save; reconnect; two-Client takeover; mixed RU/EN/emoji text via the Wayland clipboard and the native X11/Windows paths.
 - Latency: pointer-to-photon is out of reach; measure command-to-inject p50/p95 and end-to-end touch-to-visible-move by feel plus logs. Target p95 < 30 ms on Wi-Fi.
 
 ## 13. Known limitations (v1)
 
-- Wayland text: full Unicode on GNOME/KDE via the portal and on wlroots via the clipboard; fallback to the configured layout when the portal is denied or unavailable, and at the lock screen. KDE may re-prompt after a reboot; GNOME < 46 prompts every session. The wlroots clipboard is restored best effort and can race with a clipboard manager.
+- Wayland text: full Unicode via the clipboard on GNOME/KDE (`wl-clipboard`) and wlroots (data-control); fallback to the configured layout when the clipboard is unavailable or at the lock screen. The clipboard is restored best effort and can race with a clipboard manager; an application that ignores Shift+Insert cannot receive pasted text.
 - No input at the login greeter; lock screen yes.
 - Windows elevated windows require starting the Host as administrator.
 - No Flatpak/Snap; no mDNS; no UDP; no clipboard Capability; no multi-monitor absolute positioning; no gaming.
@@ -267,7 +272,8 @@ administrator. For each row, write down what you observed, not just "pass".
 - uinput behavior at the lock screen on current GNOME and KDE; verified in M2.
 - Windows firewall prompt UX on first listen.
 - xkbcommon mapping of AltGr levels and dead keys.
-- egui font coverage for Cyrillic; bundle a font if the default lacks it.
+- GTK font and icon fallback: the window uses the desktop's theme, so Cyrillic client names, notices and About text must render on a minimal font set, and Adw 1.1 has no system accent colour.
+- Wayland focus: a takeover prompt shows the window without activation, but the compositor may not raise it; the notification is the backstop.
 - Portal consent: KDE losing restore tokens across reboots (bug 480235), GNOME < 46 asking every session, dialog cancellation and re-grant flow.
 - Portal availability at the lock screen; D-Bus keysym rate for long strings.
 - wl-clipboard-rs behaviour across wlroots compositors and clipboard managers.

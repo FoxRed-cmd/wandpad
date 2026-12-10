@@ -1,3 +1,9 @@
+> **Superseded for GNOME/KDE by [ADR-0009](0009-wayland-text-via-clipboard.md).**
+> Mutter's `NotifyKeyboardKeysym` only finds keysyms present in the current XKB
+> layout, so the portal cannot type mixed-script text. The Host now pastes
+> through the regular clipboard; the portal remains only a fallback when
+> `wl-clipboard` is missing.
+
 # Wayland text: portal keysyms, wlroots clipboard, keycodes as fallback
 
 Typing mixed-script strings is a v1 requirement on GNOME and KDE. uinput only delivers keycodes, and GNOME implements neither `wlr-data-control` nor `ext-data-control`, so a background Host cannot use the clipboard there. For GNOME and KDE the Host opens a RemoteDesktop portal session with keyboard access (`ashpd`) and sends each character as a keysym: the codepoint itself for Latin-1, `0x01000000 | codepoint` otherwise, press then release. On wlroots it sets the clipboard through data-control and sends Ctrl+V, restoring the previous clipboard best effort; that clipboard route is a separate usable mechanism, not a portal **Grant**, and `text_full` is true while it is usable. uinput stays in charge of pointer motion, buttons, media and plain keycodes; the portal is only a text injector. If the portal is denied, unavailable, or blocked at the lock screen, the Host falls back to xkbcommon keycode + Shift mapping for the configured Host layout and shows a warning that mixed-script text is unavailable.

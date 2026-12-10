@@ -1,10 +1,12 @@
 name: Linux packages
 
 # Builds the Linux release artifacts on the oldest supported Ubuntu LTS
-# (glibc 2.35 baseline). On a v* tag the artifacts are attached to the GitHub
-# Release; on a pull request or manual run they are kept as workflow artifacts
-# for inspection. Windows (#18) and Android (#20) releases are separate until
-# the unified release workflow (#21).
+# (glibc 2.35, GTK 4.6, libadwaita 1.1 baseline). The packages ship both
+# binaries: `wandpad` (headless core) and `wandpad-window` (GTK4/libadwaita
+# window). On a v* tag the artifacts are attached to the GitHub Release; on a
+# pull request or manual run they are kept as workflow artifacts for
+# inspection. Windows (#18) and Android (#20) releases are separate until the
+# unified release workflow (#21).
 
 on:
   push:
@@ -16,6 +18,7 @@ on:
       - "docs/wayland.md"
       - "README.md"
       - "host/**"
+      - "linux/window/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
@@ -35,12 +38,10 @@ env:
   CARGO_TERM_COLOR: always
   NFPM_VERSION: "2.49.0"
   NFPM_SHA256: "2afaa5ffb5e3493402e31e7c67a5a1fb42133e3f66fc315ca0051934125561c7"
-  APPIMAGETOOL_VERSION: "1.9.1"
-  APPIMAGETOOL_SHA256: "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"
 
 jobs:
   linux:
-    name: .deb, .rpm, tarball and AppImage
+    name: .deb, .rpm and tarball
     runs-on: ubuntu-22.04
     timeout-minutes: 45
     steps:
@@ -50,28 +51,44 @@ jobs:
       - name: Install the pinned Rust toolchain
         run: rustup show
 
-      - name: Install build and package tools
+      - name: Install GTK, Adw, headless and package tools
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential pkg-config rpm desktop-file-utils \
-            libgtk-3-dev libdbus-1-dev libfontconfig1-dev libfreetype6-dev \
+            libgtk-4-dev libadwaita-1-dev xvfb dbus-x11 gettext \
+            libgl1-mesa-dri \
             libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
             libx11-dev libx11-xcb-dev libxcb1-dev libxcursor-dev \
             libxi-dev libxrender-dev libegl1-mesa-dev libgl1-mesa-dev
+          gtk_version=$(pkg-config --modversion gtk4)
+          adw_version=$(pkg-config --modversion libadwaita-1)
+          echo "GTK $gtk_version, libadwaita $adw_version"
+          case "$gtk_version" in
+            4.6*) ;;
+            *) echo "The GTK 4.6 baseline is required, got $gtk_version"; exit 1 ;;
+          esac
+          case "$adw_version" in
+            1.1*) ;;
+            *) echo "The libadwaita 1.1 baseline is required, got $adw_version"; exit 1 ;;
+          esac
           curl -fsSL -o "$RUNNER_TEMP/nfpm.tar.gz" \
             "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz"
           echo "${NFPM_SHA256}  $RUNNER_TEMP/nfpm.tar.gz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/nfpm.tar.gz" -C "$RUNNER_TEMP" nfpm
           sudo install -m 0755 "$RUNNER_TEMP/nfpm" /usr/local/bin/nfpm
-          curl -fsSL -o "$RUNNER_TEMP/appimagetool" \
-            "https://github.com/AppImage/appimagetool/releases/download/${APPIMAGETOOL_VERSION}/appimagetool-x86_64.AppImage"
-          echo "${APPIMAGETOOL_SHA256}  $RUNNER_TEMP/appimagetool" | sha256sum -c -
-          sudo install -m 0755 "$RUNNER_TEMP/appimagetool" /usr/local/bin/appimagetool
           nfpm --version | head -1
 
       - name: Check versions and AUR sources
         run: packaging/linux/check-versions.sh
+
+      - name: Format, lint, test and build the window
+        working-directory: linux/window
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --workspace --locked
+          cargo build --release --locked
 
       - name: Build the Host
         run: cargo build --release --locked
@@ -91,10 +108,13 @@ jobs:
 
       - name: Validate the desktop entry and the unit
         run: |
-          desktop-file-validate packaging/linux/wandpad.desktop
-          grep -qx 'StartupWMClass=wandpad' packaging/linux/wandpad.desktop
+          test ! -e packaging/linux/wandpad.desktop
+          desktop-file-validate packaging/linux/dev.wandpad.Host.desktop
+          grep -qx 'StartupWMClass=dev.wandpad.Host' packaging/linux/dev.wandpad.Host.desktop
+          grep -qx 'Exec=wandpad' packaging/linux/dev.wandpad.Host.desktop
+          grep -qx 'Icon=wandpad' packaging/linux/dev.wandpad.Host.desktop
           # Validate the exact shipped ExecStart path by installing the freshly
-          # built binary where the package puts it on the disposable runner.
+          # built core where the package puts it on the disposable runner.
           sudo install -Dm0755 target/release/wandpad /usr/bin/wandpad
           SYSTEMD_UNIT_PATH="$PWD/packaging/linux:/usr/lib/systemd/user" \
             systemd-analyze --user verify packaging/linux/wandpad.service
@@ -102,6 +122,16 @@ jobs:
           grep -qx 'WantedBy=graphical-session.target' packaging/linux/wandpad.service
           # Leave the path free for the real package install in the smoke test.
           sudo rm -f /usr/bin/wandpad
+
+      - name: Run the headless window smoke
+        run: |
+          env -u DISPLAY -u WAYLAND_DISPLAY target/release/wandpad-window --version
+          timeout 30 xvfb-run -a dbus-run-session -- \
+            env GDK_BACKEND=x11 GSETTINGS_BACKEND=memory NO_AT_BRIDGE=1 \
+                LIBGL_ALWAYS_SOFTWARE=1 \
+            target/release/wandpad-window --self-test 2> smoke.log
+          cat smoke.log
+          ! grep -Eq 'Adw-ERROR|Gtk-CRITICAL' smoke.log
 
       - name: Build .deb and .rpm
         run: |
@@ -112,29 +142,55 @@ jobs:
           dpkg-deb --contents dist/*.deb
           rpm -qip dist/*.rpm
           rpm -qlp dist/*.rpm
-          dpkg-deb -f dist/*.deb Recommends | grep -q 'xdg-desktop-portal'
-          # The packages must not ship the setup-owned udev rule.
-          if dpkg-deb --contents dist/*.deb | grep -q '60-wandpad-uinput'; then
-            echo "the .deb must not ship the udev rule" >&2
-            exit 1
-          fi
-          if rpm -qlp dist/*.rpm | grep -q '60-wandpad-uinput'; then
-            echo "the .rpm must not ship the udev rule" >&2
-            exit 1
-          fi
-
-      - name: Build the AppImage
-        run: |
-          # appimagetool is distributed as an AppImage; the build runner has no
-          # FUSE, and the copy on PATH has no .AppImage suffix to detect.
-          APPIMAGE_EXTRACT_AND_RUN=1 \
-          APPIMAGETOOL=/usr/local/bin/appimagetool \
-          VERSION="$VERSION" ARCH=x86_64 \
-          OUTPUT="dist/Wandpad-$VERSION-x86_64.AppImage" \
-          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" \
-            packaging/linux/build-appimage.sh
-          chmod +x "dist/Wandpad-$VERSION-x86_64.AppImage"
-          APPIMAGE_EXTRACT_AND_RUN=1 "dist/Wandpad-$VERSION-x86_64.AppImage" --version
+          for package in dist/*.deb; do
+            dpkg-deb --contents "$package" > "$RUNNER_TEMP/deb-contents.txt"
+            dpkg-deb -f "$package" Depends > "$RUNNER_TEMP/deb-depends.txt"
+            grep -q 'usr/bin/wandpad$' "$RUNNER_TEMP/deb-contents.txt" ||
+              { echo "$package is missing wandpad" >&2; exit 1; }
+            grep -q 'usr/bin/wandpad-window$' "$RUNNER_TEMP/deb-contents.txt" ||
+              { echo "$package is missing wandpad-window" >&2; exit 1; }
+            grep -q 'usr/share/applications/dev.wandpad.Host.desktop$' \
+              "$RUNNER_TEMP/deb-contents.txt" ||
+              { echo "$package is missing the desktop entry" >&2; exit 1; }
+            if grep -q 'usr/share/applications/wandpad.desktop' "$RUNNER_TEMP/deb-contents.txt"; then
+              echo "$package must not ship the old wandpad.desktop" >&2
+              exit 1
+            fi
+            if grep -q '60-wandpad-uinput' "$RUNNER_TEMP/deb-contents.txt"; then
+              echo "the .deb must not ship the udev rule" >&2
+              exit 1
+            fi
+            grep -q 'libgtk-4-1 (>= 4.6)' "$RUNNER_TEMP/deb-depends.txt" ||
+              { echo "$package must depend on GTK4" >&2; exit 1; }
+            grep -q 'libadwaita-1-0 (>= 1.1)' "$RUNNER_TEMP/deb-depends.txt" ||
+              { echo "$package must depend on libadwaita" >&2; exit 1; }
+            grep -q 'wl-clipboard' "$RUNNER_TEMP/deb-depends.txt" ||
+              { echo "$package must depend on wl-clipboard" >&2; exit 1; }
+            dpkg-deb -f "$package" Recommends | grep -q 'xdg-desktop-portal'
+          done
+          for package in dist/*.rpm; do
+            rpm -qlp "$package" | grep -qx '/usr/bin/wandpad' ||
+              { echo "$package is missing wandpad" >&2; exit 1; }
+            rpm -qlp "$package" | grep -qx '/usr/bin/wandpad-window' ||
+              { echo "$package is missing wandpad-window" >&2; exit 1; }
+            rpm -qlp "$package" |
+              grep -qx '/usr/share/applications/dev.wandpad.Host.desktop' ||
+              { echo "$package is missing the desktop entry" >&2; exit 1; }
+            if rpm -qlp "$package" | grep -q '/usr/share/applications/wandpad.desktop'; then
+              echo "$package must not ship the old wandpad.desktop" >&2
+              exit 1
+            fi
+            if rpm -qlp "$package" | grep -q '60-wandpad-uinput'; then
+              echo "the .rpm must not ship the udev rule" >&2
+              exit 1
+            fi
+            rpm -qpR "$package" | grep -Eq '^gtk4 >= 4\.6' ||
+              { echo "$package must depend on gtk4" >&2; exit 1; }
+            rpm -qpR "$package" | grep -Eq '^wl-clipboard' ||
+              { echo "$package must depend on wl-clipboard" >&2; exit 1; }
+            rpm -qpR "$package" | grep -Eq '^libadwaita >= 1\.1' ||
+              { echo "$package must depend on libadwaita" >&2; exit 1; }
+          done
 
       - name: Build the tarball
         run: |
@@ -148,10 +204,11 @@ jobs:
             "$stage/usr/share/doc/wandpad" \
             "$stage/usr/share/licenses/wandpad"
           install -m 0755 target/release/wandpad "$stage/usr/bin/wandpad"
+          install -m 0755 target/release/wandpad-window "$stage/usr/bin/wandpad-window"
           install -m 0644 packaging/linux/wandpad.service \
             "$stage/usr/lib/systemd/user/wandpad.service"
-          install -m 0644 packaging/linux/wandpad.desktop \
-            "$stage/usr/share/applications/wandpad.desktop"
+          install -m 0644 packaging/linux/dev.wandpad.Host.desktop \
+            "$stage/usr/share/applications/dev.wandpad.Host.desktop"
           install -m 0644 packaging/linux/wandpad.svg \
             "$stage/usr/share/icons/hicolor/scalable/apps/wandpad.svg"
           install -m 0644 packaging/linux/wandpad-256.png \
@@ -159,41 +216,114 @@ jobs:
           install -m 0644 README.md docs/linux.md docs/wayland.md LICENSE-MIT \
             "$stage/usr/share/doc/wandpad/"
           install -m 0644 LICENSE-MIT "$stage/usr/share/licenses/wandpad/LICENSE"
+          grep -q 'GTK4' "$stage/usr/share/doc/wandpad/linux.md"
           tar --sort=name --owner=0 --group=0 --numeric-owner \
             --mtime="@$(git log -1 --format=%ct)" \
             -C dist -czf "dist/wandpad-$VERSION-linux-x86_64.tar.gz" \
             "wandpad-$VERSION-linux-x86_64"
           tar -tzf "dist/wandpad-$VERSION-linux-x86_64.tar.gz" | grep -qx \
             "wandpad-$VERSION-linux-x86_64/usr/bin/wandpad"
+          tar -tzf "dist/wandpad-$VERSION-linux-x86_64.tar.gz" | grep -qx \
+            "wandpad-$VERSION-linux-x86_64/usr/bin/wandpad-window"
+          tar -tzf "dist/wandpad-$VERSION-linux-x86_64.tar.gz" | grep -qx \
+            "wandpad-$VERSION-linux-x86_64/usr/share/applications/dev.wandpad.Host.desktop"
+          tar -tzf "dist/wandpad-$VERSION-linux-x86_64.tar.gz" | grep -qx \
+            "wandpad-$VERSION-linux-x86_64/usr/lib/systemd/user/wandpad.service"
+          if tar -tzf "dist/wandpad-$VERSION-linux-x86_64.tar.gz" |
+              grep -q 'usr/share/applications/wandpad.desktop'; then
+            echo "the tarball must not contain the old wandpad.desktop" >&2
+            exit 1
+          fi
+          # The artifact set is exactly the packages, the tarball and the
+          # checksums; there is no single-file bundle in this release.
+          test -z "$(find dist -maxdepth 1 -type f \
+            ! -name '*.deb' ! -name '*.rpm' ! -name '*.tar.gz' ! -name SHA256SUMS)"
 
       - name: Smoke-test the .deb on Ubuntu
         run: |
           sudo apt-get install -y "./$(ls dist/*.deb | head -1)"
           test -x /usr/bin/wandpad
+          test -x /usr/bin/wandpad-window
           wandpad --version
+          wandpad-window --version
           test -f /usr/lib/systemd/user/wandpad.service
-          test -f /usr/share/applications/wandpad.desktop
-          desktop-file-validate /usr/share/applications/wandpad.desktop
+          test -f /usr/share/applications/dev.wandpad.Host.desktop
+          test ! -e /usr/share/applications/wandpad.desktop
+          desktop-file-validate /usr/share/applications/dev.wandpad.Host.desktop
           SYSTEMD_UNIT_PATH=/usr/lib/systemd/user \
             systemd-analyze --user verify /usr/lib/systemd/user/wandpad.service
           test ! -e /etc/udev/rules.d/60-wandpad-uinput.rules
+          sudo apt-get remove -y wandpad
+          test ! -e /usr/bin/wandpad
+          test ! -e /usr/bin/wandpad-window
+          test ! -e /usr/share/applications/dev.wandpad.Host.desktop
+          test ! -e /usr/lib/systemd/user/wandpad.service
+
+          # Upgrade from the previous package layout: an old package that
+          # installs only `wandpad` and the old wandpad.desktop.
+          old="$RUNNER_TEMP/wandpad-old"
+          mkdir -p "$old/root/usr/share/applications"
+          printf '%s\n' \
+            '[Desktop Entry]' \
+            'Type=Application' \
+            'Name=Wandpad' \
+            'Exec=wandpad' \
+            > "$old/root/usr/share/applications/wandpad.desktop"
+          cat > "$old/nfpm.yaml" <<EOF
+          name: wandpad
+          arch: amd64
+          platform: linux
+          version: 0.0.9
+          section: utils
+          priority: optional
+          maintainer: Kirill Blinov <blinovk955@gmail.com>
+          description: Synthetic old-format package for the upgrade smoke.
+          contents:
+            - src: $PWD/target/release/wandpad
+              dst: /usr/bin/wandpad
+            - src: $old/root/usr/share/applications/wandpad.desktop
+              dst: /usr/share/applications/wandpad.desktop
+          EOF
+          nfpm package --config "$old/nfpm.yaml" --packager deb --target "$old"
+          old_deb=$(ls "$old"/wandpad_0.0.9*.deb | head -1)
+          sudo apt-get install -y "$old_deb"
+          test -x /usr/bin/wandpad
+          test -f /usr/share/applications/wandpad.desktop
+          test ! -e /usr/bin/wandpad-window
+
+          sudo apt-get install -y "./$(ls dist/*.deb | head -1)"
+          test -x /usr/bin/wandpad
+          test -x /usr/bin/wandpad-window
+          test ! -e /usr/share/applications/wandpad.desktop
+          test -f /usr/share/applications/dev.wandpad.Host.desktop
+          sudo apt-get remove -y wandpad
+          test ! -e /usr/bin/wandpad
+          test ! -e /usr/bin/wandpad-window
+          test ! -e /usr/share/applications/dev.wandpad.Host.desktop
 
       - name: Smoke-test the .rpm on Fedora
         run: |
           sudo docker run --rm -v "$PWD/dist:/dist:ro" fedora:latest sh -ec '
             dnf install -y --nogpgcheck /dist/*.rpm
             wandpad --version
+            wandpad-window --version
             test -x /usr/bin/wandpad
+            test -x /usr/bin/wandpad-window
             test -f /usr/lib/systemd/user/wandpad.service
-            test -f /usr/share/applications/wandpad.desktop
+            test -f /usr/share/applications/dev.wandpad.Host.desktop
             test -f /usr/share/icons/hicolor/scalable/apps/wandpad.svg
+            test ! -e /usr/share/applications/wandpad.desktop
             test ! -e /etc/udev/rules.d/60-wandpad-uinput.rules
+            dnf remove -y wandpad
+            test ! -e /usr/bin/wandpad
+            test ! -e /usr/bin/wandpad-window
+            test ! -e /usr/share/applications/dev.wandpad.Host.desktop
           '
 
       - name: Write checksums
         run: |
           cd dist
-          sha256sum *.deb *.rpm *.tar.gz *.AppImage > SHA256SUMS
+          sha256sum *.deb *.rpm *.tar.gz > SHA256SUMS
           cat SHA256SUMS
 
       - name: Upload the workflow artifacts
@@ -204,7 +334,6 @@ jobs:
             dist/*.deb
             dist/*.rpm
             dist/*.tar.gz
-            dist/*.AppImage
             dist/SHA256SUMS
           if-no-files-found: error
 
@@ -235,5 +364,5 @@ jobs:
               --generate-notes
           fi
           gh release upload "$GITHUB_REF_NAME" \
-            dist/*.deb dist/*.rpm dist/*.tar.gz dist/*.AppImage dist/SHA256SUMS \
+            dist/*.deb dist/*.rpm dist/*.tar.gz dist/SHA256SUMS \
             --clobber

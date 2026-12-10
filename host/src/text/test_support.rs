@@ -25,6 +25,12 @@ impl TempDir {
         Self(path)
     }
 
+    /// The directory itself.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+
     /// The token store inside this directory.
     pub(crate) fn store(&self) -> TokenStore {
         TokenStore::at(self.0.join(TOKEN_FILE_NAME))

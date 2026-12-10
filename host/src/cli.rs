@@ -21,9 +21,9 @@ use crate::single_instance::{
 };
 use crate::status::StatusHandle;
 use crate::text::{TextController, TokenStore};
-#[cfg(target_os = "linux")]
-use crate::ui;
-use crate::window::{ProcessLauncher, WindowManager};
+#[cfg(any(windows, target_os = "linux"))]
+use crate::window::ProcessLauncher;
+use crate::window::WindowManager;
 
 /// Wireless pad, keyboard and media remote for a computer.
 #[derive(Debug, Parser)]
@@ -208,11 +208,10 @@ fn host(
     };
     let status = StatusHandle::new(port);
     let hidden = start_hidden(&config, minimized);
-    // Linux has the in-process egui window, so its startup visibility is the
-    // truth until the first UI pass. Every other platform runs the core
-    // headless: there is no window to count as visible, and the notifier must
-    // keep reaching the user.
-    status.set_window_visible(cfg!(target_os = "linux") && !hidden);
+    // The window process owns the visible flag: the core learns it from the
+    // window's `window_visible` report and from the last lease ending, never
+    // from the launch arguments. Until a window reports, the notifier must
+    // assume the user is not looking.
     // The core owns both the settings file and the real autostart entry from
     // here on. The window only sends field-level `set` commands.
     let config_handle = ConfigHandle::new(
@@ -306,8 +305,9 @@ fn host(
     );
     // Only a normal user launch shows the window. `--minimized` (the login
     // autostart) and the start-minimized setting leave the core and tray with
-    // no window process at all.
-    #[cfg(not(target_os = "linux"))]
+    // no window process at all. The window is a separate process on every
+    // platform (ADR-0006); a missing window executable is a warning and the
+    // core, tray, CLI and Session keep working.
     if crate::window::opens_window_on_launch(hidden) {
         window.request_show(true);
     }
@@ -321,33 +321,11 @@ fn host(
         eprintln!("wandpad: {warning}. Using defaults where needed.");
     }
 
-    #[cfg(target_os = "linux")]
-    let window = ui::run(ui::Startup {
-        config,
-        config_path: config_dir.join("config.toml"),
-        config_warning: warning,
-        status,
-        disconnects,
-        control,
-        pairing,
-        arbiter,
-        capabilities: backend_capabilities,
-        port_override,
-        text,
-        start_visible: !hidden,
-    });
-
-    #[cfg(not(target_os = "linux"))]
-    let window: std::io::Result<()> = {
-        // There is no in-process window on this platform: the Host window is a
-        // separate WinUI process. The core, tray, listener, notifier and
-        // channel stay alive until the tray or the window's Quit asks to stop.
-        // A condition variable means this is a real sleep, not a poll. The
-        // startup handles that the Linux `ui::run` moves are already owned by
-        // `server`, `ipc`, `tray` and `handles`, so nothing needs a dummy drop.
-        control.wait_for_quit();
-        Ok(())
-    };
+    // There is no in-process window on any platform: the Host window is a
+    // separate process. The core, tray, listener, notifier and channel stay
+    // alive until the tray or the window's Quit asks to stop. A condition
+    // variable means this is a real sleep, not a poll.
+    control.wait_for_quit();
 
     let _ = shutdown.send(());
     // Quit is the settle point for any drag still in the debounce window.
@@ -356,13 +334,7 @@ fn host(
     drop(ipc);
     config_handle.shutdown();
 
-    match window {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("wandpad: could not open the window: {error}");
-            ExitCode::FAILURE
-        }
-    }
+    ExitCode::SUCCESS
 }
 
 /// How this run realizes full-Unicode `text`.
@@ -372,7 +344,7 @@ enum TextPath {
     Native,
     /// The Wayland portal worker types it and publishes the grant state.
     Portal,
-    /// The wlroots clipboard injector types it and publishes `text_full`.
+    /// The clipboard injector types it and publishes `text_full`.
     Clipboard,
     /// No backend can type arbitrary Unicode right now.
     Unavailable,
@@ -385,9 +357,9 @@ enum TextPath {
 /// reject the `text` Command with `capability_denied`, so it must advertise
 /// `text_full: false` instead.
 ///
-/// The Wayland uinput backend uses the clipboard only on a wlroots-like
-/// desktop with data-control; every other Wayland desktop keeps the existing
-/// portal route unchanged.
+/// The Wayland uinput backend uses the clipboard on wlroots with data-control
+/// and on GNOME/KDE when `wl-clipboard` is installed; otherwise it keeps the
+/// portal route.
 fn text_path(
     kind: BackendKind,
     capabilities: Capabilities,
@@ -430,7 +402,7 @@ fn text_controller(
         TextPath::Clipboard => (
             TextController::without_portal(
                 status,
-                "the wlroots clipboard text path is only available on Linux",
+                "the Wayland clipboard text path is only available on Linux",
             ),
             None,
         ),
@@ -443,7 +415,7 @@ fn text_controller(
         TextPath::Unavailable => {
             let reason = match kind {
                 BackendKind::Uinput => {
-                    "the wlroots compositor has no data-control protocol; \
+                    "the compositor has no usable clipboard protocol; \
                      only layout keycodes are available"
                 }
                 BackendKind::Fake => "the fake backend records Commands instead of typing",
@@ -508,12 +480,14 @@ fn start_ipc(handles: &HostHandles) -> std::io::Result<IpcServer> {
 
 /// The window manager for this platform.
 ///
-/// On Windows the core starts the sibling WinUI executable; Linux keeps its
-/// in-process egui window, woken through [`Control`], so no process is
-/// launched. A missing window executable is a warning, not a core failure: the
-/// tray, the CLI and the phone Session keep working.
+/// Windows starts the sibling WinUI executable and Linux the sibling GTK
+/// window (ADR-0008); both go through the same [`WindowManager`] and
+/// [`ProcessLauncher`]. A window executable that cannot be located prints a
+/// warning and falls back to the headless manager: a missing window binary is
+/// not a core failure, so the tray, the CLI and the phone Session keep working.
+/// Other platforms have no Host window yet and stay headless.
 fn window_manager(status: StatusHandle, control: Arc<Control>) -> WindowManager {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         match ProcessLauncher::for_current_core() {
             Ok(launcher) => WindowManager::new(status, control, Some(Arc::new(launcher))),
@@ -523,9 +497,8 @@ fn window_manager(status: StatusHandle, control: Arc<Control>) -> WindowManager 
             }
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
-        let _ = ProcessLauncher::for_current_core;
         WindowManager::headless(status, control)
     }
 }
@@ -788,7 +761,7 @@ mod tests {
                 ClipboardRoute::LayoutOnly
             ),
             TextPath::Unavailable,
-            "a wlroots compositor without data-control must fall back, not claim the portal"
+            "a compositor without a usable clipboard must fall back, not claim the portal"
         );
         assert_eq!(
             text_path(BackendKind::Fake, Capabilities::ALL, ClipboardRoute::Portal),

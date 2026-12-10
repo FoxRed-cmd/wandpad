@@ -44,11 +44,11 @@ import dev.wandpad.client.R
  * down/up pulses: injected key-downs do not auto-repeat on Windows, and on X11
  * a held XTest key could repeat on its own and double every tick.
  *
- * The panel never scrolls. Portrait stacks the text composer, modifiers and
- * every key row, and the key rows share the remaining height. Landscape has
- * too little height for that stack, so it splits into two columns: the text
- * composer, locale, modifiers and the secondary keys on the left, and the
- * letter block with Space on the right.
+ * The panel never scrolls. Portrait stacks the text composer, modifiers,
+ * function/navigation keys and then the letter block, and the key rows share
+ * the remaining height. Landscape has too little height for that stack, so it
+ * splits into two columns: the text composer, locale, modifiers and the
+ * secondary keys on the left, and the letter block with Space on the right.
  */
 @Composable
 fun KeyboardPanel(
@@ -97,12 +97,16 @@ private fun PortraitKeyboard(
                 .fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            LetterRows(locale, controller)
-            KeyRow(KeyboardLayouts.navigationRow(), controller, Modifier.weight(1f))
-            KeyRow(KeyboardLayouts.arrowRow(), controller, Modifier.weight(1f))
+            // Function and navigation keys stay at the top, closest to the
+            // status bar, and the letter block sits at the bottom where the
+            // thumbs already are. Typing words is the common case, so the
+            // keys that are used all the time must be the easiest to reach.
             for (row in KeyboardLayouts.functionRows()) {
                 KeyRow(row, controller, Modifier.weight(1f))
             }
+            KeyRow(KeyboardLayouts.navigationRow(), controller, Modifier.weight(1f))
+            KeyRow(KeyboardLayouts.arrowRow(), controller, Modifier.weight(1f))
+            LetterRows(locale, controller)
         }
     }
 }

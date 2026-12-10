@@ -1,0 +1,10 @@
+{
+  "description": "The local-channel name shared by the Host core and the Linux Host window. This is data, not a protocol message.",
+  "prefix": "wandpad-host-v1",
+  "overrideEnvironment": "WANDPAD_INSTANCE_NAME",
+  "identityRules": {
+    "unix": "effective uid in decimal (geteuid)",
+    "windows": "USERNAME lowercased with non-alphanumeric characters replaced by '_'; empty becomes 'unknown'"
+  },
+  "format": "{prefix}-{identity}"
+}

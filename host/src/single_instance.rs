@@ -143,10 +143,10 @@ impl Control {
 
     /// Block until a quit request arrives, then consume it.
     ///
-    /// Used by a headless core (Windows today) where no window event loop
-    /// consumes [`Control::take_quit_request`]. The condition variable means
-    /// this is a real sleep, not a poll. A request that arrives before this
-    /// call is not lost.
+    /// Used by the core, which has no window event loop of its own: the Host
+    /// window is a separate process on every platform. The condition variable
+    /// means this is a real sleep, not a poll. A request that arrives before
+    /// this call is not lost.
     pub fn wait_for_quit(&self) {
         let mut guard = self.quit_wait_lock.lock().expect("control quit lock");
         while !self.quit_requested.load(Ordering::SeqCst) {
@@ -557,6 +557,32 @@ mod tests {
             name.ends_with(&user_identity()),
             "Unix names end with the uid: {name}"
         );
+    }
+
+    #[test]
+    fn the_socket_name_matches_the_shared_channel_contract() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../protocol/ipc/channel.json");
+        let text = std::fs::read_to_string(path).expect("read the shared channel contract");
+        let contract: serde_json::Value =
+            serde_json::from_str(&text).expect("parse the shared channel contract");
+
+        assert_eq!(
+            SOCKET_PREFIX,
+            contract["prefix"].as_str().expect("a prefix")
+        );
+        assert_eq!(
+            TEST_SOCKET_NAME_ENV,
+            contract["overrideEnvironment"]
+                .as_str()
+                .expect("an override variable")
+        );
+
+        let expected = contract["format"]
+            .as_str()
+            .expect("a format")
+            .replace("{prefix}", SOCKET_PREFIX)
+            .replace("{identity}", &user_identity());
+        assert_eq!(socket_name(), expected);
     }
 
     #[test]

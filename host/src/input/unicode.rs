@@ -362,13 +362,13 @@ mod tests {
     }
 
     #[test]
-    fn x11_uses_plain_latin1_and_unicode_keysyms() {
+    fn x11_uses_plain_latin1_and_layout_keysyms() {
         assert_eq!(
             x11_events("AéЖ"),
             vec![
                 X11TextEvent::Keysym(0x41),
                 X11TextEvent::Keysym(0xe9),
-                X11TextEvent::Keysym(0x0100_0416),
+                X11TextEvent::Keysym(0x06f6),
             ]
         );
     }

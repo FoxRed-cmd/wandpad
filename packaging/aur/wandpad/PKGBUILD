@@ -16,13 +16,15 @@
 # recorded before the binary is deleted.
 
 pkgname=wandpad
-pkgver=0.1.0
+pkgver=0.1.1
 pkgrel=1
 pkgdesc="Wireless pad, keyboard and media remote Host for Android phones"
 arch=('x86_64' 'aarch64')
 url="https://github.com/FoxRed-cmd/wandpad"
 license=('MIT')
 depends=(
+  'gtk4'
+  'libadwaita'
   'libxkbcommon'
   'libxkbcommon-x11'
   'wayland'
@@ -32,10 +34,11 @@ depends=(
   'libxi'
   'libxrender'
   'libglvnd'
+  'wl-clipboard'
 )
 makedepends=('cargo')
 optdepends=(
-  'xdg-desktop-portal: full Unicode text on GNOME and KDE Wayland'
+  'xdg-desktop-portal: fallback text path when wl-clipboard is unavailable'
   'xdg-desktop-portal-gnome: RemoteDesktop portal backend on GNOME'
   'xdg-desktop-portal-kde: RemoteDesktop portal backend on KDE Plasma'
 )
@@ -49,20 +52,25 @@ build() {
   cd "$pkgname-$pkgver"
   export CARGO_TARGET_DIR="$srcdir/target"
   cargo build --release --locked
+  ( cd linux/window && cargo build --release --locked )
 }
 
 check() {
   "$srcdir/target/release/wandpad" --version | grep -Fqx "wandpad $pkgver"
+  "$srcdir/target/release/wandpad-window" --version \
+    | grep -Fqx "wandpad-window $pkgver"
 }
 
 package() {
   cd "$pkgname-$pkgver"
 
   install -Dm755 "$srcdir/target/release/wandpad" "$pkgdir/usr/bin/wandpad"
+  install -Dm755 "$srcdir/target/release/wandpad-window" \
+    "$pkgdir/usr/bin/wandpad-window"
   install -Dm644 packaging/linux/wandpad.service \
     "$pkgdir/usr/lib/systemd/user/wandpad.service"
-  install -Dm644 packaging/linux/wandpad.desktop \
-    "$pkgdir/usr/share/applications/wandpad.desktop"
+  install -Dm644 packaging/linux/dev.wandpad.Host.desktop \
+    "$pkgdir/usr/share/applications/dev.wandpad.Host.desktop"
   install -Dm644 packaging/linux/wandpad.svg \
     "$pkgdir/usr/share/icons/hicolor/scalable/apps/wandpad.svg"
   install -Dm644 packaging/linux/wandpad-256.png \
