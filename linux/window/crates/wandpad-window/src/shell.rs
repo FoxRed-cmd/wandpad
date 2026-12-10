@@ -42,6 +42,8 @@ use crate::status_page::StatusPage;
 
 /// The application id shared with the desktop entry and the X11 WM class.
 pub const APPLICATION_ID: &str = "dev.wandpad.Host";
+/// The hicolor icon name installed by both packages and named by the desktop entry.
+pub const ICON_NAME: &str = "wandpad";
 
 /// How often the main loop drains the background thread's event receiver.
 const EVENT_POLL: Duration = Duration::from_millis(50);
@@ -201,21 +203,16 @@ pub fn build(app: &adw::Application, args: &WindowArgs) {
 
     let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
     content.append(&header);
-    let full_text_widget = full_text_banner.widget();
-    full_text_widget.set_margin_top(8);
-    full_text_widget.set_margin_start(12);
-    full_text_widget.set_margin_end(12);
-    content.append(full_text_widget);
-    let config_widget = config_banner.widget();
-    config_widget.set_margin_top(8);
-    config_widget.set_margin_start(12);
-    config_widget.set_margin_end(12);
-    content.append(config_widget);
-    let takeover_widget = takeover_banner.widget();
-    takeover_widget.set_margin_top(8);
-    takeover_widget.set_margin_start(12);
-    takeover_widget.set_margin_end(12);
-    content.append(takeover_widget);
+    for widget in [
+        full_text_banner.widget(),
+        config_banner.widget(),
+        takeover_banner.widget(),
+    ] {
+        widget.set_margin_top(12);
+        widget.set_margin_start(16);
+        widget.set_margin_end(16);
+        content.append(widget);
+    }
     content.append(&stack);
     content.append(&view_switcher_bar);
 
@@ -764,6 +761,7 @@ impl Shell {
         dialog.set_version(Some(env!("CARGO_PKG_VERSION")));
         dialog.set_comments(Some(&comments));
         dialog.set_license_type(gtk::License::MitX11);
+        dialog.set_logo_icon_name(Some(ICON_NAME));
         dialog.set_modal(true);
         dialog.set_transient_for(Some(&self.window));
 

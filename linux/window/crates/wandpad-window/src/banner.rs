@@ -21,11 +21,11 @@ impl Banner {
     /// Build a banner. When `on_action` is `None` the banner never shows an
     /// action, which is the shape a configuration warning needs.
     pub fn new(icon_name: &str, on_action: Option<Box<dyn Fn() + 'static>>) -> Self {
-        let content = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-        content.set_margin_top(10);
-        content.set_margin_bottom(10);
-        content.set_margin_start(14);
-        content.set_margin_end(14);
+        let content = gtk::Box::new(gtk::Orientation::Horizontal, 16);
+        content.set_margin_top(12);
+        content.set_margin_bottom(12);
+        content.set_margin_start(16);
+        content.set_margin_end(16);
         content.add_css_class("card");
 
         let icon = gtk::Image::from_icon_name(icon_name);

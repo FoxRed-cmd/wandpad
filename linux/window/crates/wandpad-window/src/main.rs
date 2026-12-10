@@ -37,6 +37,11 @@ fn main() {
         .build();
 
     app.connect_activate(move |app| {
+        // The package installs the icon under the same name the desktop entry
+        // uses. This is the X11 fallback window icon; the About dialog sets its
+        // logo to the same name in `shell::show_about`.
+        gtk::Window::set_default_icon_name(shell::ICON_NAME);
+
         if let Some(window) = app.active_window() {
             // A second launch and the tray's Open raise the existing window.
             // Focus is best effort: Wayland compositors decide whether a

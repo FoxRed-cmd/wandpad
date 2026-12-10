@@ -46,7 +46,7 @@ impl PairPage {
     /// Build the page. `start_code` creates or replaces the offer; `cancel_code`
     /// ends it. Both are wired to the core by the shell.
     pub fn new(start_code: impl Fn() + 'static, cancel_code: impl Fn() + 'static) -> Self {
-        let content = gtk::Box::new(gtk::Orientation::Vertical, 18);
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 20);
         content.set_margin_top(24);
         content.set_margin_bottom(32);
         content.set_margin_start(24);
@@ -76,11 +76,8 @@ impl PairPage {
         // manual address behind the QR.
         let offer_card = gtk::Box::new(gtk::Orientation::Vertical, 0);
         offer_card.add_css_class("card");
-        let offer_box = gtk::Box::new(gtk::Orientation::Vertical, 16);
-        offer_box.set_margin_top(20);
-        offer_box.set_margin_bottom(20);
-        offer_box.set_margin_start(20);
-        offer_box.set_margin_end(20);
+        let offer_box = gtk::Box::new(gtk::Orientation::Vertical, 18);
+        card_inset(&offer_box);
 
         let instruction_label = gtk::Label::new(Some(&tr(
             "Scan this QR code with the Wandpad Client. The code is one-time and expires shortly.",
@@ -126,7 +123,7 @@ impl PairPage {
         let (manual_offer_row, manual_offer_value, copy_offer_button) = manual_row(&tr("Address"));
         offer_box.append(&manual_offer_row);
 
-        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 12);
         let new_code_button = gtk::Button::with_label(&tr("New code"));
         new_code_button.add_css_class("suggested-action");
         let cancel_button = gtk::Button::with_label(&tr("Cancel"));
@@ -139,11 +136,8 @@ impl PairPage {
         // No live offer: create one and keep the manual address visible.
         let empty_card = gtk::Box::new(gtk::Orientation::Vertical, 0);
         empty_card.add_css_class("card");
-        let empty_box = gtk::Box::new(gtk::Orientation::Vertical, 12);
-        empty_box.set_margin_top(20);
-        empty_box.set_margin_bottom(20);
-        empty_box.set_margin_start(20);
-        empty_box.set_margin_end(20);
+        let empty_box = gtk::Box::new(gtk::Orientation::Vertical, 16);
+        card_inset(&empty_box);
 
         let empty_title = gtk::Label::new(Some(&tr("No live code")));
         empty_title.add_css_class("title-4");
@@ -330,9 +324,17 @@ impl PairPage {
     }
 }
 
+/// The same inner padding for both Pair cards.
+fn card_inset(inner: &gtk::Box) {
+    inner.set_margin_top(24);
+    inner.set_margin_bottom(24);
+    inner.set_margin_start(24);
+    inner.set_margin_end(24);
+}
+
 /// One "Address" row with a selectable monospace value and a copy action.
 fn manual_row(caption: &str) -> (gtk::Box, gtk::Label, gtk::Button) {
-    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     row.set_valign(gtk::Align::Center);
 
     let caption = gtk::Label::new(Some(caption));
