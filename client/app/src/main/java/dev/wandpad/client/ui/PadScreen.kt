@@ -43,7 +43,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
@@ -201,7 +200,6 @@ private fun PadControlsHeader(
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         PanelCard(
-            label = stringResource(R.string.pad_section_media),
             contentPadding = contentPadding,
             contentSpacing = 4.dp,
         ) {
@@ -225,7 +223,6 @@ private fun PadControlsHeader(
             }
         }
         PanelCard(
-            label = stringResource(R.string.pad_section_settings),
             contentPadding = contentPadding,
         ) {
             PadSettingsBar(
@@ -277,17 +274,6 @@ private fun PadSurface(
                     view.onCommand = onCommand
                 },
                 modifier = Modifier.fillMaxSize(),
-            )
-            // A hint for the eye only: PadView already announces itself as the
-            // touch surface, so the duplicate label stays out of TalkBack.
-            Text(
-                text = stringResource(R.string.pad_section_touchpad),
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-                modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .padding(10.dp)
-                    .clearAndSetSemantics {},
             )
         }
     }

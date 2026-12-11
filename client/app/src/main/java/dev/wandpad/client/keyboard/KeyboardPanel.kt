@@ -103,7 +103,6 @@ private fun PortraitKeyboard(
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         PanelCard(
-            label = stringResource(R.string.keyboard_section_text),
             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
             contentSpacing = 4.dp,
         ) {
@@ -111,7 +110,6 @@ private fun PortraitKeyboard(
             LocaleRow(locale, onLocaleChange, showHint = true)
         }
         PanelCard(
-            label = stringResource(R.string.keyboard_section_modifiers),
             contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
             contentSpacing = 0.dp,
         ) {
@@ -132,7 +130,6 @@ private fun PortraitKeyboard(
             // thumbs already are. Typing words is the common case, so the
             // keys that are used all the time must be the easiest to reach.
             PanelCard(
-                label = stringResource(R.string.keyboard_section_keys),
                 modifier = Modifier
                     .weight(4f)
                     .fillMaxWidth(),
@@ -147,7 +144,6 @@ private fun PortraitKeyboard(
                 KeyRow(KeyboardLayouts.arrowRow(), controller, Modifier.weight(1f))
             }
             PanelCard(
-                label = stringResource(R.string.keyboard_section_letters),
                 modifier = Modifier
                     .weight(5f)
                     .fillMaxWidth(),
@@ -182,7 +178,6 @@ private fun LandscapeKeyboard(
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             PanelCard(
-                label = stringResource(R.string.keyboard_section_text),
                 contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
                 contentSpacing = 4.dp,
             ) {
@@ -190,7 +185,6 @@ private fun LandscapeKeyboard(
                 LocaleRow(locale, onLocaleChange, showHint = false)
             }
             PanelCard(
-                label = stringResource(R.string.keyboard_section_modifiers),
                 contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
                 contentSpacing = 0.dp,
             ) {
@@ -199,23 +193,27 @@ private fun LandscapeKeyboard(
             // Function keys stay on the left as asked; navigation and arrow
             // keys are secondary and the Pad already carries the arrows, so
             // landscape drops them rather than shrinking every row into an
-            // untappable strip.
+            // untappable strip. The card is content-sized with two fixed rows:
+            // a weighted card here measured shorter than both rows needed and
+            // clipped the second one.
             PanelCard(
-                label = stringResource(R.string.keyboard_section_keys),
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth(),
-                fillHeight = true,
+                modifier = Modifier.fillMaxWidth(),
                 contentPadding = PaddingValues(6.dp),
                 contentSpacing = 3.dp,
             ) {
                 for (row in KeyboardLayouts.functionRows()) {
-                    KeyRow(row, controller, Modifier.weight(1f), fontSize = 10.sp)
+                    KeyRow(
+                        keys = row,
+                        controller = controller,
+                        modifier = Modifier.fillMaxWidth(),
+                        fontSize = 10.sp,
+                        fillHeight = false,
+                        height = 32.dp,
+                    )
                 }
             }
         }
         PanelCard(
-            label = stringResource(R.string.keyboard_section_letters),
             modifier = Modifier
                 .weight(1f)
                 .fillMaxHeight(),
@@ -476,10 +474,12 @@ private fun ColumnScope.LetterRows(
 }
 
 /**
- * One row of caps that fills whatever height its weight grants it.
+ * One row of caps that by default fills whatever height its weight grants it.
  *
+ * [fillHeight] and [height] let a content-sized row use a fixed cap height
+ * instead, which the landscape function-key card needs to fit both rows.
  * [wideKeyIndex] gives that one key a wider cap without a separate row; the
- * editing row uses it for Space.
+ * editing row uses it for Space. Width weights stay equal in both modes.
  */
 @Composable
 private fun KeyRow(
@@ -488,6 +488,8 @@ private fun KeyRow(
     modifier: Modifier = Modifier,
     wideKeyIndex: Int? = null,
     fontSize: TextUnit = 12.sp,
+    fillHeight: Boolean = true,
+    height: Dp = 42.dp,
 ) {
     Row(
         modifier = modifier.fillMaxWidth(),
@@ -500,7 +502,8 @@ private fun KeyRow(
                 modifier = Modifier.weight(
                     if (index == wideKeyIndex) WIDE_SPACE_WEIGHT else 1f,
                 ),
-                fillHeight = true,
+                height = height,
+                fillHeight = fillHeight,
                 fontSize = fontSize,
             )
         }
