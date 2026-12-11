@@ -1,13 +1,13 @@
 package dev.wandpad.client.session
 
 /**
- * The label a newly paired Host gets until the user renames it.
+ * The Pairing label a newly paired Host gets until the user renames it.
  *
  * IPv4 addresses use the last octet, so `192.168.3.22` reads as
  * `wandpad 22`. A name such as `desk.local` is kept as a suffix, and an empty
  * address still gets the bare `wandpad` rather than a blank label.
  */
-fun defaultConnectionName(host: String): String {
+fun defaultPairingName(host: String): String {
     val trimmed = host.trim()
     if (trimmed.isEmpty()) {
         return "wandpad"
@@ -20,6 +20,21 @@ fun defaultConnectionName(host: String): String {
             octet.toInt() in 0..255
     }
     return if (ipv4) "wandpad ${octets.last()}" else "wandpad $trimmed"
+}
+
+/**
+ * The stored `displayName` for what the user typed in the rename field.
+ *
+ * A blank name and the current default both mean "no custom name", so the
+ * label keeps tracking the address. Returning null here is what stops an
+ * untouched rename dialog from pinning `wandpad 22` to a Host that later moves.
+ */
+fun customPairingName(input: String, host: String): String? {
+    val trimmed = input.trim()
+    if (trimmed.isEmpty() || trimmed == defaultPairingName(host)) {
+        return null
+    }
+    return trimmed
 }
 
 /** A coarse age bucket for a saved Host's last successful Session. */
