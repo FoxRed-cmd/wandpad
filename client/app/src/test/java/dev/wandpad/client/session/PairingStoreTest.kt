@@ -174,6 +174,87 @@ class PairingStoreTest {
         assertEquals("two", store.currentId())
         assertEquals(listOf("two"), store.list().map { it.pairingId })
     }
+
+    @Test
+    fun renamingKeepsTheSecretAndShowsTheNameInTheList() = runBlocking {
+        val store = PairingStore(MapMetadataStorage(), MapSecretStore())
+        val secret = ByteArray(PairingStore.SECRET_BYTES) { it.toByte() }
+        store.save(metadata(), secret)
+
+        val updated = store.rename("pair-1", "  Studio  ")
+
+        assertEquals("Studio", updated?.displayName)
+        assertEquals("Studio", store.list().single().connectionLabel)
+        assertEquals("pair-1", store.currentId())
+        assertArrayEquals(secret, store.load("pair-1")?.secret)
+    }
+
+    @Test
+    fun aBlankRenameResetsToTheDefaultName() = runBlocking {
+        val store = PairingStore(MapMetadataStorage(), MapSecretStore())
+        store.save(metadata().copy(displayName = "Studio"), ByteArray(PairingStore.SECRET_BYTES))
+
+        store.rename("pair-1", "   ")
+
+        assertNull(store.list().single().displayName)
+        assertEquals("wandpad 42", store.list().single().connectionLabel)
+    }
+
+    @Test
+    fun renamingAMissingPairingChangesNothing() = runBlocking {
+        val store = PairingStore(MapMetadataStorage(), MapSecretStore())
+
+        assertNull(store.rename("missing", "Studio"))
+        assertTrue(store.list().isEmpty())
+    }
+
+    @Test
+    fun anEndpointUpdateKeepsIdentityPinSecretAndCurrentSelection() = runBlocking {
+        val store = PairingStore(MapMetadataStorage(), MapSecretStore())
+        val secret = ByteArray(PairingStore.SECRET_BYTES) { it.toByte() }
+        store.save(metadata(), secret)
+
+        val updated = store.updateEndpoint("pair-1", HostAddress("10.0.0.9", 18000))
+
+        assertEquals("pair-1", updated?.pairingId)
+        assertEquals(fingerprint, updated?.fingerprintHex)
+        assertEquals("10.0.0.9", updated?.host)
+        assertEquals(18000, updated?.port)
+        assertEquals("pair-1", store.currentId())
+        assertEquals(
+            HostAddress("10.0.0.9", 18000),
+            store.current()?.metadata?.address,
+        )
+        assertEquals(
+            HostAddress("10.0.0.9", 18000),
+            store.list().single().address,
+        )
+        assertArrayEquals(secret, store.load("pair-1")?.secret)
+    }
+
+    @Test
+    fun updatingANonCurrentEndpointLeavesTheCurrentTargetAlone() = runBlocking {
+        val store = PairingStore(MapMetadataStorage(), MapSecretStore())
+        store.save(metadata("one"), ByteArray(PairingStore.SECRET_BYTES))
+        store.save(metadata("two"), ByteArray(PairingStore.SECRET_BYTES))
+        store.setCurrent("two")
+
+        store.updateEndpoint("one", HostAddress("10.0.0.9", 18000))
+
+        assertEquals("two", store.currentId())
+        assertEquals(
+            HostAddress("10.0.0.9", 18000),
+            store.load("one")?.metadata?.address,
+        )
+    }
+
+    @Test
+    fun updatingAMissingEndpointChangesNothing() = runBlocking {
+        val store = PairingStore(MapMetadataStorage(), MapSecretStore())
+
+        assertNull(store.updateEndpoint("missing", HostAddress("10.0.0.9", 18000)))
+        assertTrue(store.list().isEmpty())
+    }
 }
 
 private class MapMetadataStorage : PairingMetadataStorage {
