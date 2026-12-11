@@ -16,12 +16,14 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.StringRes
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -40,12 +42,16 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.DarkMode
+import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Keyboard
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.LightMode
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.SwapVert
 import androidx.compose.material.icons.filled.Swipe
 import androidx.compose.material.icons.filled.TouchApp
@@ -55,7 +61,10 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
@@ -500,6 +509,20 @@ fun SessionScreen(
 
     // One description of the saved-Hosts surface, shared by the Connected,
     // Busy and Disconnected states instead of three near-identical calls.
+    // The Hosts screen owns its hero, so the App status row is hidden while it
+    // is showing; the hero carries the theme control and cancel action.
+    val hostsCancel: (() -> Unit)? = when {
+        state is SessionState.Connecting -> { { binder?.disconnect() } }
+        state is SessionState.Disconnected && state.retrying -> { { binder?.disconnect() } }
+        else -> null
+    }
+    val hostsVisible = when (state) {
+        is SessionState.Connected -> showHosts
+        is SessionState.Connecting -> showHosts || !hasPaired
+        is SessionState.Busy -> showHosts
+        is SessionState.Disconnected -> true
+        else -> false
+    }
     val hostsActions = HostsScreenActions(
         onScan = onScan,
         onManualPair = onManualPair,
@@ -512,6 +535,8 @@ fun SessionScreen(
         onEditEndpoint = onEditHostEndpoint,
         onReconnect = onReconnect,
         onOpenControls = { showHosts = false },
+        onThemeChange = onThemeChange,
+        onCancelConnection = hostsCancel,
     )
     val hostsView: @Composable (
         isConnected: Boolean,
@@ -599,7 +624,7 @@ fun SessionScreen(
             .fillMaxSize()
             .systemBarsPadding(),
     ) {
-        if (!landscapePadStatus) {
+        if (!landscapePadStatus && !hostsVisible) {
             StatusRow(
                 state,
                 onHosts = when {
@@ -834,12 +859,14 @@ private data class HostsScreenActions(
     val onReconnect: () -> Unit = {},
     val onOpenControls: () -> Unit = {},
     val onBack: (() -> Unit)? = null,
+    val onThemeChange: (ThemeMode) -> Unit = {},
+    val onCancelConnection: (() -> Unit)? = null,
 )
 
 /**
- * The Hosts screen: saved Pairings, last-seen state, capabilities, switch and
- * forget. Adding a Host is the same QR/manual pairing flow as #8; a successful
- * pair writes the new record and the list reloads.
+ * The Hosts screen: a hero, saved Host cards and an "Add a computer" card.
+ * Adding a Host is the same QR/manual pairing flow as #8; a successful pair
+ * writes the new record and the list reloads.
  */
 @Composable
 private fun HostsScreen(
@@ -867,138 +894,77 @@ private fun HostsScreen(
     var editingAddress by remember { mutableStateOf<PairingMetadata?>(null) }
 
     val now = System.currentTimeMillis()
-    val accents = LocalWandpadAccents.current
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = stringResource(R.string.hosts_title),
-                style = MaterialTheme.typography.titleLarge,
-            )
-            Spacer(Modifier.weight(1f))
-            if (onBack != null) {
-                TextButton(onClick = onBack) {
-                    Text(stringResource(R.string.session_back))
-                }
-            }
-        }
+        HostsHero(
+            isConnected = isConnected,
+            isConnecting = isConnecting,
+            onBack = onBack,
+            onCancel = actions.onCancelConnection,
+            onThemeChange = actions.onThemeChange,
+        )
         if (message != null) {
-            Text(
+            HostsBanner(
                 text = message,
-                style = MaterialTheme.typography.bodyMedium,
-                textAlign = TextAlign.Center,
-                modifier = Modifier.fillMaxWidth(),
+                container = MaterialTheme.colorScheme.errorContainer,
+                content = MaterialTheme.colorScheme.onErrorContainer,
+                tone = BannerTone.ERROR,
+                actionLabel = if (canReconnect) {
+                    stringResource(R.string.session_reconnect)
+                } else {
+                    null
+                },
+                onAction = if (canReconnect) onReconnect else null,
+            )
+        } else if (canReconnect) {
+            HostsBanner(
+                text = stringResource(R.string.session_disconnected),
+                container = MaterialTheme.colorScheme.surfaceContainerHigh,
+                content = MaterialTheme.colorScheme.onSurface,
+                tone = BannerTone.INFO,
+                actionLabel = stringResource(R.string.session_reconnect),
+                onAction = onReconnect,
             )
         }
-        if (canReconnect) {
-            Button(onClick = onReconnect, modifier = Modifier.fillMaxWidth()) {
-                Text(stringResource(R.string.session_reconnect))
-            }
+        if (pairingMessage != null) {
+            HostsBanner(
+                text = pairingMessage,
+                container = MaterialTheme.colorScheme.secondaryContainer,
+                content = MaterialTheme.colorScheme.onSecondaryContainer,
+                tone = BannerTone.INFO,
+            )
         }
         if (hosts.isEmpty()) {
+            HostsEmptyCard()
+        } else {
             Text(
-                text = stringResource(R.string.hosts_empty),
-                style = MaterialTheme.typography.bodyMedium,
+                text = stringResource(R.string.hosts_title),
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(start = 4.dp, top = 4.dp),
             )
-        }
-        for (host in hosts) {
-            val connected = isConnected && host.pairingId == currentId
-            val connecting = isConnecting && host.pairingId == currentId
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = host.connectionLabel,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    Spacer(Modifier.weight(1f))
-                    when {
-                        connected -> Text(
-                            text = stringResource(R.string.hosts_connected),
-                            color = accents.success,
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                        connecting -> Text(
-                            text = stringResource(R.string.hosts_connecting),
-                            color = accents.warning,
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                        host.pairingId == currentId -> Text(
-                            text = stringResource(R.string.hosts_current),
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                    }
-                }
-                Text(
-                    text = "${host.host}:${host.port}",
-                    style = MaterialTheme.typography.bodySmall,
-                    fontFamily = FontFamily.Monospace,
+            for (host in hosts) {
+                HostCard(
+                    host = host,
+                    connected = isConnected && host.pairingId == currentId,
+                    connecting = isConnecting && host.pairingId == currentId,
+                    isCurrent = host.pairingId == currentId,
+                    now = now,
+                    onOpenControls = onOpenControls,
+                    onSelect = onSelect,
+                    onRename = { renaming = host },
+                    onEditAddress = { editingAddress = host },
+                    onForget = { onForget(host.pairingId) },
                 )
-                Text(
-                    text = lastSeenText(host.lastSeenAt, now),
-                    style = MaterialTheme.typography.bodySmall,
-                )
-                Text(
-                    text = stringResource(
-                        R.string.hosts_capabilities,
-                        host.capabilities.joinToString(", ") { it.name.lowercase() },
-                    ),
-                    style = MaterialTheme.typography.bodySmall,
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Button(
-                        onClick = {
-                            if (connected) {
-                                onOpenControls()
-                            } else {
-                                onSelect(host.pairingId)
-                            }
-                        },
-                        enabled = connected || !connecting,
-                    ) {
-                        Text(
-                            stringResource(
-                                when {
-                                    connected -> R.string.hosts_open_controls
-                                    connecting -> R.string.hosts_connecting
-                                    else -> R.string.hosts_connect
-                                },
-                            ),
-                        )
-                    }
-                    TextButton(onClick = { renaming = host }) {
-                        Text(stringResource(R.string.hosts_rename))
-                    }
-                    TextButton(onClick = { editingAddress = host }) {
-                        Text(stringResource(R.string.hosts_edit_address))
-                    }
-                    TextButton(onClick = { onForget(host.pairingId) }) {
-                        Text(stringResource(R.string.hosts_forget))
-                    }
-                }
             }
         }
-        Text(
-            text = stringResource(R.string.hosts_add),
-            style = MaterialTheme.typography.titleMedium,
-            modifier = Modifier.padding(top = 8.dp),
-        )
-        PairingForm(
-            message = pairingMessage,
-            onScan = onScan,
-            onManualPair = onManualPair,
-        )
+        AddComputerCard(onScan = onScan, onManualPair = onManualPair)
+        Spacer(Modifier.height(4.dp))
     }
 
     renaming?.let { target ->
@@ -1021,6 +987,472 @@ private fun HostsScreen(
                 editingAddress = null
             },
         )
+    }
+}
+
+/** The connect screen's rounded card; a border keeps it readable in both themes. */
+@Composable
+private fun HostsCard(
+    modifier: Modifier = Modifier,
+    container: Color = MaterialTheme.colorScheme.surfaceContainerLow,
+    border: BorderStroke? = BorderStroke(
+        1.dp,
+        MaterialTheme.colorScheme.outlineVariant,
+    ),
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(20.dp),
+        color = container,
+        border = border,
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+            content = content,
+        )
+    }
+}
+
+/** App name, current state and the way back into the Session. */
+@Composable
+private fun HostsHero(
+    isConnected: Boolean,
+    isConnecting: Boolean,
+    onBack: (() -> Unit)?,
+    onCancel: (() -> Unit)?,
+    onThemeChange: (ThemeMode) -> Unit,
+) {
+    val accents = LocalWandpadAccents.current
+    val dark = LocalWandpadDark.current
+    val stateColor = when {
+        isConnected -> accents.success
+        isConnecting -> accents.warning
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    val stateText = when {
+        isConnected -> stringResource(R.string.hosts_hero_connected)
+        isConnecting -> stringResource(R.string.hosts_hero_connecting)
+        else -> stringResource(R.string.hosts_hero_idle)
+    }
+    HostsCard {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Surface(
+                shape = CircleShape,
+                color = MaterialTheme.colorScheme.primaryContainer,
+                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Swipe,
+                    contentDescription = null,
+                    modifier = Modifier
+                        .padding(10.dp)
+                        .size(26.dp),
+                )
+            }
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = stringResource(R.string.app_name),
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(stateColor),
+                    )
+                    Text(
+                        text = stateText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            if (onBack != null) {
+                TextButton(onClick = onBack) {
+                    Text(stringResource(R.string.session_back))
+                }
+            }
+            IconButton(
+                onClick = {
+                    onThemeChange(if (dark) ThemeMode.LIGHT else ThemeMode.DARK)
+                },
+            ) {
+                Icon(
+                    imageVector = if (dark) Icons.Filled.LightMode else Icons.Filled.DarkMode,
+                    contentDescription = stringResource(
+                        if (dark) R.string.theme_light else R.string.theme_dark,
+                    ),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        Text(
+            text = stringResource(R.string.hosts_hero_hint),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        if (onCancel != null) {
+            TextButton(
+                onClick = onCancel,
+                contentPadding = PaddingValues(horizontal = 4.dp),
+            ) {
+                Text(stringResource(R.string.session_cancel_connection))
+            }
+        }
+    }
+}
+
+/** One saved Host: name, state, address, capabilities and its actions. */
+@Composable
+private fun HostCard(
+    host: PairingMetadata,
+    connected: Boolean,
+    connecting: Boolean,
+    isCurrent: Boolean,
+    now: Long,
+    onOpenControls: () -> Unit,
+    onSelect: (String) -> Unit,
+    onRename: () -> Unit,
+    onEditAddress: () -> Unit,
+    onForget: () -> Unit,
+) {
+    val accents = LocalWandpadAccents.current
+    var menu by remember { mutableStateOf(false) }
+    val borderColor = when {
+        connected -> accents.success.copy(alpha = 0.7f)
+        connecting -> accents.warning.copy(alpha = 0.7f)
+        isCurrent -> MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)
+        else -> MaterialTheme.colorScheme.outlineVariant
+    }
+    HostsCard(border = BorderStroke(1.dp, borderColor)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = host.connectionLabel,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            when {
+                connected -> HostBadge(
+                    text = stringResource(R.string.hosts_connected),
+                    color = accents.success,
+                )
+
+                connecting -> HostBadge(
+                    text = stringResource(R.string.hosts_connecting),
+                    color = accents.warning,
+                )
+
+                isCurrent -> HostBadge(
+                    text = stringResource(R.string.hosts_current),
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = "${host.host}:${host.port}",
+                style = MaterialTheme.typography.bodySmall,
+                fontFamily = FontFamily.Monospace,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                text = lastSeenText(host.lastSeenAt, now),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+            )
+        }
+        if (host.capabilities.isNotEmpty()) {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                host.capabilities.forEach { capability ->
+                    CapabilityChip(capability)
+                }
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Button(
+                onClick = {
+                    if (connected) {
+                        onOpenControls()
+                    } else {
+                        onSelect(host.pairingId)
+                    }
+                },
+                enabled = connected || !connecting,
+                modifier = Modifier.weight(1f),
+            ) {
+                Text(
+                    stringResource(
+                        when {
+                            connected -> R.string.hosts_open_controls
+                            connecting -> R.string.hosts_connecting
+                            else -> R.string.hosts_connect
+                        },
+                    ),
+                )
+            }
+            Box {
+                IconButton(onClick = { menu = true }) {
+                    Icon(
+                        imageVector = Icons.Filled.MoreVert,
+                        contentDescription = stringResource(R.string.hosts_more_actions),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                DropdownMenu(
+                    expanded = menu,
+                    onDismissRequest = { menu = false },
+                ) {
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.hosts_rename)) },
+                        onClick = {
+                            menu = false
+                            onRename()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.hosts_edit_address)) },
+                        onClick = {
+                            menu = false
+                            onEditAddress()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = stringResource(R.string.hosts_forget),
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        },
+                        onClick = {
+                            menu = false
+                            onForget()
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** A small tinted pill for the connected/current/connecting state. */
+@Composable
+private fun HostBadge(text: String, color: Color) {
+    Surface(
+        shape = RoundedCornerShape(50),
+        color = color.copy(alpha = 0.14f),
+        contentColor = color,
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(6.dp)
+                    .clip(CircleShape)
+                    .background(color),
+            )
+            Text(
+                text = text,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+/** One capability as a quiet label, localised rather than an enum name. */
+@Composable
+private fun CapabilityChip(capability: Capability) {
+    Surface(
+        shape = RoundedCornerShape(8.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+    ) {
+        Text(
+            text = stringResource(
+                when (capability) {
+                    Capability.MOUSE -> R.string.hosts_capability_mouse
+                    Capability.KEYBOARD -> R.string.hosts_capability_keyboard
+                    Capability.MEDIA -> R.string.hosts_capability_media
+                },
+            ),
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+        )
+    }
+}
+
+/** The empty saved-Hosts list, still a card so the screen never reads as loose text. */
+@Composable
+private fun HostsEmptyCard() {
+    HostsCard {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Surface(
+                shape = CircleShape,
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.TouchApp,
+                    contentDescription = null,
+                    modifier = Modifier
+                        .padding(12.dp)
+                        .size(28.dp),
+                )
+            }
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = stringResource(R.string.hosts_empty_title),
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                )
+                Text(
+                    text = stringResource(R.string.hosts_empty),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
+}
+
+/** Errors and pairing notices sit in a tinted banner, never as loose text. */
+@Composable
+private fun HostsBanner(
+    text: String,
+    container: Color,
+    content: Color,
+    tone: BannerTone,
+    actionLabel: String? = null,
+    onAction: (() -> Unit)? = null,
+) {
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = container,
+        contentColor = content,
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Icon(
+                imageVector = if (tone == BannerTone.ERROR) {
+                    Icons.Filled.ErrorOutline
+                } else {
+                    Icons.Filled.Info
+                },
+                contentDescription = null,
+                modifier = Modifier.size(18.dp),
+            )
+            Text(
+                text = text,
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.weight(1f),
+            )
+            if (actionLabel != null && onAction != null) {
+                TextButton(
+                    onClick = onAction,
+                    contentPadding = PaddingValues(horizontal = 8.dp),
+                ) {
+                    Text(actionLabel)
+                }
+            }
+        }
+    }
+}
+
+private enum class BannerTone { ERROR, INFO }
+
+/** The "Add a computer" card: QR first, manual address/code grouped below. */
+@Composable
+private fun AddComputerCard(
+    onScan: () -> Unit,
+    onManualPair: (String, String) -> Boolean,
+) {
+    HostsCard {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Surface(
+                shape = CircleShape,
+                color = MaterialTheme.colorScheme.secondaryContainer,
+                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.QrCodeScanner,
+                    contentDescription = null,
+                    modifier = Modifier
+                        .padding(10.dp)
+                        .size(24.dp),
+                )
+            }
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = stringResource(R.string.hosts_add),
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                )
+                Text(
+                    text = stringResource(R.string.hosts_add_hint),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        PairingForm(onScan = onScan, onManualPair = onManualPair)
     }
 }
 
@@ -1143,7 +1575,6 @@ private fun lastSeenText(lastSeenAt: Long?, now: Long): String {
 
 @Composable
 private fun PairingForm(
-    message: String?,
     onScan: () -> Unit,
     onManualPair: (String, String) -> Boolean,
 ) {
@@ -1160,20 +1591,21 @@ private fun PairingForm(
         }
     }
 
-    if (message != null) {
-        Text(
-            text = message,
-            color = MaterialTheme.colorScheme.error,
-            style = MaterialTheme.typography.bodyMedium,
-            textAlign = TextAlign.Center,
-        )
-    }
     Button(onClick = onScan, modifier = Modifier.fillMaxWidth()) {
+        Icon(
+            imageVector = Icons.Filled.QrCodeScanner,
+            contentDescription = null,
+            modifier = Modifier.size(18.dp),
+        )
+        Spacer(Modifier.width(8.dp))
         Text(stringResource(R.string.pair_scan))
     }
     Text(
         text = stringResource(R.string.pair_or_manual),
         style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        textAlign = TextAlign.Center,
+        modifier = Modifier.fillMaxWidth(),
     )
     OutlinedTextField(
         value = address,
@@ -1217,9 +1649,10 @@ private fun PairingForm(
     Text(
         text = stringResource(R.string.pair_manual_warning),
         style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
         textAlign = TextAlign.Center,
     )
-    Button(onClick = attemptPair, modifier = Modifier.fillMaxWidth()) {
+    FilledTonalButton(onClick = attemptPair, modifier = Modifier.fillMaxWidth()) {
         Text(stringResource(R.string.pair_pair))
     }
 }

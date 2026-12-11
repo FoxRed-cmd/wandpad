@@ -50,8 +50,18 @@
     <string name="theme_light">Переключить на светлую тему</string>
     <string name="theme_dark">Переключить на тёмную тему</string>
     <string name="hosts_title">Сохранённые Host</string>
+    <string name="hosts_hero_connected">Подключено к компьютеру</string>
+    <string name="hosts_hero_connecting">Подключение к компьютеру…</string>
+    <string name="hosts_hero_idle">Нет подключения</string>
+    <string name="hosts_hero_hint">Выберите сохранённый компьютер или добавьте новый.</string>
+    <string name="hosts_empty_title">Компьютеров пока нет</string>
     <string name="hosts_empty">Сохранённых Host пока нет. Подключите один ниже.</string>
-    <string name="hosts_add">Добавить Host</string>
+    <string name="hosts_add">Добавить компьютер</string>
+    <string name="hosts_add_hint">Отсканируйте QR-код в окне Host или введите его адрес и 6-значный код.</string>
+    <string name="hosts_more_actions">Действия с Host</string>
+    <string name="hosts_capability_mouse">Мышь</string>
+    <string name="hosts_capability_keyboard">Клавиатура</string>
+    <string name="hosts_capability_media">Медиа</string>
     <string name="hosts_connect">Подключить</string>
     <string name="hosts_open_controls">Открыть управление</string>
     <string name="hosts_connecting">Подключение…</string>
@@ -65,7 +75,6 @@
     <string name="hosts_seen_minutes">%1$d мин назад</string>
     <string name="hosts_seen_hours">%1$d ч назад</string>
     <string name="hosts_seen_days">%1$d дн назад</string>
-    <string name="hosts_capabilities">Возможности: %1$s</string>
     <string name="hosts_rename">Переименовать</string>
     <string name="hosts_edit_address">Изменить адрес</string>
     <string name="hosts_rename_title">Переименовать Host</string>
