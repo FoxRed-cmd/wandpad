@@ -382,6 +382,63 @@ class SessionService : Service() {
         }
     }
 
+    /** Rename a saved Host; a blank name restores the default label. */
+    fun renameHost(pairingId: String, displayName: String) {
+        scope.launch {
+            runCatching { pairingStore.rename(pairingId, displayName) }
+            hostsChanged()
+        }
+    }
+
+    /**
+     * Point a saved Host at another address without re-pairing. The pairing id,
+     * fingerprint pin and Keystore secret stay the same; the current Host
+     * reconnects on its new address.
+     *
+     * Returns false when [host] and [port] do not form a valid endpoint.
+     */
+    fun updateHostEndpoint(pairingId: String, host: String, port: String): Boolean {
+        val address = HostAddress.parse("$host:$port") ?: return false
+        scope.launch {
+            val updated = runCatching {
+                pairingStore.updateEndpoint(pairingId, address)
+            }.getOrNull() ?: return@launch
+            hostsChanged()
+            if (pairingStore.currentId() != updated.pairingId) {
+                return@launch
+            }
+            val credentials = runCatching { pairingStore.load(updated.pairingId) }
+                .getOrNull() ?: return@launch
+            reconnectOnNewAddress(credentials)
+        }
+        return true
+    }
+
+    /** Close the old socket and open the same paired identity at its new address. */
+    private suspend fun reconnectOnNewAddress(credentials: PairingCredentials) {
+        cancelReconnect()
+        reconnectPolicy.reset()
+        stopping = false
+        userStopped = false
+        connection?.releaseHeldKeys()
+        connection?.close()
+        connection = null
+        hostPairing = null
+        pinnedHost = null
+        pairingConnection?.cancel()
+        pairingConnection = null
+        lifecycle.destroyed()
+        startForegroundWithType(
+            buildNotification(getString(R.string.session_notification_connecting)),
+        )
+        acquireWifiLock()
+        _state.value = SessionState.Connecting
+        lifecycle.start()
+        if (ensureConnection(credentials)) {
+            connection?.connect()
+        }
+    }
+
     fun send(command: PadCommand) {
         connection?.send(command)
     }
@@ -679,6 +736,12 @@ class SessionService : Service() {
         fun switchHost(pairingId: String) = this@SessionService.switchHost(pairingId)
 
         fun forgetHost(pairingId: String) = this@SessionService.forgetHost(pairingId)
+
+        fun renameHost(pairingId: String, displayName: String) =
+            this@SessionService.renameHost(pairingId, displayName)
+
+        fun updateHostEndpoint(pairingId: String, host: String, port: String): Boolean =
+            this@SessionService.updateHostEndpoint(pairingId, host, port)
 
         /** Connect a stored Pairing, or show the Pairing form without a service. */
         fun resume() = this@SessionService.resume()
