@@ -184,9 +184,28 @@ class PairingStoreTest {
         val updated = store.rename("pair-1", "  Studio  ")
 
         assertEquals("Studio", updated?.displayName)
-        assertEquals("Studio", store.list().single().connectionLabel)
+        assertEquals("Studio", store.list().single().pairingLabel)
         assertEquals("pair-1", store.currentId())
         assertArrayEquals(secret, store.load("pair-1")?.secret)
+    }
+
+    @Test
+    fun savingTheDefaultNameLeavesItTrackingTheAddress() = runBlocking {
+        val store = PairingStore(MapMetadataStorage(), MapSecretStore())
+        store.save(metadata(), ByteArray(PairingStore.SECRET_BYTES))
+
+        val updated = store.rename("pair-1", "wandpad 42")
+
+        assertNull(updated?.displayName)
+        assertEquals("wandpad 42", store.list().single().pairingLabel)
+
+        store.updateEndpoint("pair-1", HostAddress("192.168.1.99", 17321))
+
+        assertEquals(
+            "an untouched default must follow the address instead of pinning it",
+            "wandpad 99",
+            store.list().single().pairingLabel,
+        )
     }
 
     @Test
@@ -197,7 +216,7 @@ class PairingStoreTest {
         store.rename("pair-1", "   ")
 
         assertNull(store.list().single().displayName)
-        assertEquals("wandpad 42", store.list().single().connectionLabel)
+        assertEquals("wandpad 42", store.list().single().pairingLabel)
     }
 
     @Test

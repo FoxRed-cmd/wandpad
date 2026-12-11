@@ -11,7 +11,9 @@ import androidx.compose.material3.TooltipAnchorPosition
 import androidx.compose.material3.TooltipBox
 import androidx.compose.material3.TooltipDefaults
 import androidx.compose.material3.TooltipState
+import androidx.compose.material3.rememberTooltipState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -59,6 +61,26 @@ internal fun Modifier.pressTint(pressed: Boolean): Modifier {
         Color.Transparent
     }
     return background(tint)
+}
+
+/**
+ * A tooltip state that follows a cap's press state: shown while [pressed] is
+ * true, dismissed on lift or gesture cancellation. The caller keeps the state
+ * for its [PressTooltipBox], and the effect is scoped to the composition so
+ * leaving the screen never leaves a bubble behind.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun rememberPressTooltip(pressed: Boolean): TooltipState {
+    val state = rememberTooltipState(isPersistent = true)
+    LaunchedEffect(pressed) {
+        if (pressed) {
+            state.show()
+        } else {
+            state.dismiss()
+        }
+    }
+    return state
 }
 
 /**

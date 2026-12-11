@@ -13,9 +13,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.rememberTooltipState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -42,6 +40,7 @@ import dev.wandpad.client.ui.PressTooltipBox
 import dev.wandpad.client.ui.holdRepeat
 import dev.wandpad.client.ui.pressTint
 import dev.wandpad.client.ui.rememberPressScale
+import dev.wandpad.client.ui.rememberPressTooltip
 
 /**
  * One key cap that sends a tap, repeats while held and releases on lift.
@@ -75,7 +74,7 @@ fun KeyCap(
     val latest = rememberUpdatedState(key)
     var pressed by remember { mutableStateOf(false) }
     val scale = rememberPressScale(pressed)
-    val tooltipState = rememberTooltipState(isPersistent = true)
+    val tooltipState = rememberPressTooltip(pressed)
     val view = LocalView.current
     val tooltipLabel = keyTooltipLabel(
         label = key.label,
@@ -95,14 +94,7 @@ fun KeyCap(
         }
     }
     // The bubble lives exactly as long as the finger: press shows it, lift or
-    // cancellation hides it, and leaving the screen cancels this effect.
-    LaunchedEffect(pressed) {
-        if (pressed) {
-            tooltipState.show()
-        } else {
-            tooltipState.dismiss()
-        }
-    }
+    // cancellation hides it, and leaving the screen cancels the effect.
     PressTooltipBox(
         text = tooltipLabel,
         state = tooltipState,

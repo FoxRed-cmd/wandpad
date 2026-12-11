@@ -2,10 +2,10 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
     <!-- The Session is bound to the visible Activity. It keeps a
          high-performance Wi-Fi lock while connected, so WAKE_LOCK is still
          needed; there is no foreground service or notification. -->
-    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- QR pairing. Denial falls back to the manual 6-digit code path. -->
     <uses-permission android:name="android.permission.CAMERA" />

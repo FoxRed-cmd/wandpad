@@ -8,6 +8,7 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import dev.wandpad.client.protocol.Capability
 import java.security.KeyStore
 import java.util.Base64
 import javax.crypto.Cipher
@@ -17,7 +18,6 @@ import javax.crypto.spec.GCMParameterSpec
 import kotlinx.coroutines.flow.first
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
-import dev.wandpad.client.protocol.Capability
 
 /** What a Pairing remembers besides its secret. */
 @Serializable
@@ -42,10 +42,10 @@ data class PairingMetadata(
     val fingerprint: Fingerprint?
         get() = Fingerprint.parse(fingerprintHex)
 
-    /** The user name when set, otherwise the free default label. */
-    val connectionLabel: String
+    /** The user name when set, otherwise the address-based default Pairing name. */
+    val pairingLabel: String
         get() = displayName?.trim()?.takeIf { it.isNotEmpty() }
-            ?: defaultConnectionName(host)
+            ?: defaultPairingName(host)
 }
 
 /** Metadata plus the raw 32-byte secret used for HMAC proofs. */
@@ -153,13 +153,14 @@ class PairingStore(
     }
 
     /**
-     * Rename a saved Host. A blank name resets it to the default label, which
-     * keeps tracking the address until the user names it again.
+     * Rename a saved Host. A blank name or the current default label resets the
+     * custom name, so the label keeps tracking the address until the user names
+     * it something else.
      */
     suspend fun rename(pairingId: String, displayName: String?): PairingMetadata? {
         val metadata = metadata(pairingId) ?: return null
         val updated = metadata.copy(
-            displayName = displayName?.trim()?.takeIf { it.isNotEmpty() },
+            displayName = customPairingName(displayName ?: "", metadata.host),
         )
         storage.put(recordKey(pairingId), json.encodeToString(updated))
         return updated

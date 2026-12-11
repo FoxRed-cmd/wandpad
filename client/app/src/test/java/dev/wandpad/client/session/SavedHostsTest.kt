@@ -1,6 +1,7 @@
 package dev.wandpad.client.session
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Test
 
 class SavedHostsTest {
@@ -38,20 +39,37 @@ class SavedHostsTest {
 
     @Test
     fun aNewConnectionIsNamedAfterTheLastIpv4Octet() {
-        assertEquals("wandpad 22", defaultConnectionName("192.168.3.22"))
-        assertEquals("wandpad 1", defaultConnectionName("10.0.0.1"))
-        assertEquals("wandpad 7", defaultConnectionName("127.0.0.7"))
+        assertEquals("wandpad 22", defaultPairingName("192.168.3.22"))
+        assertEquals("wandpad 1", defaultPairingName("10.0.0.1"))
+        assertEquals("wandpad 7", defaultPairingName("127.0.0.7"))
     }
 
     @Test
     fun aDnsHostFallsBackToItsOwnName() {
-        assertEquals("wandpad desk.local", defaultConnectionName("desk.local"))
+        assertEquals("wandpad desk.local", defaultPairingName("desk.local"))
     }
 
     @Test
     fun aBlankOrMalformedHostStillGetsAName() {
-        assertEquals("wandpad", defaultConnectionName("   "))
-        assertEquals("wandpad 999.1.1.1", defaultConnectionName("999.1.1.1"))
+        assertEquals("wandpad", defaultPairingName("   "))
+        assertEquals("wandpad 999.1.1.1", defaultPairingName("999.1.1.1"))
+    }
+
+    @Test
+    fun anUntouchedDefaultOrBlankNameIsNotPinned() {
+        assertNull(customPairingName("wandpad 42", "192.168.1.42"))
+        assertNull(customPairingName("  wandpad 42  ", "192.168.1.42"))
+        assertNull(customPairingName("   ", "192.168.1.42"))
+    }
+
+    @Test
+    fun aCustomNameIsTrimmedAndStored() {
+        assertEquals("Studio", customPairingName("  Studio  ", "192.168.1.42"))
+        assertEquals(
+            "a name that only looks like another Host's default stays custom",
+            "wandpad 43",
+            customPairingName("wandpad 43", "192.168.1.42"),
+        )
     }
 
     @Test
@@ -66,11 +84,11 @@ class SavedHostsTest {
             capabilities = emptyList(),
         )
 
-        assertEquals("wandpad 42", unnamed.connectionLabel)
-        assertEquals("Studio", unnamed.copy(displayName = "Studio").connectionLabel)
+        assertEquals("wandpad 42", unnamed.pairingLabel)
+        assertEquals("Studio", unnamed.copy(displayName = "Studio").pairingLabel)
         assertEquals(
             "wandpad 42",
-            unnamed.copy(displayName = "   ").connectionLabel,
+            unnamed.copy(displayName = "   ").pairingLabel,
         )
     }
 }

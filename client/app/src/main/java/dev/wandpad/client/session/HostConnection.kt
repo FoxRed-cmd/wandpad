@@ -436,10 +436,10 @@ class HostConnection(
                     disconnect(REVOKED_MESSAGE, SessionEnd.REJECTED)
                 } else {
                     // A normal close is the Host ending the Session on
-                    // purpose; only a broken link may be retried.
+                    // purpose; only an abnormal close may be retried.
                     disconnect(
                         reason.ifBlank { "Session closed" },
-                        HostCloseReason.classify(code, reason),
+                        HostCloseReason.classify(code),
                     )
                 }
             }

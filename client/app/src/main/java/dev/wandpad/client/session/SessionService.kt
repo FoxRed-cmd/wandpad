@@ -7,6 +7,7 @@ import android.net.wifi.WifiManager
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
+import android.util.Log
 import dev.wandpad.client.BuildConfig
 import dev.wandpad.client.R
 import dev.wandpad.client.pad.PadCommand
@@ -104,7 +105,8 @@ class SessionService : Service() {
         // Suppress late callbacks from the socket we are about to close.
         stopping = true
         cancelReconnect()
-        reconnectPolicy.reset()
+        // Do not reset the auto-connect budget: backgrounding must not grant a
+        // fresh three attempts. Only an explicit Reconnect/select/connect does.
         pairingConnection?.cancel()
         pairingConnection = null
         pairingRequest = null
@@ -345,8 +347,8 @@ class SessionService : Service() {
         }
     }
 
-    /** Rename a saved Host; a blank name restores the default label. */
-    fun renameHost(pairingId: String, displayName: String) {
+    /** Rename a saved Host; a blank or unchanged default name restores the default label. */
+    fun renameHost(pairingId: String, displayName: String?) {
         scope.launch {
             runCatching { pairingStore.rename(pairingId, displayName) }
             hostsChanged()
@@ -358,14 +360,18 @@ class SessionService : Service() {
      * fingerprint pin and Keystore secret stay the same; the current Host
      * reconnects on its new address.
      *
-     * Returns false when [host] and [port] do not form a valid endpoint.
+     * The caller validates and supplies a typed [address]; a missing Pairing is
+     * logged rather than reported as a successful edit.
      */
-    fun updateHostEndpoint(pairingId: String, host: String, port: String): Boolean {
-        val address = HostAddress.parse("$host:$port") ?: return false
+    fun updateHostEndpoint(pairingId: String, address: HostAddress) {
         scope.launch {
             val updated = runCatching {
                 pairingStore.updateEndpoint(pairingId, address)
-            }.getOrNull() ?: return@launch
+            }.getOrNull()
+            if (updated == null) {
+                Log.w("Wandpad", "Cannot update the endpoint of missing Pairing $pairingId")
+                return@launch
+            }
             hostsChanged()
             if (pairingStore.currentId() != updated.pairingId) {
                 return@launch
@@ -374,7 +380,6 @@ class SessionService : Service() {
                 .getOrNull() ?: return@launch
             reconnectOnNewAddress(credentials)
         }
-        return true
     }
 
     /** Close the old socket and open the same paired identity at its new address. */
@@ -622,11 +627,11 @@ class SessionService : Service() {
 
         fun forgetHost(pairingId: String) = this@SessionService.forgetHost(pairingId)
 
-        fun renameHost(pairingId: String, displayName: String) =
+        fun renameHost(pairingId: String, displayName: String?) =
             this@SessionService.renameHost(pairingId, displayName)
 
-        fun updateHostEndpoint(pairingId: String, host: String, port: String): Boolean =
-            this@SessionService.updateHostEndpoint(pairingId, host, port)
+        fun updateHostEndpoint(pairingId: String, address: HostAddress) =
+            this@SessionService.updateHostEndpoint(pairingId, address)
 
         /** Connect a stored Pairing, or show the Pairing form without a service. */
         fun resume() = this@SessionService.resume()

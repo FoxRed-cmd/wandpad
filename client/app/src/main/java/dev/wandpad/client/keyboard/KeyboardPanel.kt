@@ -23,7 +23,6 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
-import androidx.compose.material3.rememberTooltipState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -51,6 +50,7 @@ import dev.wandpad.client.ui.PanelCard
 import dev.wandpad.client.ui.PressTooltipBox
 import dev.wandpad.client.ui.pressTint
 import dev.wandpad.client.ui.rememberPressScale
+import dev.wandpad.client.ui.rememberPressTooltip
 
 /**
  * The in-app keyboard panel.
@@ -520,7 +520,7 @@ private fun ModifierKey(
 ) {
     var pressed by remember { mutableStateOf(false) }
     val scale = rememberPressScale(pressed)
-    val tooltipState = rememberTooltipState(isPersistent = true)
+    val tooltipState = rememberPressTooltip(pressed)
     val view = LocalView.current
     val container: Color = when {
         highlight -> MaterialTheme.colorScheme.primary
@@ -530,13 +530,6 @@ private fun ModifierKey(
     val content = when {
         highlight -> MaterialTheme.colorScheme.onPrimary
         else -> MaterialTheme.colorScheme.onSurfaceVariant
-    }
-    LaunchedEffect(pressed) {
-        if (pressed) {
-            tooltipState.show()
-        } else {
-            tooltipState.dismiss()
-        }
     }
     PressTooltipBox(
         text = label,
