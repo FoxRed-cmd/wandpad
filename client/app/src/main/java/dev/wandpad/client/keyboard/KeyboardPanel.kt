@@ -47,6 +47,7 @@ import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.wandpad.client.R
+import dev.wandpad.client.ui.PanelCard
 import dev.wandpad.client.ui.PressTooltipBox
 import dev.wandpad.client.ui.pressTint
 import dev.wandpad.client.ui.rememberPressScale
@@ -99,30 +100,63 @@ private fun PortraitKeyboard(
 ) {
     Column(
         modifier = modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-        verticalArrangement = Arrangement.spacedBy(5.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        TextComposer(textField, onTextChange, onSend, compact = false)
-        LocaleRow(locale, onLocaleChange, showHint = true)
-        ModifierRow(controller, height = 36.dp)
+        PanelCard(
+            label = stringResource(R.string.keyboard_section_text),
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+            contentSpacing = 4.dp,
+        ) {
+            TextComposer(textField, onTextChange, onSend, compact = false)
+            LocaleRow(locale, onLocaleChange, showHint = true)
+        }
+        PanelCard(
+            label = stringResource(R.string.keyboard_section_modifiers),
+            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+            contentSpacing = 0.dp,
+        ) {
+            ModifierRow(controller, height = 34.dp)
+        }
         // Weighted rows always share the height that is left, so a long draft
         // or a warning line shrinks the caps instead of pushing the last row
-        // behind the bottom bar.
+        // behind the bottom bar. The function/navigation card and the letter
+        // card keep the old 4:5 row proportions.
         Column(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             // Function and navigation keys stay at the top, closest to the
             // status bar, and the letter block sits at the bottom where the
             // thumbs already are. Typing words is the common case, so the
             // keys that are used all the time must be the easiest to reach.
-            for (row in KeyboardLayouts.functionRows()) {
-                KeyRow(row, controller, Modifier.weight(1f))
+            PanelCard(
+                label = stringResource(R.string.keyboard_section_keys),
+                modifier = Modifier
+                    .weight(4f)
+                    .fillMaxWidth(),
+                fillHeight = true,
+                contentPadding = PaddingValues(6.dp),
+                contentSpacing = 4.dp,
+            ) {
+                for (row in KeyboardLayouts.functionRows()) {
+                    KeyRow(row, controller, Modifier.weight(1f))
+                }
+                KeyRow(KeyboardLayouts.navigationRow(), controller, Modifier.weight(1f))
+                KeyRow(KeyboardLayouts.arrowRow(), controller, Modifier.weight(1f))
             }
-            KeyRow(KeyboardLayouts.navigationRow(), controller, Modifier.weight(1f))
-            KeyRow(KeyboardLayouts.arrowRow(), controller, Modifier.weight(1f))
-            LetterRows(locale, controller)
+            PanelCard(
+                label = stringResource(R.string.keyboard_section_letters),
+                modifier = Modifier
+                    .weight(5f)
+                    .fillMaxWidth(),
+                fillHeight = true,
+                contentPadding = PaddingValues(6.dp),
+                contentSpacing = 4.dp,
+            ) {
+                LetterRows(locale, controller)
+            }
         }
     }
 }
@@ -145,31 +179,49 @@ private fun LandscapeKeyboard(
             modifier = Modifier
                 .weight(0.5f)
                 .fillMaxHeight(),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            TextComposer(textField, onTextChange, onSend, compact = true)
-            LocaleRow(locale, onLocaleChange, showHint = false)
-            ModifierRow(controller, height = 32.dp)
+            PanelCard(
+                label = stringResource(R.string.keyboard_section_text),
+                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                contentSpacing = 4.dp,
+            ) {
+                TextComposer(textField, onTextChange, onSend, compact = true)
+                LocaleRow(locale, onLocaleChange, showHint = false)
+            }
+            PanelCard(
+                label = stringResource(R.string.keyboard_section_modifiers),
+                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                contentSpacing = 0.dp,
+            ) {
+                ModifierRow(controller, height = 30.dp)
+            }
             // Function keys stay on the left as asked; navigation and arrow
             // keys are secondary and the Pad already carries the arrows, so
             // landscape drops them rather than shrinking every row into an
             // untappable strip.
-            Column(
+            PanelCard(
+                label = stringResource(R.string.keyboard_section_keys),
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(3.dp),
+                fillHeight = true,
+                contentPadding = PaddingValues(6.dp),
+                contentSpacing = 3.dp,
             ) {
                 for (row in KeyboardLayouts.functionRows()) {
                     KeyRow(row, controller, Modifier.weight(1f), fontSize = 10.sp)
                 }
             }
         }
-        Column(
+        PanelCard(
+            label = stringResource(R.string.keyboard_section_letters),
             modifier = Modifier
                 .weight(1f)
                 .fillMaxHeight(),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
+            fillHeight = true,
+            contentPadding = PaddingValues(6.dp),
+            contentSpacing = 4.dp,
         ) {
             LetterRows(locale, controller)
         }
