@@ -9,11 +9,11 @@ import org.junit.Test
  * The return-after-teardown paths, without Android or a socket.
  *
  * Every "false" from [SessionLifecycle.start] means the connection is already
- * up; the bug this guards against is a bind-only service that never connects.
+ * up; the bug this guards against is a bound-only service that never connects.
  */
 class SessionLifecycleTest {
     @Test
-    fun aColdStartWithoutAPairingNeverStartsAForegroundService() {
+    fun aColdStartWithoutAPairingShowsThePairingForm() {
         assertEquals(
             SessionResume.NoPairing,
             SessionLifecycle().resume(hasStoredPairing = false),
@@ -21,7 +21,7 @@ class SessionLifecycleTest {
     }
 
     @Test
-    fun aColdStartWithAPairingGoesForegroundAndConnects() {
+    fun aColdStartWithAPairingConnects() {
         assertEquals(
             SessionResume.Connect,
             SessionLifecycle().resume(hasStoredPairing = true),
@@ -29,7 +29,7 @@ class SessionLifecycleTest {
     }
 
     @Test
-    fun aReturnToALiveSessionDoesNotRestartTheForegroundService() {
+    fun aReturnToALiveSessionDoesNotReconnect() {
         val lifecycle = SessionLifecycle()
 
         assertEquals(SessionResume.Connect, lifecycle.resume(hasStoredPairing = true))
@@ -56,21 +56,21 @@ class SessionLifecycleTest {
     }
 
     @Test
-    fun aHostQuitWhileBackgroundedReconnectsWhenTheUiReturns() {
+    fun aHostQuitStopsOnceAndTheReturnReconnects() {
         val lifecycle = SessionLifecycle()
 
         assertTrue(lifecycle.start())
         lifecycle.connected()
-        assertTrue("a Host quit stops the service once", lifecycle.disconnected())
+        assertTrue("a Host quit stops the Session once", lifecycle.disconnected())
 
-        // The Activity returns: onStart starts the service again, and this
-        // must open a new connection instead of spinning forever.
+        // The Activity returns: a bind resumes, and this must open a new
+        // connection instead of spinning forever.
         assertTrue(lifecycle.start())
         lifecycle.connected()
     }
 
     @Test
-    fun aNotificationDisconnectStopsOnceAndTheReturnReconnects() {
+    fun aUserDisconnectStopsOnceAndAFreshStartReconnects() {
         val lifecycle = SessionLifecycle()
 
         assertTrue(lifecycle.start())
@@ -78,7 +78,7 @@ class SessionLifecycleTest {
         assertTrue("the Disconnect action ends the Session", lifecycle.disconnect())
         assertFalse("stopping twice is a no-op", lifecycle.disconnect())
 
-        assertTrue("returning to the app starts a new Session", lifecycle.start())
+        assertTrue("a fresh start opens a new Session", lifecycle.start())
     }
 
     @Test

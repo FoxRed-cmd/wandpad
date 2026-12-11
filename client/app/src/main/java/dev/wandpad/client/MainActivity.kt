@@ -8,7 +8,6 @@ import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.net.Uri
-import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
 import android.util.Log
@@ -153,8 +152,8 @@ class MainActivity : ComponentActivity() {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
             val binder = service as? SessionService.LocalBinder ?: return
             sessionBinder = binder
-            // A bind-only service must decide for itself whether a stored
-            // Pairing needs a foreground Session. No Pairing means the form.
+            // The Session exists only while the Activity is bound; ask it to
+            // connect the stored Pairing (or show the Pairing form).
             binder.resume()
         }
 
@@ -162,10 +161,6 @@ class MainActivity : ComponentActivity() {
             sessionBinder = null
         }
     }
-
-    private val notifications = registerForActivityResult(
-        ActivityResultContracts.RequestPermission(),
-    ) { /* The Session works either way; the notification is just less visible. */ }
 
     private val cameraPermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -191,7 +186,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        requestNotificationPermission()
         setContent {
             val store = remember {
                 PairingStore(
@@ -240,9 +234,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        // Bind only. [SessionService.resume] goes foreground only when a
-        // stored Pairing exists; a cold start without one must never start
-        // and immediately stop a foreground service (the CP2 ANR).
+        // Bind only: the Session lives no longer than this binding. A stored
+        // Pairing connects from [SessionService.resume].
         if (!binding) {
             binding = bindService(
                 Intent(this, SessionService::class.java),
@@ -253,6 +246,10 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        // Stop the Session before the binding goes away: release held keys,
+        // cancel pairing/retries and close the socket. Reopening the app
+        // reconnects the stored Host.
+        sessionBinder?.pause()
         if (binding) {
             unbindService(serviceConnection)
             binding = false
@@ -262,9 +259,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startSession() {
-        // The button is only shown once a Pairing exists; reconnect starts the
-        // foreground Session with a fresh attempt budget. The bound service
-        // already owns the saved credential.
+        // The button is only shown once a Pairing exists; reconnect starts a
+        // fresh attempt budget on the bound service.
         sessionBinder?.reconnect()
     }
 
@@ -309,17 +305,7 @@ class MainActivity : ComponentActivity() {
 
     private fun startPairing(request: PairingRequest) {
         pairingMessage = null
-        startForegroundService(SessionService.pairIntent(this, request))
-    }
-
-    private fun requestNotificationPermission() {
-        if (
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
-            PackageManager.PERMISSION_GRANTED
-        ) {
-            notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
-        }
+        sessionBinder?.pair(request)
     }
 }
 

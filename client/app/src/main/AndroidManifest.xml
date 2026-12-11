@@ -2,15 +2,11 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.INTERNET" />
-    <!-- Android 14+ accepts one of a small set of normal permissions as the
-         justification for a connectedDevice foreground service, in addition
-         to FOREGROUND_SERVICE_CONNECTED_DEVICE. The Session is a network
-         connection to the Host. -->
+    <!-- The Session is bound to the visible Activity. It keeps a
+         high-performance Wi-Fi lock while connected, so WAKE_LOCK is still
+         needed; there is no foreground service or notification. -->
     <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
-    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- QR pairing. Denial falls back to the manual 6-digit code path. -->
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
@@ -35,8 +31,7 @@
 
         <service
             android:name=".session.SessionService"
-            android:exported="false"
-            android:foregroundServiceType="connectedDevice" />
+            android:exported="false" />
     </application>
 
 </manifest>
