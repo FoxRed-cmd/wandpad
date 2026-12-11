@@ -91,9 +91,16 @@
     <string name="pad_arrow_up">Стрелка вверх</string>
     <string name="pad_arrow_down">Стрелка вниз</string>
     <string name="pad_arrow_right">Стрелка вправо</string>
+    <string name="pad_section_media">Медиа</string>
+    <string name="pad_section_settings">Настройки</string>
+    <string name="pad_section_touchpad">Тачпад</string>
     <string name="keyboard_tab_pad">Pad</string>
     <string name="keyboard_tab_keyboard">Клавиатура</string>
     <string name="keyboard_hint">Тап: след. · Удерж.: фиксация</string>
+    <string name="keyboard_section_text">Текст и раскладка</string>
+    <string name="keyboard_section_modifiers">Модификаторы</string>
+    <string name="keyboard_section_keys">Клавиши</string>
+    <string name="keyboard_section_letters">Буквы</string>
     <string name="keyboard_text_label">Текст</string>
     <string name="keyboard_text_send">Отправить</string>
     <string name="keyboard_text_degraded">Этот Host умеет печатать только свою раскладку: смешанные языки и эмодзи могут не дойти.</string>

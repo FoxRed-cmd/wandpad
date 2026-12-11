@@ -91,9 +91,16 @@
     <string name="pad_arrow_up">Arrow up</string>
     <string name="pad_arrow_down">Arrow down</string>
     <string name="pad_arrow_right">Arrow right</string>
+    <string name="pad_section_media">Media</string>
+    <string name="pad_section_settings">Settings</string>
+    <string name="pad_section_touchpad">Touchpad</string>
     <string name="keyboard_tab_pad">Pad</string>
     <string name="keyboard_tab_keyboard">Keyboard</string>
     <string name="keyboard_hint">Tap: next key · Hold: lock</string>
+    <string name="keyboard_section_text">Text and layout</string>
+    <string name="keyboard_section_modifiers">Modifiers</string>
+    <string name="keyboard_section_keys">Keys</string>
+    <string name="keyboard_section_letters">Letters</string>
     <string name="keyboard_text_label">Text</string>
     <string name="keyboard_text_send">Send</string>
     <string name="keyboard_text_degraded">This Host can type only its own layout: mixed scripts and emoji may not arrive.</string>

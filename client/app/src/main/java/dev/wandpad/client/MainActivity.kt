@@ -94,6 +94,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
@@ -142,6 +143,7 @@ import dev.wandpad.client.session.SessionState
 import dev.wandpad.client.session.TakeoverPhase
 import dev.wandpad.client.ui.LocalWandpadAccents
 import dev.wandpad.client.ui.LocalWandpadDark
+import dev.wandpad.client.ui.PanelCard
 import dev.wandpad.client.ui.ThemeMode
 import dev.wandpad.client.ui.ThemeSettings
 import dev.wandpad.client.ui.WandpadTheme
@@ -1843,7 +1845,7 @@ private fun PadScreen(
                     modifier = Modifier
                         .width(controlsWidth)
                         .fillMaxHeight(),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     // In landscape the status lives here instead of a full-width
                     // top bar, so the Pad can use the whole height.
@@ -1860,7 +1862,7 @@ private fun PadScreen(
                         onPreferencesChange = onPreferencesChange,
                         onMedia = onMedia,
                         controller = controller,
-                        columns = 3,
+                        compact = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
                     Spacer(Modifier.weight(1f))
@@ -1882,17 +1884,18 @@ private fun PadScreen(
             }
         }
     } else {
-        Column(modifier = modifier.padding(horizontal = 8.dp)) {
+        Column(
+            modifier = modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
             PadControlsHeader(
                 mediaState = mediaState,
                 preferences = preferences,
                 onPreferencesChange = onPreferencesChange,
                 onMedia = onMedia,
                 controller = controller,
-                columns = 6,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 4.dp, bottom = 2.dp),
+                compact = false,
+                modifier = Modifier.fillMaxWidth(),
             )
             PadSurface(
                 preferences = preferences,
@@ -1900,15 +1903,12 @@ private fun PadScreen(
                 onCommand = onCommand,
                 modifier = Modifier
                     .weight(1f)
-                    .fillMaxWidth()
-                    .padding(vertical = 4.dp),
+                    .fillMaxWidth(),
             )
             if (keyboardAvailable) {
                 PadArrowRow(
                     controller = controller,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(bottom = 4.dp),
+                    modifier = Modifier.fillMaxWidth(),
                 )
             }
         }
@@ -1923,32 +1923,61 @@ private fun PadControlsHeader(
     onPreferencesChange: (PadPreferences) -> Unit,
     onMedia: (MediaAction) -> Unit,
     controller: KeyboardController,
-    columns: Int,
+    compact: Boolean,
     modifier: Modifier = Modifier,
 ) {
+    val contentPadding = PaddingValues(
+        horizontal = 8.dp,
+        vertical = if (compact) 6.dp else 8.dp,
+    )
     Column(
         modifier = modifier,
-        verticalArrangement = Arrangement.spacedBy(4.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        CompactMediaControls(
-            state = mediaState,
-            onAction = onMedia,
-            modifier = Modifier.fillMaxWidth(),
-            columns = columns,
-        )
+        PanelCard(
+            label = stringResource(R.string.pad_section_media),
+            contentPadding = contentPadding,
+            contentSpacing = 4.dp,
+        ) {
+            // A single row keeps the landscape column short enough for the Pad
+            // and the arrow card to stay on screen without scrolling.
+            CompactMediaControls(
+                state = mediaState,
+                onAction = onMedia,
+                modifier = Modifier.fillMaxWidth(),
+                columns = 6,
+                keySize = if (compact) 40.dp else 44.dp,
+            )
+        }
         // A modifier locked on the keyboard stays down for Shift+click, so the
         // Pad must show it and let a tap lift it; otherwise every Pad click is
         // silently modified.
-        LockedModifierBar(controller = controller)
-        PadSettingsBar(
-            preferences = preferences,
-            onPreferencesChange = onPreferencesChange,
-            modifier = Modifier.fillMaxWidth(),
-        )
+        if (controller.state.locked.isNotEmpty()) {
+            PanelCard(
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+            ) {
+                LockedModifierBar(controller = controller)
+            }
+        }
+        PanelCard(
+            label = stringResource(R.string.pad_section_settings),
+            contentPadding = contentPadding,
+        ) {
+            PadSettingsBar(
+                preferences = preferences,
+                onPreferencesChange = onPreferencesChange,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
     }
 }
 
-/** The large touch surface, with only the corner radius and background around it. */
+/**
+ * The large touch surface in a quiet frame: a tonal inner area carries the
+ * Pad and a small label marks it as a distinct region. The frame does not
+ * change how PadView reads gestures; the inset is the only part it does not
+ * receive.
+ */
 @Composable
 private fun PadSurface(
     preferences: PadPreferences,
@@ -1956,26 +1985,46 @@ private fun PadSurface(
     onCommand: (PadCommand) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    Box(
-        modifier = modifier
-            .clip(RoundedCornerShape(20.dp))
-            .background(MaterialTheme.colorScheme.surfaceVariant),
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(20.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
     ) {
-        AndroidView(
-            factory = { context ->
-                PadView(context).also { view ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(5.dp)
+                .clip(RoundedCornerShape(16.dp))
+                .background(MaterialTheme.colorScheme.surfaceContainer),
+        ) {
+            AndroidView(
+                factory = { context ->
+                    PadView(context).also { view ->
+                        view.updatePreferences(preferences)
+                        view.pinchEnabled = keyboardAvailable
+                        view.onCommand = onCommand
+                    }
+                },
+                update = { view ->
                     view.updatePreferences(preferences)
                     view.pinchEnabled = keyboardAvailable
                     view.onCommand = onCommand
-                }
-            },
-            update = { view ->
-                view.updatePreferences(preferences)
-                view.pinchEnabled = keyboardAvailable
-                view.onCommand = onCommand
-            },
-            modifier = Modifier.fillMaxSize(),
-        )
+                },
+                modifier = Modifier.fillMaxSize(),
+            )
+            // A hint for the eye only: PadView already announces itself as the
+            // touch surface, so the duplicate label stays out of TalkBack.
+            Text(
+                text = stringResource(R.string.pad_section_touchpad),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(10.dp)
+                    .clearAndSetSemantics {},
+            )
+        }
     }
 }
 
@@ -1991,7 +2040,7 @@ private fun PadSettingsBar(
     modifier: Modifier = Modifier,
 ) {
     Row(
-        modifier = modifier.padding(horizontal = 2.dp),
+        modifier = modifier,
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(2.dp),
     ) {
@@ -2166,21 +2215,26 @@ private fun PadArrowRow(
     controller: KeyboardController,
     modifier: Modifier = Modifier,
 ) {
-    Row(
+    PanelCard(
         modifier = modifier,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-        verticalAlignment = Alignment.CenterVertically,
+        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
     ) {
-        KeyboardLayouts.arrowRow().zip(PAD_ARROWS) { key, arrow ->
-            KeyCap(
-                key = key,
-                controller = controller,
-                modifier = Modifier.weight(1f),
-                height = 44.dp,
-                corner = 12.dp,
-                contentDescription = stringResource(arrow.labelRes),
-                icon = arrow.icon,
-            )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            KeyboardLayouts.arrowRow().zip(PAD_ARROWS) { key, arrow ->
+                KeyCap(
+                    key = key,
+                    controller = controller,
+                    modifier = Modifier.weight(1f),
+                    height = 44.dp,
+                    corner = 12.dp,
+                    contentDescription = stringResource(arrow.labelRes),
+                    icon = arrow.icon,
+                )
+            }
         }
     }
 }

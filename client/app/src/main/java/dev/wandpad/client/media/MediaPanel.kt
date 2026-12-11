@@ -41,6 +41,7 @@ import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import dev.wandpad.client.R
 import dev.wandpad.client.protocol.MediaAction
@@ -71,6 +72,9 @@ private val MEDIA_ORDER = listOf(
  * without media and a Host whose backend cannot inject media keys. The Host
  * would reject such a Command and close the Session, so the strip never sends
  * one.
+ *
+ * [columns] and [keySize] let the Pad keep the strip on one compact row in the
+ * short landscape column without dropping any control.
  */
 @Composable
 fun CompactMediaControls(
@@ -78,6 +82,7 @@ fun CompactMediaControls(
     onAction: (MediaAction) -> Unit,
     modifier: Modifier = Modifier,
     columns: Int = MEDIA_ORDER.size,
+    keySize: Dp = 44.dp,
 ) {
     val hold = remember { MediaHoldController() }
     Column(
@@ -92,7 +97,7 @@ fun CompactMediaControls(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 for (control in row) {
-                    MediaKey(control, state.available, hold, onAction)
+                    MediaKey(control, state.available, hold, onAction, keySize)
                 }
             }
         }
@@ -137,6 +142,7 @@ private fun MediaKey(
     enabled: Boolean,
     hold: MediaHoldController,
     onAction: (MediaAction) -> Unit,
+    keySize: Dp,
 ) {
     val view = LocalView.current
     val latestAction by rememberUpdatedState(onAction)
@@ -153,7 +159,7 @@ private fun MediaKey(
     }
     Box(
         modifier = Modifier
-            .size(44.dp)
+            .size(keySize)
             .clip(CircleShape)
             .background(container)
             .clearAndSetSemantics {
