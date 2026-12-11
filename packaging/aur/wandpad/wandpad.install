@@ -20,6 +20,10 @@ reverse exactly that.
 Then launch "Wandpad" from the application menu, or enable autostart in
 Settings.
 
+If ufw or firewalld is enabled, allow the Host TCP port (17321 by default,
+or the port in config.toml). Without that rule the phone cannot reach the
+Host and no pairing prompt appears. `wandpad setup` prints the exact command.
+
 Full instructions: /usr/share/doc/wandpad/linux.md
 EOF
 }

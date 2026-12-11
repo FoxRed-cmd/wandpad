@@ -26,7 +26,10 @@ use wandpad::ipc_protocol::{
 };
 use wandpad::live::HostHandles;
 use wandpad::net::{DisconnectHandle, Server};
-use wandpad::pairing::{PairDecision, PairSubmission, PairingManager, PairingOffer};
+use wandpad::pairing::{
+    HostAdvertisement, PairDecision, PairSubmission, PairingManager, PairingOffer,
+    discover_lan_address,
+};
 use wandpad::proto::Capability;
 use wandpad::session::SessionConfig;
 use wandpad::settings::{ConfigField, ConfigHandle};
@@ -889,7 +892,7 @@ fn pairing_start_creates_an_offer_and_cancel_ends_it_over_the_channel() {
     assert_eq!(offer.code_display.len(), 7);
     assert!(offer.uri.starts_with("wandpad://pair?"));
     assert!(offer.uri.contains("token="));
-    assert_eq!(offer.host, snapshot.advertisement.host);
+    assert_eq!(offer.host, core.pairing.advertisement().host);
     assert_eq!(offer.port, core.address.port());
     assert!(offer.expires_in_secs <= 120 && offer.expires_in_secs > 0);
 
@@ -904,6 +907,54 @@ fn pairing_start_creates_an_offer_and_cancel_ends_it_over_the_channel() {
         )
     });
     assert!(core.pairing.current_pairing(Instant::now()).is_none());
+}
+
+#[test]
+fn starting_a_pairing_refreshes_a_stale_discovered_address() {
+    let core = Core::start("ipc-pairing-refresh", None);
+    let stale = core.pairing.advertisement();
+    core.pairing.configure(HostAdvertisement {
+        host: "203.0.113.9".to_owned(),
+        ..stale
+    });
+
+    let mut client = Client::connect(&core.name).expect("connect the window");
+    assert_eq!(
+        client.pairing_start().expect("start a pairing offer"),
+        "pairing offer created"
+    );
+
+    let expected = discover_lan_address();
+    let offer = core
+        .pairing
+        .current_pairing(Instant::now())
+        .expect("the offer is live");
+    assert_eq!(core.pairing.advertisement().host, expected);
+    assert_eq!(offer.host, expected);
+}
+
+#[test]
+fn an_explicit_advertisement_is_kept_when_an_offer_starts() {
+    let core = Core::start("ipc-pairing-pinned", None);
+    let pinned = core.pairing.advertisement();
+    core.pairing.configure(HostAdvertisement {
+        host: "203.0.113.9".to_owned(),
+        ..pinned
+    });
+    core.pairing.pin_advertisement();
+
+    let mut client = Client::connect(&core.name).expect("connect the window");
+    assert_eq!(
+        client.pairing_start().expect("start a pairing offer"),
+        "pairing offer created"
+    );
+
+    let offer = core
+        .pairing
+        .current_pairing(Instant::now())
+        .expect("the offer is live");
+    assert_eq!(core.pairing.advertisement().host, "203.0.113.9");
+    assert_eq!(offer.host, "203.0.113.9");
 }
 
 #[test]

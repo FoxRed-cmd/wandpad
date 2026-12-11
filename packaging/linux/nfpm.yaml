@@ -42,7 +42,8 @@ description: |
   /var/lib/wandpad/setup-state.json; the pre-remove hook runs
   `wandpad setup --remove` to delete that rule and those memberships before
   the package is removed. Full text on GNOME/KDE also needs xdg-desktop-portal
-  and its desktop backend.
+  and its desktop backend. If ufw or firewalld is enabled, allow the Host TCP
+  port (17321 by default) or the phone cannot reach the Host.
 
   The package installs the headless core (`wandpad`) and the GTK4/libadwaita
   window (`wandpad-window`); the desktop entry launches the core, which opens

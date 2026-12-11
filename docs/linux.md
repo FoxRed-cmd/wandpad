@@ -37,6 +37,42 @@ reverses exactly that record. The package pre-remove hooks run the same command
 before the binary is deleted, so removing a package does not leave the rule or
 the memberships behind.
 
+## Firewall and the advertised address
+
+The Host listens on TCP **17321** by default. A host firewall that is enabled
+with a default-deny policy still lets the process listen, but it drops the
+Client's first connection, so the phone looks like it never reaches the Host
+and the Allow/Deny dialog never appears. Setup prints a reminder when it finds
+ufw or firewalld active; allow the port once, using the port from
+`config.toml` if it was changed:
+
+```sh
+sudo ufw allow 17321/tcp                  # ufw
+sudo firewall-cmd --permanent \
+  --add-port=17321/tcp                    # firewalld
+sudo firewall-cmd --reload
+```
+
+The QR and the manual hint advertise the IPv4 address of the default route,
+but never loopback, link-local or a virtual interface (VPN, Docker, libvirt,
+WireGuard and similar). The address is resolved again when **Create 6-digit
+code** starts an offer, so a login autostart that ran before the network came
+up does not keep `127.0.0.1`. Override the choice when the physical LAN is not
+the default route:
+
+```sh
+wandpad --advertise 192.168.3.33
+```
+
+or persist it in `$XDG_CONFIG_HOME/wandpad/config.toml`:
+
+```toml
+advertise = "192.168.3.33"
+```
+
+An explicit override is kept for every offer. The Pair page shows the address
+that will be encoded in the QR.
+
 ## The Host window
 
 Every artifact installs the same two binaries side by side: `wandpad`, the

@@ -35,6 +35,14 @@ pub struct Cli {
     #[arg(long)]
     pub port: Option<u16>,
 
+    /// Address the QR and manual pairing hint advertise.
+    ///
+    /// Overrides the saved Host config for this run. Without it, the Host
+    /// discovers the LAN address of the default route each time an offer
+    /// starts, skipping VPN, container and loopback interfaces.
+    #[arg(long, value_name = "HOST")]
+    pub advertise: Option<String>,
+
     /// Start hidden even when "Start minimized" is off.
     ///
     /// Used by the autostart entries; a normal `wandpad` launch shows the
@@ -89,7 +97,13 @@ pub fn run() -> ExitCode {
         Some(Command::Disconnect) => disconnect(),
         Some(Command::Pair) => pair(),
         Some(Command::Setup { dry_run, remove }) => setup::run(dry_run, remove),
-        None => host(cli.port, cli.input, cli.minimized, cli.from_window),
+        None => host(
+            cli.port,
+            cli.advertise,
+            cli.input,
+            cli.minimized,
+            cli.from_window,
+        ),
     }
 }
 
@@ -140,6 +154,7 @@ fn start_hidden(config: &Config, minimized_flag: bool) -> bool {
 /// Start the Host, or ask the one that already owns this user's lock to show.
 fn host(
     port_override: Option<u16>,
+    advertise_override: Option<String>,
     input: BackendChoice,
     minimized: bool,
     from_window: bool,
@@ -192,15 +207,30 @@ fn host(
             return ExitCode::FAILURE;
         }
     };
+    // A configured or command-line address is an explicit choice and must
+    // survive later offer refreshes; otherwise start with the current guess and
+    // resolve it again when the user asks for a code (a login autostart may
+    // beat the network).
+    let advertise_override = advertise_override
+        .or_else(|| config.advertise.clone())
+        .map(|host| host.trim().to_owned())
+        .filter(|host| !host.is_empty());
     let advertisement = HostAdvertisement {
-        host: pairing::discover_lan_address(),
+        host: advertise_override
+            .clone()
+            .unwrap_or_else(pairing::discover_lan_address),
         port,
         fingerprint: identity.fingerprint().colon_hex(),
         name: "wandpad".to_owned(),
     };
     let pairing = match PairingManager::load(config_dir.join(PAIRINGS_FILE), advertisement.clone())
     {
-        Ok(pairing) => Arc::new(pairing),
+        Ok(pairing) => {
+            if advertise_override.is_some() {
+                pairing.pin_advertisement();
+            }
+            Arc::new(pairing)
+        }
         Err(error) => {
             eprintln!("wandpad: {error}");
             return ExitCode::FAILURE;
@@ -673,6 +703,13 @@ mod tests {
     fn port_is_configurable() {
         let cli = Cli::try_parse_from(["wandpad", "--port", "18000"]).expect("port parses");
         assert_eq!(cli.port, Some(18000));
+    }
+
+    #[test]
+    fn the_advertised_address_can_be_overridden() {
+        let cli = Cli::try_parse_from(["wandpad", "--advertise", "192.168.1.10"])
+            .expect("advertise parses");
+        assert_eq!(cli.advertise.as_deref(), Some("192.168.1.10"));
     }
 
     #[test]

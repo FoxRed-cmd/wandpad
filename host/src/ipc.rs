@@ -158,6 +158,15 @@ pub fn dispatch_set(field: &str, value: &Value, handles: &HostHandles) -> Server
 pub fn dispatch_pairing(command: PairingCommand<'_>, handles: &HostHandles) -> ServerMessage {
     match command {
         PairingCommand::Start => {
+            // A login autostart can start before the network is up. Resolve
+            // the address again at the moment the user asks for a code, so the
+            // QR never keeps the loopback fallback from the early startup. An
+            // explicit override is pinned and stays untouched.
+            if !handles.pairing().advertisement_is_pinned() {
+                handles
+                    .pairing()
+                    .set_advertised_host(crate::pairing::discover_lan_address());
+            }
             handles.pairing().start_pairing(Instant::now());
             reply("pairing offer created")
         }

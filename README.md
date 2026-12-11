@@ -71,6 +71,13 @@ window). Then grant the Wayland input permission once and log out and back in:
 wandpad setup
 ```
 
+If a host firewall is enabled (ufw, firewalld), also allow the Host port
+**17321/tcp**, or the phone cannot reach the Host and no pairing prompt
+appears. Switch off the firewall for the LAN or add the rule; `wandpad setup`
+prints the exact command when it detects one. An explicit
+`--advertise 192.168.3.33` (or `advertise = "…"` in `config.toml`) overrides
+the discovered QR address.
+
 On X11 the Host types text natively. On Wayland it uses the XWayland clipboard
 bridge on GNOME/KDE (no focus blinking, no portal dialog), data-control on
 wlroots, and `wl-clipboard` as a fallback. Details: [docs/linux.md](docs/linux.md)

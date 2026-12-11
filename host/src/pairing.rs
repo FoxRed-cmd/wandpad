@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::fs;
 use std::io;
-use std::net::{IpAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -282,6 +282,9 @@ struct Attempts {
 #[derive(Debug)]
 struct State {
     advertisement: HostAdvertisement,
+    /// True when the Host was started with an explicit address override, so
+    /// starting an offer must not replace it with a discovered one.
+    advertisement_pinned: bool,
     offer: Option<PairingOffer>,
     /// Wrong submissions against the current offer; five expire it.
     offer_attempts: u32,
@@ -358,6 +361,7 @@ impl PairingManager {
         Self {
             state: Mutex::new(State {
                 advertisement,
+                advertisement_pinned: false,
                 offer: None,
                 offer_attempts: 0,
                 pending: None,
@@ -381,6 +385,26 @@ impl PairingManager {
     /// Update the address/name advertised by the next offer.
     pub fn configure(&self, advertisement: HostAdvertisement) {
         self.lock().advertisement = advertisement;
+    }
+
+    /// Keep this advertisement even when an offer starts.
+    ///
+    /// The Host sets this only when the user supplied an explicit
+    /// `--advertise`/config override; otherwise each offer refreshes the
+    /// discovered LAN address so a login autostart can advertise the network
+    /// that came up after the core started.
+    pub fn pin_advertisement(&self) {
+        self.lock().advertisement_pinned = true;
+    }
+
+    /// Whether the advertisement is an explicit override that offers must keep.
+    pub fn advertisement_is_pinned(&self) -> bool {
+        self.lock().advertisement_pinned
+    }
+
+    /// Replace only the advertised host, keeping the port and identity.
+    pub fn set_advertised_host(&self, host: String) {
+        self.lock().advertisement.host = host;
     }
 
     /// A listener that receives a pairing id after a successful revoke.
@@ -1068,18 +1092,184 @@ fn record_failure(
     Some(wait)
 }
 
-/// A best-effort LAN address for the manual-path instructions.
+/// One IPv4 address and the interface name it belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InterfaceAddress {
+    name: String,
+    address: Ipv4Addr,
+}
+
+/// A best-effort LAN address for the QR and the manual-path instructions.
+///
+/// The default route is the first choice, but a VPN or container can own it
+/// (`tun0`, `wg0`, `happ-xray`, `docker0`, …). In that case the source address
+/// of the route is rejected and a physical interface on the machine is used
+/// instead. Loopback and link-local addresses are never advertised. An
+/// explicit `--advertise`/config override bypasses this function entirely.
 pub fn discover_lan_address() -> String {
-    let discovered = UdpSocket::bind("0.0.0.0:0")
+    select_lan_address(route_address(), &interface_addresses())
+        .map(|address| address.to_string())
+        .unwrap_or_else(|| "127.0.0.1".to_owned())
+}
+
+/// The source address the OS would use for a default route.
+///
+/// Connecting a UDP socket sends no packets; it only selects the interface
+/// the OS would use.
+fn route_address() -> Option<IpAddr> {
+    UdpSocket::bind("0.0.0.0:0")
         .and_then(|socket| {
-            // Connecting a UDP socket sends no packets; it only selects the
-            // interface the OS would use.
             socket.connect("192.0.2.1:9")?;
             socket.local_addr()
         })
         .ok()
-        .map(|address| address.ip().to_string());
-    discovered.unwrap_or_else(|| "127.0.0.1".to_owned())
+        .map(|address| address.ip())
+}
+
+/// Pick one address from the route and the interface table.
+///
+/// The route wins only when its source address is usable and belongs to a
+/// non-virtual interface. Otherwise the best physical interface wins. The
+/// function is pure so the ranking is tested without touching the network.
+fn select_lan_address(route: Option<IpAddr>, interfaces: &[InterfaceAddress]) -> Option<Ipv4Addr> {
+    let route_v4 = route.and_then(usable_v4);
+    let route_is_virtual = route_v4.is_some_and(|route| {
+        interfaces
+            .iter()
+            .find(|interface| interface.address == route)
+            .is_some_and(|interface| is_virtual_interface(&interface.name))
+    });
+    if let Some(route) = route_v4
+        && !route_is_virtual
+    {
+        return Some(route);
+    }
+
+    let mut candidates: Vec<&InterfaceAddress> = interfaces
+        .iter()
+        .filter(|interface| usable_v4(IpAddr::V4(interface.address)).is_some())
+        .filter(|interface| !is_virtual_interface(&interface.name))
+        .collect();
+    candidates.sort_by_key(|interface| {
+        (
+            physical_rank(&interface.name),
+            !interface.address.is_private(),
+            interface.address,
+        )
+    });
+    candidates.first().map(|interface| interface.address)
+}
+
+fn usable_v4(address: IpAddr) -> Option<Ipv4Addr> {
+    let IpAddr::V4(address) = address else {
+        return None;
+    };
+    (!address.is_unspecified()
+        && !address.is_loopback()
+        && !address.is_link_local()
+        && !address.is_broadcast()
+        && !address.is_multicast()
+        && !address.is_documentation())
+    .then_some(address)
+}
+
+/// Whether an interface is a tunnel, VPN, container or bridge rather than a
+/// physical LAN link.
+fn is_virtual_interface(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    const VIRTUAL: &[&str] = &[
+        "br-",
+        "clash",
+        "docker",
+        "dummy",
+        "gre",
+        "ham",
+        "happ",
+        "ifb",
+        "ipsec",
+        "mihomo",
+        "nordlynx",
+        "ppp",
+        "proton",
+        "sing",
+        "sit",
+        "tailscale",
+        "tap",
+        "tun",
+        "utun",
+        "vboxnet",
+        "veth",
+        "virbr",
+        "vmnet",
+        "warp",
+        "wg",
+        "xray",
+        "zt",
+    ];
+    name == "lo" || VIRTUAL.iter().any(|prefix| name.starts_with(prefix))
+}
+
+/// Prefer Ethernet, then Wi-Fi, then any other non-virtual interface.
+fn physical_rank(name: &str) -> u8 {
+    let name = name.to_ascii_lowercase();
+    if name.starts_with("en") || name.starts_with("eth") {
+        0
+    } else if name.starts_with("wl") {
+        1
+    } else {
+        2
+    }
+}
+
+/// Enumerate IPv4 addresses of interfaces that are up.
+#[cfg(target_os = "linux")]
+fn interface_addresses() -> Vec<InterfaceAddress> {
+    use std::ffi::CStr;
+
+    let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: `list` is a valid out-pointer; getifaddrs initialises it on
+    // success and leaves it untouched on failure.
+    if unsafe { libc::getifaddrs(&mut list) } != 0 {
+        return Vec::new();
+    }
+
+    let mut addresses = Vec::new();
+    let mut cursor = list;
+    while !cursor.is_null() {
+        // SAFETY: `cursor` points into the list returned by getifaddrs until
+        // freeifaddrs is called below.
+        let entry = unsafe { &*cursor };
+        let flags = entry.ifa_flags;
+        let is_up = flags & libc::IFF_UP as u32 != 0;
+        let is_loopback = flags & libc::IFF_LOOPBACK as u32 != 0;
+        if is_up && !is_loopback && !entry.ifa_addr.is_null() {
+            // SAFETY: `ifa_addr` is a sockaddr owned by the list entry; the
+            // family check below makes the sockaddr_in cast valid.
+            let family = unsafe { (*entry.ifa_addr).sa_family as i32 };
+            if family == libc::AF_INET {
+                // SAFETY: the family is AF_INET, so this is a sockaddr_in.
+                let address = unsafe { &*(entry.ifa_addr as *const libc::sockaddr_in) };
+                let name = unsafe { CStr::from_ptr(entry.ifa_name) }
+                    .to_string_lossy()
+                    .into_owned();
+                addresses.push(InterfaceAddress {
+                    name,
+                    address: Ipv4Addr::from(u32::from_be(address.sin_addr.s_addr)),
+                });
+            }
+        }
+        cursor = entry.ifa_next;
+    }
+    // SAFETY: `list` is the head returned by getifaddrs and is freed once.
+    unsafe { libc::freeifaddrs(list) };
+    addresses
+}
+
+/// Platform-specific enumeration is only needed on Linux; Windows and other
+/// targets use the default-route address directly.
+#[cfg(not(target_os = "linux"))]
+fn interface_addresses() -> Vec<InterfaceAddress> {
+    Vec::new()
 }
 
 /// A stable machine-readable category for a pairing failure.
@@ -1196,6 +1386,105 @@ mod tests {
 
     fn remote() -> IpAddr {
         "192.168.1.50".parse().expect("test address")
+    }
+
+    fn interface(name: &str, address: &str) -> InterfaceAddress {
+        InterfaceAddress {
+            name: name.to_owned(),
+            address: address.parse().expect("test interface address"),
+        }
+    }
+
+    fn ip(address: &str) -> IpAddr {
+        address.parse().expect("test address")
+    }
+
+    #[test]
+    fn a_vpn_route_does_not_beat_a_physical_lan_interface() {
+        let interfaces = [
+            interface("happ-xray", "172.19.0.1"),
+            interface("enp37s0", "192.168.3.33"),
+            interface("lo", "127.0.0.1"),
+        ];
+
+        assert_eq!(
+            select_lan_address(Some(ip("172.19.0.1")), &interfaces),
+            Some("192.168.3.33".parse().expect("address"))
+        );
+    }
+
+    #[test]
+    fn a_physical_default_route_wins() {
+        let interfaces = [
+            interface("enp37s0", "192.168.3.33"),
+            interface("wlan0", "10.0.0.8"),
+        ];
+
+        assert_eq!(
+            select_lan_address(Some(ip("192.168.3.33")), &interfaces),
+            Some("192.168.3.33".parse().expect("address"))
+        );
+    }
+
+    #[test]
+    fn virtual_and_link_local_addresses_are_skipped() {
+        let interfaces = [
+            interface("docker0", "172.17.0.1"),
+            interface("virbr0", "192.168.122.1"),
+            interface("enp37s0", "169.254.10.20"),
+            interface("wlan0", "10.0.0.8"),
+        ];
+
+        assert_eq!(
+            select_lan_address(None, &interfaces),
+            Some("10.0.0.8".parse().expect("address"))
+        );
+    }
+
+    #[test]
+    fn a_usable_route_without_an_interface_entry_is_kept() {
+        assert_eq!(
+            select_lan_address(Some(ip("192.168.3.33")), &[]),
+            Some("192.168.3.33".parse().expect("address"))
+        );
+    }
+
+    #[test]
+    fn a_loopback_or_linked_route_falls_back_to_a_physical_interface() {
+        let interfaces = [interface("enp37s0", "192.168.3.33")];
+
+        assert_eq!(
+            select_lan_address(Some(ip("127.0.0.1")), &interfaces),
+            Some("192.168.3.33".parse().expect("address"))
+        );
+        assert_eq!(
+            select_lan_address(Some(ip("169.254.10.20")), &interfaces),
+            Some("192.168.3.33".parse().expect("address"))
+        );
+    }
+
+    #[test]
+    fn nothing_usable_means_no_address() {
+        let interfaces = [
+            interface("lo", "127.0.0.1"),
+            interface("docker0", "172.17.0.1"),
+            interface("enp37s0", "169.254.10.20"),
+        ];
+
+        assert_eq!(select_lan_address(None, &interfaces), None);
+        assert_eq!(select_lan_address(Some(ip("127.0.0.1")), &interfaces), None);
+    }
+
+    #[test]
+    fn an_explicit_advertisement_can_be_pinned_against_refreshes() {
+        let manager = manager();
+        assert!(!manager.advertisement_is_pinned());
+
+        manager.pin_advertisement();
+        manager.set_advertised_host("10.0.0.2".to_owned());
+
+        assert!(manager.advertisement_is_pinned());
+        assert_eq!(manager.advertisement().host, "10.0.0.2");
     }
 
     fn pair_once(

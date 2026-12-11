@@ -16,6 +16,8 @@ use std::process::{Command, ExitCode, Stdio};
 
 use serde::{Deserialize, Serialize};
 
+use crate::config::{Config, DEFAULT_PORT};
+
 /// The dedicated group. Never the `input` group, which also grants read
 /// access to every keyboard.
 pub const GROUP: &str = "uinput";
@@ -923,6 +925,71 @@ fn print_outcome(outcome: &Outcome) {
     }
 }
 
+/// A host firewall that would silently drop the Client's first connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Firewall {
+    Ufw,
+    Firewalld,
+}
+
+/// Detect an active host firewall without asking for privileges.
+///
+/// Setup cannot inspect the rule list as a normal user, so it reports the
+/// exact command instead of guessing that the port is already open.
+fn active_firewall() -> Option<Firewall> {
+    if command_exists("ufw") && ufw_enabled() {
+        return Some(Firewall::Ufw);
+    }
+    if command_exists("firewall-cmd")
+        && command_succeeds("systemctl", &["is-active", "--quiet", "firewalld"])
+    {
+        return Some(Firewall::Firewalld);
+    }
+    None
+}
+
+fn command_exists(program: &str) -> bool {
+    Command::new(program)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok()
+}
+
+fn ufw_enabled() -> bool {
+    fs::read_to_string("/etc/ufw/ufw.conf")
+        .is_ok_and(|text| text.lines().any(|line| line.trim() == "ENABLED=yes"))
+}
+
+fn configured_port() -> u16 {
+    Config::load()
+        .map(|config| config.port)
+        .unwrap_or(DEFAULT_PORT)
+}
+
+fn firewall_instruction(firewall: Firewall, port: u16) -> String {
+    match firewall {
+        Firewall::Ufw => format!(
+            "Firewall: ufw is enabled. If the Client cannot connect and no pairing prompt \
+             appears, allow the Host port once:\n  sudo ufw allow {port}/tcp"
+        ),
+        Firewall::Firewalld => format!(
+            "Firewall: firewalld is active. If the Client cannot connect and no pairing \
+             prompt appears, allow the Host port once:\n  sudo firewall-cmd --permanent \
+             --add-port={port}/tcp && sudo firewall-cmd --reload"
+        ),
+    }
+}
+
+fn print_firewall_advice() {
+    if let Some(firewall) = active_firewall() {
+        println!();
+        println!("{}", firewall_instruction(firewall, configured_port()));
+    }
+}
+
 fn finish(dry_run: bool, outcome: &Outcome) -> ExitCode {
     if outcome.failed() {
         eprintln!();
@@ -934,6 +1001,7 @@ fn finish(dry_run: bool, outcome: &Outcome) -> ExitCode {
     }
 
     if dry_run {
+        print_firewall_advice();
         println!();
         println!("Dry run only. Run `wandpad setup` to apply these changes.");
         return ExitCode::SUCCESS;
@@ -951,6 +1019,7 @@ fn finish(dry_run: bool, outcome: &Outcome) -> ExitCode {
     }
     let access = probe_after_setup();
     println!("Post-setup check: {}", access_report(&access, changed));
+    print_firewall_advice();
     println!("Verify with:");
     println!("  id -nG | grep -w {GROUP}");
     println!("  ls -l /dev/uinput");
@@ -1615,5 +1684,15 @@ mod tests {
             })
             .expect("a state step");
         assert!(state > usermod, "a failed usermod must not claim the user");
+    }
+
+    #[test]
+    fn firewall_advice_names_the_configured_port_and_the_real_command() {
+        let ufw = firewall_instruction(Firewall::Ufw, 17322);
+        assert!(ufw.contains("sudo ufw allow 17322/tcp"));
+
+        let firewalld = firewall_instruction(Firewall::Firewalld, 18000);
+        assert!(firewalld.contains("firewall-cmd --permanent --add-port=18000/tcp"));
+        assert!(firewalld.contains("firewall-cmd --reload"));
     }
 }

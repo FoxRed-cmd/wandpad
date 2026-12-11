@@ -40,6 +40,12 @@ pub struct Config {
     pub autostart: bool,
     /// Start with the window hidden while the listener keeps running.
     pub start_minimized: bool,
+    /// Explicit address the QR and the manual path advertise.
+    ///
+    /// Unset means discover the LAN address of the default route each time a
+    /// pairing offer starts. Set this (or pass `--advertise`) when the Host
+    /// sits behind a VPN, a container or a NAT that hides the real address.
+    pub advertise: Option<String>,
 }
 
 impl Default for Config {
@@ -50,6 +56,7 @@ impl Default for Config {
             host_layout: DEFAULT_HOST_LAYOUT.to_owned(),
             autostart: false,
             start_minimized: false,
+            advertise: None,
         }
     }
 }
@@ -222,6 +229,7 @@ mod tests {
         assert_eq!(config.host_layout, "us");
         assert!(!config.autostart);
         assert!(!config.start_minimized);
+        assert_eq!(config.advertise, None);
     }
 
     #[test]
@@ -234,6 +242,7 @@ mod tests {
             host_layout: "ru".to_owned(),
             autostart: true,
             start_minimized: true,
+            advertise: Some("192.168.1.10".to_owned()),
         };
 
         config.save_to(&path).expect("save the settings");
