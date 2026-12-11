@@ -35,4 +35,42 @@ class SavedHostsTest {
     fun aClockThatMovedBackwardsDoesNotProduceANegativeAge() {
         assertEquals(HostAgeBucket.JUST_NOW, hostAge(now + 60_000L, now).bucket)
     }
+
+    @Test
+    fun aNewConnectionIsNamedAfterTheLastIpv4Octet() {
+        assertEquals("wandpad 22", defaultConnectionName("192.168.3.22"))
+        assertEquals("wandpad 1", defaultConnectionName("10.0.0.1"))
+        assertEquals("wandpad 7", defaultConnectionName("127.0.0.7"))
+    }
+
+    @Test
+    fun aDnsHostFallsBackToItsOwnName() {
+        assertEquals("wandpad desk.local", defaultConnectionName("desk.local"))
+    }
+
+    @Test
+    fun aBlankOrMalformedHostStillGetsAName() {
+        assertEquals("wandpad", defaultConnectionName("   "))
+        assertEquals("wandpad 999.1.1.1", defaultConnectionName("999.1.1.1"))
+    }
+
+    @Test
+    fun aCustomNameReplacesTheDefaultLabel() {
+        val unnamed = PairingMetadata(
+            pairingId = "pair-1",
+            clientName = "Pixel 9",
+            hostName = "Desk",
+            host = "192.168.1.42",
+            port = 17321,
+            fingerprintHex = "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD",
+            capabilities = emptyList(),
+        )
+
+        assertEquals("wandpad 42", unnamed.connectionLabel)
+        assertEquals("Studio", unnamed.copy(displayName = "Studio").connectionLabel)
+        assertEquals(
+            "wandpad 42",
+            unnamed.copy(displayName = "   ").connectionLabel,
+        )
+    }
 }

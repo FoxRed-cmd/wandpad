@@ -1,5 +1,27 @@
 package dev.wandpad.client.session
 
+/**
+ * The label a newly paired Host gets until the user renames it.
+ *
+ * IPv4 addresses use the last octet, so `192.168.3.22` reads as
+ * `wandpad 22`. A name such as `desk.local` is kept as a suffix, and an empty
+ * address still gets the bare `wandpad` rather than a blank label.
+ */
+fun defaultConnectionName(host: String): String {
+    val trimmed = host.trim()
+    if (trimmed.isEmpty()) {
+        return "wandpad"
+    }
+    val octets = trimmed.split('.')
+    val ipv4 = octets.size == 4 && octets.all { octet ->
+        octet.isNotEmpty() &&
+            octet.length <= 3 &&
+            octet.all(Char::isDigit) &&
+            octet.toInt() in 0..255
+    }
+    return if (ipv4) "wandpad ${octets.last()}" else "wandpad $trimmed"
+}
+
 /** A coarse age bucket for a saved Host's last successful Session. */
 enum class HostAgeBucket {
     NEVER,
