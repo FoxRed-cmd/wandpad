@@ -1,7 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Wandpad</string>
-    <string name="session_title">Session</string>
     <string name="session_connecting">Connecting to Host…</string>
     <string name="session_reconnecting">Reconnecting…</string>
     <string name="session_connected">Connected to %1$s</string>
@@ -32,15 +31,8 @@
     <string name="pair_identity_warning">Compare this fingerprint with the one shown in the Host window. This manual path is lower assurance: the Host must still allow the request, and the pin is saved only after that approval.</string>
     <string name="pair_identity_confirm">Fingerprint matches — continue</string>
     <string name="pair_identity_cancel">Cancel</string>
-    <string name="pair_confirm_notification">Confirm the Host identity</string>
     <string name="pair_cancelled">Pairing cancelled.</string>
     <string name="session_rtt">%1$d ms</string>
-    <string name="session_channel">Session</string>
-    <string name="session_action_disconnect">Disconnect</string>
-    <string name="session_notification_connecting">Connecting…</string>
-    <string name="session_notification_connected">Connected to %1$s</string>
-    <string name="session_notification_busy">%1$s is in use by another Client</string>
-    <string name="session_notification_retrying">Reconnecting in %1$.1f s…</string>
     <string name="session_busy_title">%1$s is in use</string>
     <string name="session_busy_reason">%1$s</string>
     <string name="session_busy_request">Request takeover</string>

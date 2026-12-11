@@ -1,19 +1,13 @@
 package dev.wandpad.client.session
 
-import android.app.Notification
-import android.app.NotificationChannel
-import android.app.NotificationManager
-import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
-import android.content.pm.ServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
 import dev.wandpad.client.BuildConfig
-import dev.wandpad.client.MainActivity
 import dev.wandpad.client.R
 import dev.wandpad.client.pad.PadCommand
 import dev.wandpad.client.protocol.Media
@@ -31,16 +25,16 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 
 /**
- * Keeps the Session alive while the Client is backgrounded.
+ * Owns the one live Session while the Activity is visible.
  *
- * The WebSocket lives here, not in the Activity: the foreground service holds
- * a `connectedDevice` type, a high-performance Wi-Fi lock and a Disconnect
- * action. The UI binds to [state] and never owns the connection.
+ * The service is bound-only: `MainActivity` binds in `onStart` and calls
+ * [pause] in `onStop`, so the WebSocket, held keys, pairing attempt, retries
+ * and Wi-Fi lock never outlive the visible app. There is no foreground
+ * notification and no notification permission.
  *
- * Android may destroy the service while the Activity is backgrounded. The
- * Activity therefore starts it again from `onStart`, and every start request
- * rebuilds or reconnects the [HostConnection] when necessary; this is also the
- * path that resumes after a notification Disconnect or a Host quit.
+ * The UI binds to [state] and never owns the connection. Reopening the app
+ * binds a fresh (or paused) service and [resume] connects the stored Host
+ * again; a deliberate Host close is not retried.
  */
 class SessionService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -62,7 +56,6 @@ class SessionService : Service() {
     private var pinnedHost: PinnedHost? = null
     private var hostPairing: PairingCredentials? = null
     private var wifiLock: WifiManager.WifiLock? = null
-    private var foregroundStarted = false
 
     private val pairingStore by lazy {
         PairingStore(
@@ -71,51 +64,15 @@ class SessionService : Service() {
         )
     }
 
-    /** Main-confined: every mutation happens in [onStartCommand], [publish] or [stopSession]. */
+    /** Main-confined: every mutation happens on the service's main scope. */
     private var stopping = false
 
     /** The user pressed Disconnect: reopening the app must not reconnect by itself. */
     private var userStopped = false
 
-    override fun onCreate() {
-        super.onCreate()
-        createNotificationChannel()
-    }
-
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_DISCONNECT) {
-            disconnect()
-            return START_NOT_STICKY
-        }
-
-        // Reached on launch, Reconnect, and when the UI returns to a service
-        // that Android destroyed while backgrounded. A bind-only recreation
-        // never gets here, which is why MainActivity starts on every onStart.
-        stopping = false
-
-        if (intent?.action == ACTION_PAIR) {
-            startForegroundWithType(
-                buildNotification(getString(R.string.session_notification_connecting)),
-            )
-            acquireWifiLock()
-            startPairing(intent)
-            return START_NOT_STICKY
-        }
-
-        // A started service must go foreground before any work, even if that
-        // work later finds no Pairing. The Activity's cold-start path binds
-        // instead and uses [resume], so it never starts this service at all.
-        startForegroundWithType(
-            buildNotification(getString(R.string.session_notification_connecting)),
-        )
-        acquireWifiLock()
-        scope.launch { connectStored() }
-        return START_NOT_STICKY
-    }
-
     /**
-     * The bound Activity resumed. Connect the stored Pairing only when no
-     * budget was spent and the user did not stop the Session on purpose.
+     * The bound Activity resumed. Connect the stored Pairing only when the
+     * user did not stop the Session on purpose.
      */
     fun resume() {
         if (pairingConnection != null || userStopped || reconnectPolicy.exhausted()) {
@@ -134,10 +91,39 @@ class SessionService : Service() {
         startStoredConnection()
     }
 
+    /**
+     * The Activity is leaving the foreground.
+     *
+     * End the Session without marking it user-stopped, so the next bind
+     * resumes the stored Host. Release held keys while the socket still
+     * exists, then close it and cancel any in-flight pairing or retry. The
+     * bound service is destroyed after the last unbind; [onDestroy] repeats
+     * the cleanup defensively.
+     */
+    fun pause() {
+        // Suppress late callbacks from the socket we are about to close.
+        stopping = true
+        cancelReconnect()
+        reconnectPolicy.reset()
+        pairingConnection?.cancel()
+        pairingConnection = null
+        pairingRequest = null
+        connection?.releaseHeldKeys()
+        connection?.close()
+        connection = null
+        hostPairing = null
+        pinnedHost = null
+        lifecycle.destroyed()
+        releaseWifiLock()
+    }
+
     /** Returning to the app or an explicit tap should not wait out a backoff. */
     private fun startStoredConnection() {
         cancelReconnect()
         stopping = false
+        if (connection == null) {
+            _state.value = SessionState.Connecting
+        }
         scope.launch { connectStored() }
     }
 
@@ -152,15 +138,13 @@ class SessionService : Service() {
             return
         }
         if (credentials == null) {
-            // No pairing, no secret and no plaintext fallback. A bind-only
-            // service stays alive for the Pairing form; a started one stops.
+            // No pairing, no secret and no plaintext fallback. The bound
+            // service stays alive for the Pairing form.
             _state.value = SessionState.Disconnected(
                 getString(R.string.pair_required),
             )
             lifecycle.destroyed()
-            if (foregroundStarted) {
-                stopSession()
-            }
+            stopSession()
             return
         }
 
@@ -168,9 +152,6 @@ class SessionService : Service() {
             SessionResume.NoPairing -> Unit
             SessionResume.AlreadyRunning -> return
             SessionResume.Connect -> {
-                startForegroundWithType(
-                    buildNotification(getString(R.string.session_notification_connecting)),
-                )
                 acquireWifiLock()
                 if (ensureConnection(credentials)) {
                     connection?.connect()
@@ -189,7 +170,6 @@ class SessionService : Service() {
         connection?.close()
         releaseWifiLock()
         scope.cancel()
-        stopForeground(STOP_FOREGROUND_REMOVE)
         super.onDestroy()
     }
 
@@ -197,7 +177,7 @@ class SessionService : Service() {
      * Publish a Session state on the main thread.
      *
      * [HostConnection] calls this from OkHttp reader threads, so it must not
-     * touch notifications, the Wi-Fi lock or [stopping] directly.
+     * touch the Wi-Fi lock or [stopping] directly.
      */
     private fun publish(next: SessionState) {
         scope.launch { applyState(next) }
@@ -210,27 +190,16 @@ class SessionService : Service() {
         }
         _state.value = next
         when (next) {
-            is SessionState.Connecting -> updateNotification(
-                getString(R.string.session_notification_connecting),
-            )
+            is SessionState.Connecting -> Unit
 
             is SessionState.Connected -> {
                 lifecycle.connected()
                 reconnectPolicy.reset()
                 cancelReconnect()
                 markSeen()
-                updateNotification(
-                    getString(R.string.session_notification_connected, next.hostName),
-                )
             }
 
-            is SessionState.Busy -> {
-                // Keep the foreground service alive: the user may ask for a
-                // takeover, and returning to the app must show the same state.
-                updateNotification(
-                    getString(R.string.session_notification_busy, next.hostName),
-                )
-            }
+            is SessionState.Busy -> Unit
 
             is SessionState.Disconnected -> {
                 lifecycle.disconnected()
@@ -245,7 +214,7 @@ class SessionService : Service() {
                     // A rejected, evicted or busy Session must not leave a
                     // half-open connection that makes a later resume think it
                     // is already running. The same is true after the bounded
-                    // auto-connect budget runs out: stop and let the user
+                    // auto-connect budget runs out: wait for the user to
                     // choose a Host or press Reconnect.
                     connection?.close()
                     connection = null
@@ -262,9 +231,7 @@ class SessionService : Service() {
                 }
             }
 
-            is SessionState.ConfirmIdentity -> updateNotification(
-                getString(R.string.pair_confirm_notification),
-            )
+            is SessionState.ConfirmIdentity -> Unit
         }
     }
 
@@ -288,7 +255,6 @@ class SessionService : Service() {
         }
         cancelReconnect()
         val wait = reconnectPolicy.nextDelay()
-        updateNotification(getString(R.string.session_notification_retrying, wait / 1_000.0))
         reconnectJob = scope.launch {
             delay(wait)
             if (stopping) {
@@ -310,7 +276,7 @@ class SessionService : Service() {
         }
     }
 
-    /** User asked to end the Session from the notification or the UI. */
+    /** User asked to end the Session from the UI. */
     fun disconnect() {
         userStopped = true
         cancelReconnect()
@@ -358,9 +324,6 @@ class SessionService : Service() {
             pairingConnection?.cancel()
             pairingConnection = null
             lifecycle.destroyed()
-            startForegroundWithType(
-                buildNotification(getString(R.string.session_notification_connecting)),
-            )
             acquireWifiLock()
             _state.value = SessionState.Connecting
             lifecycle.start()
@@ -396,57 +359,44 @@ class SessionService : Service() {
         connection?.send(Media(action))
     }
 
+    /** End the Session but keep the bound service available to the UI. */
     private fun stopSession() {
         if (stopping) {
             return
         }
         stopping = true
         releaseWifiLock()
-        if (foregroundStarted) {
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            foregroundStarted = false
-            stopSelf()
-        }
     }
 
     /**
      * Run one QR/manual pairing exchange. The secret and the fingerprint pin
      * are stored only after the Host reports a successful `pair_result`.
      */
-    private fun startPairing(intent: Intent) {
-        val host = intent.getStringExtra(EXTRA_HOST) ?: return pairingFailed("The Host address is missing.")
-        val port = intent.getIntExtra(EXTRA_PORT, 0)
-        val token = intent.getStringExtra(EXTRA_TOKEN) ?: return pairingFailed("The 6-digit code is missing.")
-        val hostName = intent.getStringExtra(EXTRA_HOST_NAME) ?: "Wandpad Host"
-        val address = HostAddress.parse("$host:$port")
-            ?: return pairingFailed("The Host address is invalid.")
-        val fingerprint = intent.getStringExtra(EXTRA_FINGERPRINT)?.let {
-            Fingerprint.parse(it) ?: return pairingFailed("The Host fingerprint is invalid.")
-        }
+    fun pair(request: PairingRequest) {
+        val normalized = request.copy(
+            hostName = request.hostName.ifBlank { "Wandpad Host" },
+        )
 
+        stopping = false
         cancelReconnect()
         reconnectPolicy.reset()
         userStopped = false
+        connection?.releaseHeldKeys()
         connection?.close()
         connection = null
         hostPairing = null
+        pinnedHost = null
         pairingConnection?.cancel()
+        acquireWifiLock()
         _state.value = SessionState.Connecting
-        updateNotification(getString(R.string.pair_pairing))
 
-        val request = PairingRequest(
-            address = address,
-            token = token,
-            fingerprint = fingerprint,
-            hostName = hostName,
-        )
-        pairingRequest = request
+        pairingRequest = normalized
         val version = packageManager.getPackageInfo(packageName, 0).versionName ?: BuildConfig.VERSION_NAME
         val attempt = PairingConnection(
             scope = scope,
             clientName = Build.MODEL?.ifBlank { "Android" } ?: "Android",
             clientVersion = version,
-            request = request,
+            request = normalized,
             onOutcome = { outcome -> scope.launch { onPairingOutcome(outcome) } },
             onIdentity = { captured -> scope.launch { onIdentityCaptured(captured) } },
         )
@@ -465,13 +415,11 @@ class SessionService : Service() {
             address = request.address.text,
             fingerprint = fingerprint,
         )
-        updateNotification(getString(R.string.pair_confirm_notification))
     }
 
     fun confirmPairing() {
         val attempt = pairingConnection ?: return
         _state.value = SessionState.Connecting
-        updateNotification(getString(R.string.pair_pairing))
         attempt.confirm()
     }
 
@@ -507,7 +455,6 @@ class SessionService : Service() {
                 lifecycle.start()
                 reconnectPolicy.reset()
                 _state.value = SessionState.Connecting
-                updateNotification(getString(R.string.session_notification_connecting))
                 if (ensureConnection(outcome.credentials)) {
                     connection?.connect()
                 }
@@ -572,19 +519,6 @@ class SessionService : Service() {
         }
     }
 
-    private fun startForegroundWithType(notification: Notification) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
-        }
-        foregroundStarted = true
-    }
-
     @Suppress("DEPRECATION")
     @Synchronized
     private fun acquireWifiLock() {
@@ -613,54 +547,6 @@ class SessionService : Service() {
         wifiLock = null
     }
 
-    private fun createNotificationChannel() {
-        val manager = getSystemService(NotificationManager::class.java)
-        val channel = NotificationChannel(
-            CHANNEL_ID,
-            getString(R.string.session_channel),
-            NotificationManager.IMPORTANCE_LOW,
-        )
-        channel.setShowBadge(false)
-        manager.createNotificationChannel(channel)
-    }
-
-    private fun buildNotification(text: String): Notification {
-        val open = PendingIntent.getActivity(
-            this,
-            0,
-            Intent(this, MainActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP
-            },
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-        )
-        val disconnect = PendingIntent.getService(
-            this,
-            1,
-            Intent(this, SessionService::class.java).setAction(ACTION_DISCONNECT),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-        )
-        return Notification.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle(getString(R.string.session_title))
-            .setContentText(text)
-            .setContentIntent(open)
-            .setOngoing(true)
-            .setCategory(Notification.CATEGORY_SERVICE)
-            .addAction(
-                Notification.Action.Builder(
-                    null,
-                    getString(R.string.session_action_disconnect),
-                    disconnect,
-                ).build(),
-            )
-            .build()
-    }
-
-    private fun updateNotification(text: String) {
-        val manager = getSystemService(NotificationManager::class.java)
-        manager.notify(NOTIFICATION_ID, buildNotification(text))
-    }
-
     inner class LocalBinder : Binder() {
         val sessionState: StateFlow<SessionState> get() = state
 
@@ -674,6 +560,8 @@ class SessionService : Service() {
 
         fun disconnect() = this@SessionService.disconnect()
 
+        fun pause() = this@SessionService.pause()
+
         fun requestTakeover() = this@SessionService.requestTakeover()
 
         fun switchHost(pairingId: String) = this@SessionService.switchHost(pairingId)
@@ -686,32 +574,11 @@ class SessionService : Service() {
         /** Explicit Connect/Reconnect tap: start over after a failure. */
         fun reconnect() = this@SessionService.reconnect()
 
+        /** Run a pairing exchange on the bound service. */
+        fun pair(request: PairingRequest) = this@SessionService.pair(request)
+
         fun confirmPairing() = this@SessionService.confirmPairing()
 
         fun cancelPairing() = this@SessionService.cancelPairing()
-    }
-
-    companion object {
-        const val ACTION_DISCONNECT = "dev.wandpad.client.action.DISCONNECT"
-        const val ACTION_PAIR = "dev.wandpad.client.action.PAIR"
-        const val EXTRA_HOST = "dev.wandpad.client.extra.HOST"
-        const val EXTRA_PORT = "dev.wandpad.client.extra.PORT"
-        const val EXTRA_TOKEN = "dev.wandpad.client.extra.TOKEN"
-        const val EXTRA_FINGERPRINT = "dev.wandpad.client.extra.FINGERPRINT"
-        const val EXTRA_HOST_NAME = "dev.wandpad.client.extra.HOST_NAME"
-
-        /** Build the intent the Activity uses to start a pairing attempt. */
-        fun pairIntent(context: Context, request: PairingRequest): Intent =
-            Intent(context, SessionService::class.java).apply {
-                action = ACTION_PAIR
-                putExtra(EXTRA_HOST, request.address.host)
-                putExtra(EXTRA_PORT, request.address.port)
-                putExtra(EXTRA_TOKEN, request.token)
-                putExtra(EXTRA_HOST_NAME, request.hostName)
-                request.fingerprint?.let { putExtra(EXTRA_FINGERPRINT, it.hex) }
-            }
-
-        private const val CHANNEL_ID = "session"
-        private const val NOTIFICATION_ID = 1
     }
 }
