@@ -19,7 +19,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -47,10 +46,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.wandpad.client.R
 import dev.wandpad.client.ui.PanelCard
-import dev.wandpad.client.ui.PressTooltipBox
+import dev.wandpad.client.ui.PressTooltip
+import dev.wandpad.client.ui.pressAnchor
 import dev.wandpad.client.ui.pressTint
+import dev.wandpad.client.ui.rememberPressAnchor
 import dev.wandpad.client.ui.rememberPressScale
-import dev.wandpad.client.ui.rememberPressTooltip
 
 /**
  * The in-app keyboard panel.
@@ -507,7 +507,6 @@ private fun KeyRow(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ModifierKey(
     label: String,
@@ -520,7 +519,7 @@ private fun ModifierKey(
 ) {
     var pressed by remember { mutableStateOf(false) }
     val scale = rememberPressScale(pressed)
-    val tooltipState = rememberPressTooltip(pressed)
+    val anchor = rememberPressAnchor()
     val view = LocalView.current
     val container: Color = when {
         highlight -> MaterialTheme.colorScheme.primary
@@ -531,46 +530,46 @@ private fun ModifierKey(
         highlight -> MaterialTheme.colorScheme.onPrimary
         else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
-    PressTooltipBox(
-        text = label,
-        state = tooltipState,
-        modifier = modifier,
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(height)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+            .clip(RoundedCornerShape(7.dp))
+            .background(container)
+            .pressTint(pressed)
+            .pressAnchor(anchor)
+            .pointerInput(keyModifier) {
+                detectTapGestures(
+                    onPress = {
+                        pressed = true
+                        view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                        try {
+                            tryAwaitRelease()
+                        } finally {
+                            pressed = false
+                        }
+                    },
+                    onTap = { controller.toggleModifier(keyModifier) },
+                    onLongPress = { controller.lockModifier(keyModifier) },
+                )
+            },
+        contentAlignment = Alignment.Center,
     ) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(height)
-                .graphicsLayer {
-                    scaleX = scale
-                    scaleY = scale
-                }
-                .clip(RoundedCornerShape(7.dp))
-                .background(container)
-                .pressTint(pressed)
-                .pointerInput(keyModifier) {
-                    detectTapGestures(
-                        onPress = {
-                            pressed = true
-                            view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                            try {
-                                tryAwaitRelease()
-                            } finally {
-                                pressed = false
-                            }
-                        },
-                        onTap = { controller.toggleModifier(keyModifier) },
-                        onLongPress = { controller.lockModifier(keyModifier) },
-                    )
-                },
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(
-                text = label,
-                color = content,
-                fontWeight = FontWeight.SemiBold,
-                fontSize = 12.sp,
-                maxLines = 1,
-            )
-        }
+        Text(
+            text = label,
+            color = content,
+            fontWeight = FontWeight.SemiBold,
+            fontSize = 12.sp,
+            maxLines = 1,
+        )
     }
+    PressTooltip(
+        text = label,
+        visible = pressed,
+        anchorBounds = anchor.value,
+    )
 }

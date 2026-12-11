@@ -9,7 +9,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -36,11 +35,12 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import dev.wandpad.client.ui.PressTooltipBox
+import dev.wandpad.client.ui.PressTooltip
 import dev.wandpad.client.ui.holdRepeat
+import dev.wandpad.client.ui.pressAnchor
 import dev.wandpad.client.ui.pressTint
+import dev.wandpad.client.ui.rememberPressAnchor
 import dev.wandpad.client.ui.rememberPressScale
-import dev.wandpad.client.ui.rememberPressTooltip
 
 /**
  * One key cap that sends a tap, repeats while held and releases on lift.
@@ -58,7 +58,6 @@ import dev.wandpad.client.ui.rememberPressTooltip
  * follows the press state rather than the repeat ticks, so hold-to-repeat keeps
  * working and the tooltip disappears on lift or cancel.
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun KeyCap(
     key: KeyboardKey,
@@ -74,7 +73,7 @@ fun KeyCap(
     val latest = rememberUpdatedState(key)
     var pressed by remember { mutableStateOf(false) }
     val scale = rememberPressScale(pressed)
-    val tooltipState = rememberPressTooltip(pressed)
+    val anchor = rememberPressAnchor()
     val view = LocalView.current
     val tooltipLabel = keyTooltipLabel(
         label = key.label,
@@ -94,62 +93,63 @@ fun KeyCap(
         }
     }
     // The bubble lives exactly as long as the finger: press shows it, lift or
-    // cancellation hides it, and leaving the screen cancels the effect.
-    PressTooltipBox(
-        text = tooltipLabel,
-        state = tooltipState,
-        modifier = modifier,
-    ) {
-        Box(
-            modifier = Modifier
-                .then(if (fillHeight) Modifier.fillMaxSize() else Modifier.fillMaxWidth().height(height))
-                .graphicsLayer {
-                    scaleX = scale
-                    scaleY = scale
-                }
-                .clip(RoundedCornerShape(corner))
-                .background(MaterialTheme.colorScheme.surfaceVariant)
-                .pressTint(pressed)
-                .then(semantics)
-                .pointerInput(key.code, key.repeatable) {
-                    detectTapGestures(
-                        onPress = {
-                            val current = latest.value
-                            pressed = true
-                            view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                            try {
-                                holdRepeat(
-                                    initialDelayMs = KeyboardRepeat.INITIAL_DELAY_MS,
-                                    intervalMs = KeyboardRepeat.INTERVAL_MS,
-                                    repeat = current.repeatable,
-                                    onPress = { controller.press(current) },
-                                    onRepeat = { controller.repeat(current) },
-                                    onRelease = { controller.release(current.code) },
-                                )
-                            } finally {
-                                pressed = false
-                            }
-                        },
-                    )
-                },
-            contentAlignment = Alignment.Center,
-        ) {
-            if (icon != null) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(22.dp),
-                )
-            } else {
-                Text(
-                    text = key.label,
-                    fontSize = fontSize,
-                    maxLines = 1,
-                    textAlign = TextAlign.Center,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+    // cancellation hides it, and leaving the screen removes the popup. It is a
+    // separate window, so the key stays the Row's plain weighted child.
+    Box(
+        modifier = modifier
+            .then(if (fillHeight) Modifier.fillMaxSize() else Modifier.fillMaxWidth().height(height))
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
             }
+            .clip(RoundedCornerShape(corner))
+            .background(MaterialTheme.colorScheme.surfaceVariant)
+            .pressTint(pressed)
+            .pressAnchor(anchor)
+            .then(semantics)
+            .pointerInput(key.code, key.repeatable) {
+                detectTapGestures(
+                    onPress = {
+                        val current = latest.value
+                        pressed = true
+                        view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                        try {
+                            holdRepeat(
+                                initialDelayMs = KeyboardRepeat.INITIAL_DELAY_MS,
+                                intervalMs = KeyboardRepeat.INTERVAL_MS,
+                                repeat = current.repeatable,
+                                onPress = { controller.press(current) },
+                                onRepeat = { controller.repeat(current) },
+                                onRelease = { controller.release(current.code) },
+                            )
+                        } finally {
+                            pressed = false
+                        }
+                    },
+                )
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        if (icon != null) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(22.dp),
+            )
+        } else {
+            Text(
+                text = key.label,
+                fontSize = fontSize,
+                maxLines = 1,
+                textAlign = TextAlign.Center,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
     }
+    PressTooltip(
+        text = tooltipLabel,
+        visible = pressed,
+        anchorBounds = anchor.value,
+    )
 }
