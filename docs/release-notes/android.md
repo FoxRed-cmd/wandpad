@@ -1,4 +1,22 @@
-## Wandpad for Android
+## Wandpad 0.1.2 for Android
+
+This release rebuilds the connect screen around Host cards, adds editable saved
+connections and makes the Session exist only while the app is visible.
+
+- **Cards and names.** Saved Hosts appear as cards with state, address,
+  last-seen and capability chips. A new Host is named `wandpad <last IP octet>`
+  by default and can be renamed. Editing its host or port keeps the same
+  Pairing, pinned identity and Keystore secret.
+- **No background Session.** There is no foreground service or notification
+  anymore. Backgrounding or closing the app ends the Session; reopening
+  reconnects. Pressing Disconnect at the Host no longer makes the phone
+  reconnect automatically.
+- **Key feedback.** Keys grow, tint and vibrate while held and show a tooltip
+  with their label. Hold-to-repeat still works.
+- **Card layouts.** Pad and Keyboard controls are grouped into cards in both
+  orientations, without scrolling, and the landscape F1–F12 block fits fully.
+- **QR fix.** Scanning a QR code no longer loses the pairing request during the
+  Activity restart.
 
 Download `app-release.apk` below and install it on Android 8.0 or newer.
 
