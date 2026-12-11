@@ -50,6 +50,7 @@ import androidx.compose.material.icons.filled.Swipe
 import androidx.compose.material.icons.filled.TouchApp
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Vibration
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -217,6 +218,10 @@ class MainActivity : ComponentActivity() {
                         onReconnect = ::startSession,
                         onSelectHost = { id -> binder?.switchHost(id) },
                         onForgetHost = { id -> binder?.forgetHost(id) },
+                        onRenameHost = { id, name -> binder?.renameHost(id, name) },
+                        onEditHostEndpoint = { id, host, port ->
+                            binder?.updateHostEndpoint(id, host, port) ?: false
+                        },
                         onThemeChange = { mode ->
                             themeMode = mode
                             themeSettings.save(mode)
@@ -422,6 +427,8 @@ fun SessionScreen(
     onReconnect: () -> Unit,
     onSelectHost: (String) -> Unit,
     onForgetHost: (String) -> Unit,
+    onRenameHost: (String, String) -> Unit = { _, _ -> },
+    onEditHostEndpoint: (String, String, String) -> Boolean = { _, _, _ -> false },
     onThemeChange: (ThemeMode) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -487,6 +494,8 @@ fun SessionScreen(
             onSelectHost(id)
         },
         onForget = onForgetHost,
+        onRename = onRenameHost,
+        onEditEndpoint = onEditHostEndpoint,
         onReconnect = onReconnect,
         onOpenControls = { showHosts = false },
     )
@@ -806,6 +815,8 @@ private data class HostsScreenActions(
     val onManualPair: (String, String) -> Boolean,
     val onSelect: (String) -> Unit,
     val onForget: (String) -> Unit,
+    val onRename: (String, String) -> Unit = { _, _ -> },
+    val onEditEndpoint: (String, String, String) -> Boolean = { _, _, _ -> false },
     val onReconnect: () -> Unit = {},
     val onOpenControls: () -> Unit = {},
     val onBack: (() -> Unit)? = null,
@@ -832,9 +843,14 @@ private fun HostsScreen(
     val onManualPair = actions.onManualPair
     val onSelect = actions.onSelect
     val onForget = actions.onForget
+    val onRename = actions.onRename
+    val onEditEndpoint = actions.onEditEndpoint
     val onReconnect = actions.onReconnect
     val onOpenControls = actions.onOpenControls
     val onBack = actions.onBack
+
+    var renaming by remember { mutableStateOf<PairingMetadata?>(null) }
+    var editingAddress by remember { mutableStateOf<PairingMetadata?>(null) }
 
     val now = System.currentTimeMillis()
     val accents = LocalWandpadAccents.current
@@ -888,7 +904,7 @@ private fun HostsScreen(
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        text = host.hostName,
+                        text = host.connectionLabel,
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
                     )
@@ -947,6 +963,12 @@ private fun HostsScreen(
                             ),
                         )
                     }
+                    TextButton(onClick = { renaming = host }) {
+                        Text(stringResource(R.string.hosts_rename))
+                    }
+                    TextButton(onClick = { editingAddress = host }) {
+                        Text(stringResource(R.string.hosts_edit_address))
+                    }
                     TextButton(onClick = { onForget(host.pairingId) }) {
                         Text(stringResource(R.string.hosts_forget))
                     }
@@ -964,6 +986,132 @@ private fun HostsScreen(
             onManualPair = onManualPair,
         )
     }
+
+    renaming?.let { target ->
+        RenameHostDialog(
+            initialName = target.connectionLabel,
+            onDismiss = { renaming = null },
+            onSave = { name ->
+                onRename(target.pairingId, name)
+                renaming = null
+            },
+        )
+    }
+    editingAddress?.let { target ->
+        EditAddressDialog(
+            initialHost = target.host,
+            initialPort = target.port.toString(),
+            onDismiss = { editingAddress = null },
+            onSave = { host, port ->
+                onEditEndpoint(target.pairingId, host, port)
+                editingAddress = null
+            },
+        )
+    }
+}
+
+@Composable
+private fun RenameHostDialog(
+    initialName: String,
+    onDismiss: () -> Unit,
+    onSave: (String) -> Unit,
+) {
+    var name by rememberSaveable(initialName) { mutableStateOf(initialName) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.hosts_rename_title)) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text(stringResource(R.string.hosts_name)) },
+                    singleLine = true,
+                )
+                Text(
+                    text = stringResource(R.string.hosts_name_blank_hint),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onSave(name) }) {
+                Text(stringResource(R.string.action_save))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.action_cancel))
+            }
+        },
+    )
+}
+
+@Composable
+private fun EditAddressDialog(
+    initialHost: String,
+    initialPort: String,
+    onDismiss: () -> Unit,
+    onSave: (String, String) -> Unit,
+) {
+    var host by rememberSaveable(initialHost) { mutableStateOf(initialHost) }
+    var port by rememberSaveable(initialPort) { mutableStateOf(initialPort) }
+    var invalid by rememberSaveable { mutableStateOf(false) }
+    val save = {
+        val address = HostAddress.parse("$host:$port")
+        invalid = address == null
+        if (address != null) {
+            onSave(address.host, address.port.toString())
+        }
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.hosts_edit_address_title)) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = host,
+                    onValueChange = {
+                        host = it
+                        invalid = false
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text(stringResource(R.string.hosts_host)) },
+                    singleLine = true,
+                    isError = invalid,
+                )
+                OutlinedTextField(
+                    value = port,
+                    onValueChange = {
+                        port = it
+                        invalid = false
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text(stringResource(R.string.hosts_port)) },
+                    singleLine = true,
+                    isError = invalid,
+                )
+                if (invalid) {
+                    Text(
+                        text = stringResource(R.string.hosts_edit_address_invalid),
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = save) {
+                Text(stringResource(R.string.action_save))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.action_cancel))
+            }
+        },
+    )
 }
 
 @Composable

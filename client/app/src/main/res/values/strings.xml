@@ -58,6 +58,17 @@
     <string name="hosts_seen_hours">%1$d h ago</string>
     <string name="hosts_seen_days">%1$d d ago</string>
     <string name="hosts_capabilities">Capabilities: %1$s</string>
+    <string name="hosts_rename">Rename</string>
+    <string name="hosts_edit_address">Edit address</string>
+    <string name="hosts_rename_title">Rename saved Host</string>
+    <string name="hosts_name">Name</string>
+    <string name="hosts_name_blank_hint">Leave blank to use the default name.</string>
+    <string name="hosts_edit_address_title">Edit address</string>
+    <string name="hosts_host">Host</string>
+    <string name="hosts_port">Port</string>
+    <string name="hosts_edit_address_invalid">Use host:port, for example 192.168.1.10:17321</string>
+    <string name="action_save">Save</string>
+    <string name="action_cancel">Cancel</string>
     <string name="pad_content_description">Touch pad</string>
     <string name="pad_sensitivity">Sensitivity %1$d%%</string>
     <string name="pad_sensitivity_value">%1$d%%</string>

@@ -58,6 +58,17 @@
     <string name="hosts_seen_hours">%1$d ч назад</string>
     <string name="hosts_seen_days">%1$d дн назад</string>
     <string name="hosts_capabilities">Возможности: %1$s</string>
+    <string name="hosts_rename">Переименовать</string>
+    <string name="hosts_edit_address">Изменить адрес</string>
+    <string name="hosts_rename_title">Переименовать Host</string>
+    <string name="hosts_name">Название</string>
+    <string name="hosts_name_blank_hint">Оставьте пустым, чтобы вернуть имя по умолчанию.</string>
+    <string name="hosts_edit_address_title">Изменить адрес</string>
+    <string name="hosts_host">Host</string>
+    <string name="hosts_port">Порт</string>
+    <string name="hosts_edit_address_invalid">Укажите host:port, например 192.168.1.10:17321</string>
+    <string name="action_save">Сохранить</string>
+    <string name="action_cancel">Отмена</string>
     <string name="pad_content_description">Pad</string>
     <string name="pad_sensitivity">Чувствительность %1$d%%</string>
     <string name="pad_sensitivity_value">%1$d%%</string>

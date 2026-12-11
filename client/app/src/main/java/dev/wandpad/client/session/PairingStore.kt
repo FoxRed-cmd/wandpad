@@ -35,10 +35,17 @@ data class PairingMetadata(
     val lastSeenAt: Long? = null,
     /** Epoch millis of the last time this Host was selected or used. */
     val lastUsedAt: Long? = null,
+    /** The user's name for this Host; null keeps the address-based default. */
+    val displayName: String? = null,
 ) {
     val address: HostAddress get() = HostAddress(host, port)
     val fingerprint: Fingerprint?
         get() = Fingerprint.parse(fingerprintHex)
+
+    /** The user name when set, otherwise the free default label. */
+    val connectionLabel: String
+        get() = displayName?.trim()?.takeIf { it.isNotEmpty() }
+            ?: defaultConnectionName(host)
 }
 
 /** Metadata plus the raw 32-byte secret used for HMAC proofs. */
@@ -143,6 +150,30 @@ class PairingStore(
         val metadata = metadata(pairingId) ?: return
         val updated = metadata.copy(lastSeenAt = at, lastUsedAt = at)
         storage.put(recordKey(pairingId), json.encodeToString(updated))
+    }
+
+    /**
+     * Rename a saved Host. A blank name resets it to the default label, which
+     * keeps tracking the address until the user names it again.
+     */
+    suspend fun rename(pairingId: String, displayName: String?): PairingMetadata? {
+        val metadata = metadata(pairingId) ?: return null
+        val updated = metadata.copy(
+            displayName = displayName?.trim()?.takeIf { it.isNotEmpty() },
+        )
+        storage.put(recordKey(pairingId), json.encodeToString(updated))
+        return updated
+    }
+
+    /**
+     * Point a saved Host at another endpoint without re-pairing: the id,
+     * fingerprint pin and Keystore secret are untouched.
+     */
+    suspend fun updateEndpoint(pairingId: String, address: HostAddress): PairingMetadata? {
+        val metadata = metadata(pairingId) ?: return null
+        val updated = metadata.copy(host = address.host, port = address.port)
+        storage.put(recordKey(pairingId), json.encodeToString(updated))
+        return updated
     }
 
     /** Select an existing Host for the next auto-connect. */
