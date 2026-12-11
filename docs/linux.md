@@ -57,8 +57,9 @@ The QR and the manual hint advertise the IPv4 address of the default route,
 but never loopback, link-local or a virtual interface (VPN, Docker, libvirt,
 WireGuard and similar). The address is resolved again when **Create 6-digit
 code** starts an offer, so a login autostart that ran before the network came
-up does not keep `127.0.0.1`. Override the choice when the physical LAN is not
-the default route:
+up does not keep `127.0.0.1`; `wandpad status` also prints the current
+`advertising host:port`. Override the choice when the physical LAN is not the
+default route:
 
 ```sh
 wandpad --advertise 192.168.3.33
@@ -71,7 +72,7 @@ advertise = "192.168.3.33"
 ```
 
 An explicit override is kept for every offer. The Pair page shows the address
-that will be encoded in the QR.
+from the current offer after **Create 6-digit code** resolves it.
 
 ## The Host window
 

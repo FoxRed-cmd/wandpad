@@ -397,14 +397,16 @@ impl PairingManager {
         self.lock().advertisement_pinned = true;
     }
 
-    /// Whether the advertisement is an explicit override that offers must keep.
-    pub fn advertisement_is_pinned(&self) -> bool {
-        self.lock().advertisement_pinned
-    }
-
-    /// Replace only the advertised host, keeping the port and identity.
-    pub fn set_advertised_host(&self, host: String) {
-        self.lock().advertisement.host = host;
+    /// Resolve the advertised host again unless an override pins it.
+    ///
+    /// A login autostart can start before the network is up. The Host calls
+    /// this immediately before an offer starts, so the QR never keeps the
+    /// loopback fallback from that early startup.
+    pub fn refresh_advertisement(&self) {
+        let mut state = self.lock();
+        if !state.advertisement_pinned {
+            state.advertisement.host = discover_lan_address();
+        }
     }
 
     /// A listener that receives a pairing id after a successful revoke.
@@ -1107,7 +1109,7 @@ struct InterfaceAddress {
 /// instead. Loopback and link-local addresses are never advertised. An
 /// explicit `--advertise`/config override bypasses this function entirely.
 pub fn discover_lan_address() -> String {
-    select_lan_address(route_address(), &interface_addresses())
+    select_lan_address(route_address(), &ipv4_interface_addresses())
         .map(|address| address.to_string())
         .unwrap_or_else(|| "127.0.0.1".to_owned())
 }
@@ -1223,7 +1225,7 @@ fn physical_rank(name: &str) -> u8 {
 
 /// Enumerate IPv4 addresses of interfaces that are up.
 #[cfg(target_os = "linux")]
-fn interface_addresses() -> Vec<InterfaceAddress> {
+fn ipv4_interface_addresses() -> Vec<InterfaceAddress> {
     use std::ffi::CStr;
 
     let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
@@ -1268,7 +1270,7 @@ fn interface_addresses() -> Vec<InterfaceAddress> {
 /// Platform-specific enumeration is only needed on Linux; Windows and other
 /// targets use the default-route address directly.
 #[cfg(not(target_os = "linux"))]
-fn interface_addresses() -> Vec<InterfaceAddress> {
+fn ipv4_interface_addresses() -> Vec<InterfaceAddress> {
     Vec::new()
 }
 
@@ -1476,15 +1478,13 @@ mod tests {
     }
 
     #[test]
-    fn an_explicit_advertisement_can_be_pinned_against_refreshes() {
+    fn an_explicit_advertisement_survives_a_refresh() {
         let manager = manager();
-        assert!(!manager.advertisement_is_pinned());
-
         manager.pin_advertisement();
-        manager.set_advertised_host("10.0.0.2".to_owned());
 
-        assert!(manager.advertisement_is_pinned());
-        assert_eq!(manager.advertisement().host, "10.0.0.2");
+        manager.refresh_advertisement();
+
+        assert_eq!(manager.advertisement().host, "192.168.1.10");
     }
 
     fn pair_once(

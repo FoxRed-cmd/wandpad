@@ -89,7 +89,7 @@ pub fn dispatch(command: Command, handles: &HostHandles) -> ServerMessage {
             handles.window().request_show(true);
             "ok".to_owned()
         }
-        Command::Status => handles.status().summary(),
+        Command::Status => status_text(handles),
         Command::Pair => {
             handles.window().request_page(WindowPage::Pair);
             "opening the Pair page".to_owned()
@@ -119,6 +119,22 @@ pub fn dispatch(command: Command, handles: &HostHandles) -> ServerMessage {
         proto: PROTO_VERSION,
         text,
     }
+}
+
+/// The `wandpad status` line, including the address a QR would carry.
+///
+/// Status refreshes a discovered advertisement for the same reason an offer
+/// does: a login autostart may have captured the loopback fallback before the
+/// network was up. An explicit override is pinned and stays put.
+fn status_text(handles: &HostHandles) -> String {
+    handles.pairing().refresh_advertisement();
+    let advertisement = handles.pairing().advertisement();
+    format!(
+        "{}; advertising {}:{}",
+        handles.status().summary(),
+        advertisement.host,
+        advertisement.port
+    )
 }
 
 /// Apply one field-level `set`, returning the accepted value or a typed error.
@@ -162,11 +178,7 @@ pub fn dispatch_pairing(command: PairingCommand<'_>, handles: &HostHandles) -> S
             // the address again at the moment the user asks for a code, so the
             // QR never keeps the loopback fallback from the early startup. An
             // explicit override is pinned and stays untouched.
-            if !handles.pairing().advertisement_is_pinned() {
-                handles
-                    .pairing()
-                    .set_advertised_host(crate::pairing::discover_lan_address());
-            }
+            handles.pairing().refresh_advertisement();
             handles.pairing().start_pairing(Instant::now());
             reply("pairing offer created")
         }
@@ -1125,13 +1137,15 @@ mod tests {
             name: "wandpad".to_owned(),
         };
         let text = crate::text::TextController::native(status.clone());
+        let pairing = crate::pairing::PairingManager::in_memory(advertisement);
+        pairing.pin_advertisement();
         let server = Server::start(
             &name,
             HostHandles::with_core(
                 status.clone(),
                 Arc::clone(&control),
                 disconnects,
-                Arc::new(crate::pairing::PairingManager::in_memory(advertisement)),
+                Arc::new(pairing),
                 Arc::new(crate::arbiter::Arbiter::new()),
                 crate::settings::ConfigHandle::memory(crate::config::Config::default()),
                 crate::autostart::AutostartHandle::noop(),
@@ -1207,7 +1221,7 @@ mod tests {
             reply,
             ServerMessage::Reply {
                 proto: PROTO_VERSION,
-                text: started.status.summary()
+                text: format!("{}; advertising 127.0.0.1:17321", started.status.summary())
             }
         );
         drop(started.server);
@@ -1302,7 +1316,7 @@ mod tests {
             read_message(&mut stream),
             ServerMessage::Reply {
                 proto: PROTO_VERSION,
-                text: started.status.summary()
+                text: format!("{}; advertising 127.0.0.1:17321", started.status.summary())
             }
         );
         drop(started.server);
@@ -1453,7 +1467,7 @@ mod tests {
         let mut client = Client::connect(&started.name).expect("handshake");
         assert_eq!(
             client.command(Command::Status).expect("ask for the status"),
-            started.status.summary()
+            format!("{}; advertising 127.0.0.1:17321", started.status.summary())
         );
         drop(started.server);
     }

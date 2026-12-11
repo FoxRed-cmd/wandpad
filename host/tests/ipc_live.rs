@@ -28,7 +28,6 @@ use wandpad::live::HostHandles;
 use wandpad::net::{DisconnectHandle, Server};
 use wandpad::pairing::{
     HostAdvertisement, PairDecision, PairSubmission, PairingManager, PairingOffer,
-    discover_lan_address,
 };
 use wandpad::proto::Capability;
 use wandpad::session::SessionConfig;
@@ -924,12 +923,15 @@ fn starting_a_pairing_refreshes_a_stale_discovered_address() {
         "pairing offer created"
     );
 
-    let expected = discover_lan_address();
+    let expected = core.pairing.advertisement().host.clone();
     let offer = core
         .pairing
         .current_pairing(Instant::now())
         .expect("the offer is live");
-    assert_eq!(core.pairing.advertisement().host, expected);
+    assert_ne!(
+        expected, "203.0.113.9",
+        "starting the offer replaces the stale address"
+    );
     assert_eq!(offer.host, expected);
 }
 

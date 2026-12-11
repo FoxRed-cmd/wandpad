@@ -34,7 +34,7 @@ fn status_reports_the_running_host_and_then_not_running() {
     assert!(output.status.success());
     assert_eq!(
         String::from_utf8_lossy(&output.stdout).trim(),
-        status.summary()
+        format!("{}; advertising 127.0.0.1:17321", status.summary())
     );
 
     drop(server);

@@ -37,10 +37,11 @@ pub struct Cli {
 
     /// Address the QR and manual pairing hint advertise.
     ///
-    /// Overrides the saved Host config for this run. Without it, the Host
-    /// discovers the LAN address of the default route each time an offer
-    /// starts, skipping VPN, container and loopback interfaces.
-    #[arg(long, value_name = "HOST")]
+    /// Overrides the saved Host config for this run; quit and restart a
+    /// running Host to apply it. Without it, the Host discovers the LAN
+    /// address of the default route each time an offer starts, skipping VPN,
+    /// container and loopback interfaces.
+    #[arg(long, value_name = "ADDRESS")]
     pub advertise: Option<String>,
 
     /// Start hidden even when "Start minimized" is off.

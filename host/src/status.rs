@@ -96,7 +96,8 @@ pub struct HostStatus {
 }
 
 impl HostStatus {
-    /// The one-line state printed by `wandpad status`.
+    /// The one-line core state; the local channel appends the advertised
+    /// address for `wandpad status`.
     pub fn summary(&self) -> String {
         let mut summary = format!(
             "running on port {}; {}; full text {}",

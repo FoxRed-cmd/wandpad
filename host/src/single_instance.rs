@@ -419,7 +419,8 @@ mod tests {
 
         assert_eq!(
             response,
-            "running on port 17321; 1 active Session; full text unavailable"
+            "running on port 17321; 1 active Session; full text unavailable; advertising \
+             127.0.0.1:17321"
         );
         drop(server);
     }
@@ -640,7 +641,7 @@ mod tests {
         let name = unique_name();
         let (server, status, _control, _wakes) = start(&name);
         status.session_started();
-        let expected = status.summary();
+        let expected = format!("{}; advertising 127.0.0.1:17321", status.summary());
         let seen = Arc::new(Mutex::new(Vec::new()));
 
         let threads: Vec<_> = (0..4)

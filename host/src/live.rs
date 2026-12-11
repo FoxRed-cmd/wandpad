@@ -65,11 +65,15 @@ impl HostHandles {
             fingerprint: String::new(),
             name: "wandpad".to_owned(),
         };
+        let pairing = PairingManager::in_memory(advertisement);
+        // The compatibility bundle is deterministic test state; a refresh
+        // must not replace its loopback advertisement with the CI network.
+        pairing.pin_advertisement();
         Self::with_core(
             status,
             control,
             disconnects,
-            Arc::new(PairingManager::in_memory(advertisement)),
+            Arc::new(pairing),
             Arc::new(Arbiter::new()),
             ConfigHandle::memory(Config::default()),
             AutostartHandle::noop(),

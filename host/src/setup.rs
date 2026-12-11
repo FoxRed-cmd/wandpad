@@ -949,18 +949,13 @@ fn active_firewall() -> Option<Firewall> {
 }
 
 fn command_exists(program: &str) -> bool {
-    Command::new(program)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok()
+    command_succeeds(program, &["--version"])
 }
 
 fn ufw_enabled() -> bool {
     fs::read_to_string("/etc/ufw/ufw.conf")
         .is_ok_and(|text| text.lines().any(|line| line.trim() == "ENABLED=yes"))
+        || command_succeeds("systemctl", &["is-active", "--quiet", "ufw"])
 }
 
 fn configured_port() -> u16 {
