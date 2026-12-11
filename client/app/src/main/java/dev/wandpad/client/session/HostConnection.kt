@@ -435,7 +435,12 @@ class HostConnection(
                     onPairingRevoked()
                     disconnect(REVOKED_MESSAGE, SessionEnd.REJECTED)
                 } else {
-                    disconnect(reason.ifBlank { "Session closed" }, SessionEnd.TRANSIENT)
+                    // A normal close is the Host ending the Session on
+                    // purpose; only a broken link may be retried.
+                    disconnect(
+                        reason.ifBlank { "Session closed" },
+                        HostCloseReason.classify(code, reason),
+                    )
                 }
             }
         }

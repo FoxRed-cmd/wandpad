@@ -187,6 +187,106 @@ class HostConnectionTest {
         }
     }
 
+    @Test
+    fun aHostDisconnectCloseIsFinalAtTheSocketSeam() {
+        val held = HeldCertificate.Builder()
+            .commonName("localhost")
+            .addSubjectAlternativeName("localhost")
+            .addSubjectAlternativeName("127.0.0.1")
+            .build()
+        val fingerprint = Fingerprint.ofSubjectPublicKeyInfo(held.certificate.publicKey.encoded)
+        val closeSent = CountDownLatch(1)
+
+        val server = MockWebServer().apply {
+            protocols = listOf(okhttp3.Protocol.HTTP_1_1)
+            useHttps(
+                HandshakeCertificates.Builder().heldCertificate(held).build().sslSocketFactory(),
+            )
+            enqueue(
+                MockResponse.Builder()
+                    .webSocketUpgrade(
+                        object : WebSocketListener() {
+                            override fun onMessage(webSocket: WebSocket, text: String) {
+                                when (Protocol.decode(text)) {
+                                    is Hello -> {
+                                        webSocket.send(
+                                            Protocol.encode(
+                                                HelloOk(
+                                                    hostName = "desk",
+                                                    version = "0.1.0",
+                                                    textFull = false,
+                                                ),
+                                            ),
+                                        )
+                                        webSocket.send(
+                                            Protocol.encode(
+                                                Challenge(
+                                                    hostName = "desk",
+                                                    version = "0.1.0",
+                                                    nonce = "nonce",
+                                                    textFull = false,
+                                                ),
+                                            ),
+                                        )
+                                    }
+
+                                    is Auth -> {
+                                        // The person at the Host pressed
+                                        // Disconnect: a normal close on purpose.
+                                        webSocket.close(1000, "disconnected by the Host")
+                                        closeSent.countDown()
+                                    }
+
+                                    else -> Unit
+                                }
+                            }
+                        },
+                    )
+                    .build(),
+            )
+            start()
+        }
+
+        val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+        val states = CopyOnWriteArrayList<SessionState>()
+        val credentials = PairingCredentials(
+            metadata = PairingMetadata(
+                pairingId = "pair-1",
+                clientName = "Pixel",
+                hostName = "desk",
+                host = "127.0.0.1",
+                port = server.port,
+                fingerprintHex = fingerprint.hex,
+                capabilities = listOf(Capability.MOUSE),
+            ),
+            secret = ByteArray(PairingStore.SECRET_BYTES) { it.toByte() },
+        )
+        val connection = HostConnection(
+            scope = scope,
+            clientName = "Pixel",
+            clientVersion = "0.1.0",
+            pinned = PinnedHost(HostAddress("127.0.0.1", server.port), fingerprint),
+            pairing = credentials,
+            onState = states::add,
+        )
+
+        try {
+            connection.connect()
+            assertTrue("the Host closes the Session", closeSent.await(10, TimeUnit.SECONDS))
+
+            val disconnected = awaitDisconnected(states)
+            assertEquals(
+                "a deliberate Host disconnect must not be retried",
+                SessionEnd.REJECTED,
+                disconnected.end,
+            )
+        } finally {
+            connection.close()
+            scope.cancel()
+            runCatching { server.close() }
+        }
+    }
+
     /**
      * Close the accepted TCP socket under the upgraded WebSocket.
      *

@@ -1,8 +1,12 @@
 package dev.wandpad.client.keyboard
 
+import android.view.HapticFeedbackConstants
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -15,15 +19,24 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberTooltipState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -34,6 +47,9 @@ import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.wandpad.client.R
+import dev.wandpad.client.ui.PressTooltipBox
+import dev.wandpad.client.ui.pressTint
+import dev.wandpad.client.ui.rememberPressScale
 
 /**
  * The in-app keyboard panel.
@@ -327,6 +343,10 @@ fun LockedModifierBar(
     }
 }
 
+/**
+ * A locale chip carries the same quiet press cue as the keys — a small grow,
+ * a tint and a haptic tick — but no tooltip: its own label already names it.
+ */
 @Composable
 private fun LocaleChip(
     label: String,
@@ -335,8 +355,21 @@ private fun LocaleChip(
     onLocaleChange: (KeyboardLocale) -> Unit,
 ) {
     val active = value == selected
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val scale = rememberPressScale(pressed)
+    val view = LocalView.current
+    LaunchedEffect(pressed) {
+        if (pressed) {
+            view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+        }
+    }
     Box(
         modifier = Modifier
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
             .clip(RoundedCornerShape(8.dp))
             .background(
                 if (active) {
@@ -345,7 +378,12 @@ private fun LocaleChip(
                     MaterialTheme.colorScheme.surfaceVariant
                 },
             )
-            .clickable { onLocaleChange(value) }
+            .pressTint(pressed)
+            .clickable(
+                interactionSource = interaction,
+                indication = LocalIndication.current,
+                onClick = { onLocaleChange(value) },
+            )
             .padding(horizontal = 12.dp, vertical = 8.dp),
         contentAlignment = Alignment.Center,
     ) {
@@ -417,6 +455,7 @@ private fun KeyRow(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ModifierKey(
     label: String,
@@ -427,6 +466,10 @@ private fun ModifierKey(
     height: Dp = 40.dp,
     modifier: Modifier = Modifier,
 ) {
+    var pressed by remember { mutableStateOf(false) }
+    val scale = rememberPressScale(pressed)
+    val tooltipState = rememberTooltipState(isPersistent = true)
+    val view = LocalView.current
     val container: Color = when {
         highlight -> MaterialTheme.colorScheme.primary
         selected -> MaterialTheme.colorScheme.secondaryContainer
@@ -436,25 +479,53 @@ private fun ModifierKey(
         highlight -> MaterialTheme.colorScheme.onPrimary
         else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
-    Box(
-        modifier = modifier
-            .height(height)
-            .clip(RoundedCornerShape(7.dp))
-            .background(container)
-            .pointerInput(keyModifier) {
-                detectTapGestures(
-                    onTap = { controller.toggleModifier(keyModifier) },
-                    onLongPress = { controller.lockModifier(keyModifier) },
-                )
-            },
-        contentAlignment = Alignment.Center,
+    LaunchedEffect(pressed) {
+        if (pressed) {
+            tooltipState.show()
+        } else {
+            tooltipState.dismiss()
+        }
+    }
+    PressTooltipBox(
+        text = label,
+        state = tooltipState,
+        modifier = modifier,
     ) {
-        Text(
-            text = label,
-            color = content,
-            fontWeight = FontWeight.SemiBold,
-            fontSize = 12.sp,
-            maxLines = 1,
-        )
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(height)
+                .graphicsLayer {
+                    scaleX = scale
+                    scaleY = scale
+                }
+                .clip(RoundedCornerShape(7.dp))
+                .background(container)
+                .pressTint(pressed)
+                .pointerInput(keyModifier) {
+                    detectTapGestures(
+                        onPress = {
+                            pressed = true
+                            view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                            try {
+                                tryAwaitRelease()
+                            } finally {
+                                pressed = false
+                            }
+                        },
+                        onTap = { controller.toggleModifier(keyModifier) },
+                        onLongPress = { controller.lockModifier(keyModifier) },
+                    )
+                },
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = label,
+                color = content,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 12.sp,
+                maxLines = 1,
+            )
+        }
     }
 }
