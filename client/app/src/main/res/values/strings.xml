@@ -42,8 +42,18 @@
     <string name="theme_light">Switch to light theme</string>
     <string name="theme_dark">Switch to dark theme</string>
     <string name="hosts_title">Saved Hosts</string>
+    <string name="hosts_hero_connected">Connected to a computer</string>
+    <string name="hosts_hero_connecting">Connecting to a computer…</string>
+    <string name="hosts_hero_idle">Not connected</string>
+    <string name="hosts_hero_hint">Choose a saved computer or add a new one.</string>
+    <string name="hosts_empty_title">No computers yet</string>
     <string name="hosts_empty">No saved Hosts yet. Pair one below.</string>
-    <string name="hosts_add">Add a Host</string>
+    <string name="hosts_add">Add a computer</string>
+    <string name="hosts_add_hint">Scan the QR code in the Host window, or enter its address and 6-digit code.</string>
+    <string name="hosts_more_actions">Host actions</string>
+    <string name="hosts_capability_mouse">Mouse</string>
+    <string name="hosts_capability_keyboard">Keyboard</string>
+    <string name="hosts_capability_media">Media</string>
     <string name="hosts_connect">Connect</string>
     <string name="hosts_open_controls">Open controls</string>
     <string name="hosts_connecting">Connecting…</string>
@@ -57,7 +67,6 @@
     <string name="hosts_seen_minutes">%1$d min ago</string>
     <string name="hosts_seen_hours">%1$d h ago</string>
     <string name="hosts_seen_days">%1$d d ago</string>
-    <string name="hosts_capabilities">Capabilities: %1$s</string>
     <string name="hosts_rename">Rename</string>
     <string name="hosts_edit_address">Edit address</string>
     <string name="hosts_rename_title">Rename saved Host</string>
