@@ -1388,9 +1388,21 @@ fn a_stale_takeover_id_is_a_typed_refusal() {
 #[test]
 fn revoking_over_the_channel_removes_the_pairing_and_ends_its_session() {
     let core = Core::start("ipc-revoke", None);
-    let (pairing_id, secret) = issue_pairing_named(&core.pairing, "Phone A");
     let (mut subscriber, snapshot) = core.subscribe();
-    assert_eq!(snapshot.pairings.len(), 1);
+    assert!(snapshot.pairings.is_empty());
+    // The feed subscribes to pairing events inside its own thread. Make it
+    // publish once, so the approval below cannot race that subscription.
+    core.start_offer();
+    wait_for(&mut subscriber, |message| {
+        matches!(message, ServerMessage::PairingOfferChanged { .. })
+    });
+    let (pairing_id, secret) = issue_pairing_named(&core.pairing, "Phone A");
+    wait_for(&mut subscriber, |message| {
+        matches!(
+            message,
+            ServerMessage::PairingsChanged { pairings, .. } if pairings.len() == 1
+        )
+    });
 
     let config = client_config(core.certificate.clone());
     let mut socket = core
