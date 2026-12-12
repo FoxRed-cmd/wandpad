@@ -638,18 +638,20 @@ impl Shell {
         if !stale {
             return;
         }
+        // No pairing dialog handle means the open dialog belongs to another
+        // kind (takeover or revoke); `sync_open_dialog` owns that one. Clearing
+        // the shared lane here would make it skip its own close and let the
+        // next dialog stack over a live one.
         let stored = self.pairing_dialog.borrow_mut().take();
-        if let Some((dialog, dismissed)) = stored {
-            dismissed.set(true);
-            // The close-request guard answers with Deny, but the shell's
-            // `dismissed` flag drops that decision instead of sending it to a
-            // request the core already cleared. The response then closes the
-            // dialog.
-            dialog.close();
-        }
-        // Even if the dialog handle is already gone (it closed itself), the
-        // lane must not stay marked open: that would suppress every later
-        // prompt.
+        let Some((dialog, dismissed)) = stored else {
+            return;
+        };
+        dismissed.set(true);
+        // The close-request guard answers with Deny, but the shell's
+        // `dismissed` flag drops that decision instead of sending it to a
+        // request the Host core already cleared. The response then closes the
+        // dialog.
+        dialog.close();
         {
             let mut ui = self.state.borrow_mut();
             ui.dialog_open = false;

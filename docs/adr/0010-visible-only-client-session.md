@@ -29,7 +29,11 @@ run: `pause` does not reset it, so backgrounding cannot buy a fresh three
 attempts. An explicit Reconnect, selecting a Host, a new pairing or a successful
 authentication starts it over.
 
-**Considered options**: keeping a foreground `connectedDevice` service so a
+**Considered options**: letting `MainActivity` recreate on rotation and
+restarting the Pairing from saved state (rejected: the scanner can force a
+rotation, so the Activity would be relaunched after the Host already asked for
+consent, `pause` would cancel the request, and the phone would miss
+`pair_result`); keeping a foreground `connectedDevice` service so a
 Session survives backgrounding and offers a notification Disconnect action
 (rejected: the user asked for the Session to exist only while the app is open,
 and it would need a persistent notification); an unbound started service
