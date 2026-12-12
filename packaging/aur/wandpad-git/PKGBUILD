@@ -14,7 +14,7 @@
 # recorded before the binary is deleted.
 
 pkgname=wandpad-git
-pkgver=0.1.3
+pkgver=0.1.4
 pkgrel=1
 pkgdesc="Wireless pad, keyboard and media remote Host for Android phones (VCS)"
 arch=('x86_64' 'aarch64')

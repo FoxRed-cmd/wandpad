@@ -1,27 +1,20 @@
-## Wandpad 0.1.3 for Android
+## Wandpad 0.1.4 for Android
 
-This release makes touch feedback immediate, keeps pressed keys perfectly
-still, and fixes two pairing annoyances.
+This release fixes two pairing failures: scanning the QR code no longer loses
+the waiting request when the scanner rotates the screen, and closing the app
+while the Host asks for consent now clears that prompt instead of leaving it
+stuck.
 
-- **Instant key preview.** A pressed key shows its preview in the control
-  surface itself instead of opening a popup window on the touch frame, so the
-  bubble appears as soon as the cap darkens. Icon-only caps keep their icon.
-- **No moving keys.** Pressing darkens the cap and nothing else: caps and Pad
-  arrows no longer grow, so neighbouring keys cannot shift under a fast tap.
-- **The right label after a layout switch.** After EN/RU (or RU/EN) the preview
-  shows the label of the key that was pressed, not the one from the previous
-  layout.
-- **Fast tab switching.** The Keyboard is built on its first use and then kept
-  ready; after that, Pad ↔ Keyboard is an instant placement change. The first
-  Keyboard build itself is also cheaper.
-- **Manual pairing stays alive.** The certificate probe is replaced by a fresh
-  pinned connection after fingerprint confirmation, so the Host's short auth
-  deadline no longer expires while a person compares fingerprints.
-- **Stable code field.** The pairing code field keeps raw digits and draws the
-  `123 456` grouping, so the cursor no longer jumps and backspace does not
-  leave stray spaces.
-- **Concentric corners.** Controls inside a card use corner radii that follow
-  the card, and the text field, locale chips and modifier caps match.
+- **Scanning keeps the Pairing alive.** The QR scanner can force a different
+  orientation. `MainActivity` now handles the configuration changes Compose can
+  redraw instead of being recreated, so returning from the scanner no longer
+  cancels the waiting request. The Host no longer stores a Pairing that the
+  phone never receives.
+- **Closing the app clears the Host prompt.** Ending a waiting Pairing now takes
+  the socket and its HTTP client before clearing the field, so the close frame
+  actually reaches the Host. Backgrounding or closing the app removes the
+  pending Allow/Deny prompt immediately instead of leaving it until the offer
+  expires.
 
 Download `app-release.apk` below and install it on Android 8.0 or newer.
 
