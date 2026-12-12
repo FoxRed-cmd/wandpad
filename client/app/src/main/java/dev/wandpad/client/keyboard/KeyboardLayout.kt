@@ -50,16 +50,25 @@ object KeyboardLayouts {
     private fun row(codes: List<Int>, labels: List<String>): List<KeyboardKey> =
         codes.zip(labels) { code, label -> key(code, label) }
 
-    /** Number row and the three letter rows for [locale]. */
-    fun rows(locale: KeyboardLocale): List<List<KeyboardKey>> {
-        val table = letters.getValue(locale)
-        return listOf(
-            row(numberCodes, numberLabels),
-            row(topCodes, table.top),
-            row(homeCodes, table.home),
-            row(bottomCodes, table.bottom),
-        )
-    }
+    /**
+     * Number row and the three letter rows for [locale].
+     *
+     * Built once per locale: returning fresh lists on every recomposition made
+     * every key row look unstable to Compose, so typing re-ran the whole block.
+     */
+    private val rowsByLocale: Map<KeyboardLocale, List<List<KeyboardKey>>> =
+        KeyboardLocale.entries.associateWith { locale ->
+            val table = letters.getValue(locale)
+            listOf(
+                row(numberCodes, numberLabels),
+                row(topCodes, table.top),
+                row(homeCodes, table.home),
+                row(bottomCodes, table.bottom),
+            )
+        }
+
+    fun rows(locale: KeyboardLocale): List<List<KeyboardKey>> =
+        rowsByLocale.getValue(locale)
 
     /** The key left of `1`: backtick in EN, ё in RU. */
     fun grave(locale: KeyboardLocale): KeyboardKey = when (locale) {
@@ -70,12 +79,14 @@ object KeyboardLayouts {
     val space: KeyboardKey = key(57, "Space")
 
     /** Esc, Tab, Backspace and Enter. Backspace repeats while held. */
-    fun editingRow(): List<KeyboardKey> = listOf(
+    private val editingKeys: List<KeyboardKey> = listOf(
         key(1, "Esc"),
         key(15, "Tab"),
         key(14, "⌫", repeatable = true),
         key(28, "⏎"),
     )
+
+    fun editingRow(): List<KeyboardKey> = editingKeys
 
     /**
      * The grave/backtick key, editing keys and Space in one row.
@@ -84,16 +95,19 @@ object KeyboardLayouts {
      * narrow Space cap sits between Tab and Backspace. It keeps its own code
      * and label; only its position changed.
      */
-    fun editingRowWithSpace(locale: KeyboardLocale): List<KeyboardKey> {
-        val editing = editingRow()
-        return listOf(grave(locale), editing[0], editing[1], space, editing[2], editing[3])
-    }
+    private val editingWithSpace: Map<KeyboardLocale, List<KeyboardKey>> =
+        KeyboardLocale.entries.associateWith { locale ->
+            listOf(grave(locale), editingKeys[0], editingKeys[1], space, editingKeys[2], editingKeys[3])
+        }
+
+    fun editingRowWithSpace(locale: KeyboardLocale): List<KeyboardKey> =
+        editingWithSpace.getValue(locale)
 
     /** The space cap's index inside [editingRowWithSpace]. */
     const val SPACE_INDEX_IN_EDITING_ROW = 3
 
     /** Home/End/PgUp/PgDn/Insert/Delete. Delete repeats while held. */
-    fun navigationRow(): List<KeyboardKey> = listOf(
+    private val navigationKeys: List<KeyboardKey> = listOf(
         key(102, "Home"),
         key(107, "End"),
         key(104, "PgUp"),
@@ -102,19 +116,22 @@ object KeyboardLayouts {
         key(111, "Del", repeatable = true),
     )
 
+    fun navigationRow(): List<KeyboardKey> = navigationKeys
+
     /** Left, Up, Down, Right; all repeat while held. */
-    fun arrowRow(): List<KeyboardKey> = listOf(
+    private val arrowKeys: List<KeyboardKey> = listOf(
         key(105, "←", repeatable = true),
         key(103, "↑", repeatable = true),
         key(108, "↓", repeatable = true),
         key(106, "→", repeatable = true),
     )
 
+    fun arrowRow(): List<KeyboardKey> = arrowKeys
+
     /** F1–F12 in two rows of six; all repeat while held. */
-    fun functionRows(): List<List<KeyboardKey>> {
-        val codes = listOf(59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 87, 88)
-        return codes
-            .mapIndexed { index, code -> key(code, "F${index + 1}", repeatable = true) }
-            .chunked(6)
-    }
+    private val functionKeyRows: List<List<KeyboardKey>> = listOf(59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 87, 88)
+        .mapIndexed { index, code -> key(code, "F${index + 1}", repeatable = true) }
+        .chunked(6)
+
+    fun functionRows(): List<List<KeyboardKey>> = functionKeyRows
 }

@@ -1,5 +1,6 @@
 package dev.wandpad.client.ui
 
+import android.view.View
 import androidx.annotation.StringRes
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -98,6 +99,7 @@ internal fun PadScreen(
     landscape: Boolean,
     onThemeChange: (ThemeMode) -> Unit,
     modifier: Modifier = Modifier,
+    visible: Boolean = true,
 ) {
     if (landscape) {
         BoxWithConstraints(modifier = modifier.padding(8.dp)) {
@@ -142,6 +144,7 @@ internal fun PadScreen(
                     preferences = preferences,
                     keyboardAvailable = keyboardAvailable,
                     onCommand = onCommand,
+                    visible = visible,
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxHeight(),
@@ -166,6 +169,7 @@ internal fun PadScreen(
                 preferences = preferences,
                 keyboardAvailable = keyboardAvailable,
                 onCommand = onCommand,
+                visible = visible,
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth(),
@@ -245,6 +249,7 @@ private fun PadSurface(
     preferences: PadPreferences,
     keyboardAvailable: Boolean,
     onCommand: (PadCommand) -> Unit,
+    visible: Boolean,
     modifier: Modifier = Modifier,
 ) {
     Surface(
@@ -263,12 +268,17 @@ private fun PadSurface(
             AndroidView(
                 factory = { context ->
                     PadView(context).also { view ->
+                        view.visibility = if (visible) View.VISIBLE else View.INVISIBLE
                         view.updatePreferences(preferences)
                         view.pinchEnabled = keyboardAvailable
                         view.onCommand = onCommand
                     }
                 },
                 update = { view ->
+                    // A real View child is drawn by the View system, so the
+                    // Compose pane's draw gate alone would not hide it while
+                    // the Keyboard tab is showing.
+                    view.visibility = if (visible) View.VISIBLE else View.INVISIBLE
                     view.updatePreferences(preferences)
                     view.pinchEnabled = keyboardAvailable
                     view.onCommand = onCommand

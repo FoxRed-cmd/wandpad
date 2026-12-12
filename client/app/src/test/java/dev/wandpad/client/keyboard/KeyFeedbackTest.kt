@@ -1,42 +1,32 @@
 package dev.wandpad.client.keyboard
 
+import androidx.compose.ui.unit.sp
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
 /**
- * The label a held key shows in its tooltip: a letter cap shows the character it
- * types, while an icon-only cap shows the description TalkBack already uses.
+ * The key preview is key-sized, so its label steps down with length: a single
+ * character is large like Gboard's popup, while "Home" or "Shift" still fits.
  */
 class KeyFeedbackTest {
     @Test
-    fun letterCapShowsItsOwnLabelEvenWhenADescriptionExists() {
-        assertEquals(
-            "a",
-            keyTooltipLabel(label = "a", contentDescription = "Key A", iconOnly = false),
-        )
+    fun singleCharacterIsLarge() {
+        assertEquals(26.sp, keyTooltipTextSize("a"))
     }
 
     @Test
-    fun iconCapShowsItsContentDescription() {
-        assertEquals(
-            "Arrow left",
-            keyTooltipLabel(label = "←", contentDescription = "Arrow left", iconOnly = true),
-        )
+    fun twoCharactersStepDown() {
+        assertEquals(22.sp, keyTooltipTextSize("F1"))
     }
 
     @Test
-    fun iconCapWithoutDescriptionFallsBackToItsGlyph() {
-        assertEquals(
-            "←",
-            keyTooltipLabel(label = "←", contentDescription = null, iconOnly = true),
-        )
+    fun threeCharactersStepDownAgain() {
+        assertEquals(19.sp, keyTooltipTextSize("Ins"))
     }
 
     @Test
-    fun blankDescriptionFallsBackToTheGlyph() {
-        assertEquals(
-            "←",
-            keyTooltipLabel(label = "←", contentDescription = "  ", iconOnly = true),
-        )
+    fun fourOrMoreCharactersFitTheBubble() {
+        assertEquals(16.sp, keyTooltipTextSize("Home"))
+        assertEquals(16.sp, keyTooltipTextSize("Space"))
     }
 }

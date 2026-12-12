@@ -11,6 +11,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.IBinder
 import android.util.Log
+import android.view.inputmethod.InputMethodManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -40,6 +41,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -52,12 +54,18 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -94,11 +102,14 @@ import dev.wandpad.client.session.TakeoverPhase
 import dev.wandpad.client.ui.HostsScreen
 import dev.wandpad.client.ui.HostsScreenActions
 import dev.wandpad.client.ui.HostsScreenState
+import dev.wandpad.client.ui.LocalPressPreview
 import dev.wandpad.client.ui.PadScreen
+import dev.wandpad.client.ui.PressPreviewHost
 import dev.wandpad.client.ui.StatusRow
 import dev.wandpad.client.ui.ThemeMode
 import dev.wandpad.client.ui.ThemeSettings
 import dev.wandpad.client.ui.WandpadTheme
+import dev.wandpad.client.ui.rememberPressPreview
 import dev.wandpad.client.update.Release
 import dev.wandpad.client.update.ReleaseUrl
 import dev.wandpad.client.update.UpdateDecision
@@ -412,6 +423,34 @@ private fun SessionBarItem(
 
 
 @Composable
+private fun SessionPane(
+    visible: Boolean,
+    content: @Composable () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            // An inactive pane is measured but placed one full screen below the
+            // viewport: it keeps its layout, yet cannot be seen or touched.
+            .layout { measurable, constraints ->
+                val placeable = measurable.measure(constraints)
+                layout(placeable.width, placeable.height) {
+                    placeable.place(0, if (visible) 0 else placeable.height)
+                }
+            }
+            // A hidden pane is not drawn at all, so keeping the Keyboard warm
+            // costs nothing on Pad frames and cannot leave overlapping ink.
+            .drawWithContent { if (visible) drawContent() }
+            // The parked pane sits just outside its own bounds; clip so it can
+            // never paint over the system bar area on edge-to-edge devices.
+            .clipToBounds()
+            .then(if (visible) Modifier else Modifier.clearAndSetSemantics {}),
+    ) {
+        content()
+    }
+}
+
+@Composable
 fun SessionScreen(
     binder: SessionService.LocalBinder?,
     hosts: List<PairingMetadata>,
@@ -582,16 +621,31 @@ fun SessionScreen(
     } else {
         mode
     }
+    // Keep the Keyboard composed once it has been opened. Building its ~80 caps
+    // and laying them out is the expensive part of a tab switch; reusing the
+    // existing tree makes every later switch a placement change instead.
+    var keyboardKeptAlive by remember { mutableStateOf(mode == SessionMode.KEYBOARD) }
+    val focusManager = LocalFocusManager.current
+    val rootView = LocalView.current
     val changeMode: (SessionMode) -> Unit = { next ->
+        if (next == SessionMode.KEYBOARD) {
+            keyboardKeptAlive = true
+        }
         if (mode == SessionMode.KEYBOARD && next != SessionMode.KEYBOARD) {
             // Keep a locked modifier down for Shift+click, but do not leave a
             // held letter behind.
             keyboardController.releaseTemporary()
+            // The text composer keeps its tree alive across tabs now, so the
+            // Pad must not inherit a focused field and an open IME.
+            focusManager.clearFocus(force = true)
+            val imm = context.getSystemService(InputMethodManager::class.java)
+            imm?.hideSoftInputFromWindow(rootView.windowToken, 0)
         }
         mode = next
     }
 
     val landscapePadStatus = sessionActive && wideLandscape && effectiveMode == SessionMode.PAD
+    val pressPreview = rememberPressPreview()
 
     Column(
         modifier = modifier
@@ -657,147 +711,166 @@ fun SessionScreen(
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
             )
         }
-        Box(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth(),
-        ) {
-            when (state) {
-                is SessionState.Connected -> if (showHosts) {
-                    hostsView(true, false, null, false, { showHosts = false })
-                } else {
-                    val mediaState = MediaScreenState.from(state.capabilities)
-                    if (effectiveMode == SessionMode.KEYBOARD) {
-                        KeyboardPanel(
-                            locale = keyboardLocale,
-                            onLocaleChange = { locale ->
-                                keyboardLocale = locale
-                                keyboardSettings.saveLocale(locale)
-                            },
-                            controller = keyboardController,
-                            textField = textField,
-                            onTextChange = { textField = textField.edit(it) },
-                            onSend = {
-                                val (next, result) = textField.submit()
-                                textField = next
-                                if (result is TextSend.Send) {
-                                    binder?.sendText(result.text)
-                                }
-                            },
-                            modifier = Modifier.fillMaxSize(),
-                            landscape = landscape,
-                        )
+        CompositionLocalProvider(LocalPressPreview provides pressPreview) {
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+            ) {
+                when (state) {
+                    is SessionState.Connected -> Box(Modifier.fillMaxSize()) {
+                        if (showHosts) {
+                            hostsView(true, false, null, false, { showHosts = false })
+                        } else {
+                            val mediaState = MediaScreenState.from(state.capabilities)
+                            // The Pad is always composed while the controls are
+                            // open; the Keyboard is prepared once and then kept
+                            // alongside it. The inactive surface is placed one
+                            // screen below the viewport, so it keeps its measured
+                            // layout without being seen or touched: switching tabs
+                            // only moves an existing tree back into view.
+                            SessionPane(visible = effectiveMode == SessionMode.PAD) {
+                                PadScreen(
+                                    state = state,
+                                    mediaState = mediaState,
+                                    preferences = padPreferences,
+                                    keyboardAvailable = keyboardAvailable,
+                                    onShowHosts = { showHosts = true },
+                                    onPreferencesChange = { updated ->
+                                        padPreferences = updated
+                                        padSettings.save(updated)
+                                    },
+                                    onMedia = { binder?.sendMedia(it) },
+                                    onCommand = { binder?.send(it) },
+                                    controller = keyboardController,
+                                    landscape = wideLandscape,
+                                    onThemeChange = onThemeChange,
+                                    modifier = Modifier.fillMaxSize(),
+                                    visible = effectiveMode == SessionMode.PAD,
+                                )
+                            }
+                        }
+                        // The Keyboard joins the composition on its first use and
+                        // then stays parked off-screen, so later switches reuse it.
+                        if (keyboardAvailable && keyboardKeptAlive) {
+                            SessionPane(
+                                visible = !showHosts && effectiveMode == SessionMode.KEYBOARD,
+                            ) {
+                                KeyboardPanel(
+                                    locale = keyboardLocale,
+                                    onLocaleChange = { locale ->
+                                        keyboardLocale = locale
+                                        keyboardSettings.saveLocale(locale)
+                                    },
+                                    controller = keyboardController,
+                                    textField = textField,
+                                    onTextChange = { textField = textField.edit(it) },
+                                    onSend = {
+                                        val (next, result) = textField.submit()
+                                        textField = next
+                                        if (result is TextSend.Send) {
+                                            binder?.sendText(result.text)
+                                        }
+                                    },
+                                    modifier = Modifier.fillMaxSize(),
+                                    landscape = landscape,
+                                )
+                            }
+                        }
+                    }
+
+                    is SessionState.Connecting -> if (showHosts || !hasPaired) {
+                        hostsView(false, true, null, false, null)
                     } else {
-                        PadScreen(
-                            state = state,
-                            mediaState = mediaState,
-                            preferences = padPreferences,
-                            keyboardAvailable = keyboardAvailable,
-                            onShowHosts = { showHosts = true },
-                            onPreferencesChange = { updated ->
-                                padPreferences = updated
-                                padSettings.save(updated)
-                            },
-                            onMedia = { binder?.sendMedia(it) },
-                            onCommand = { binder?.send(it) },
-                            controller = keyboardController,
-                            landscape = wideLandscape,
-                            onThemeChange = onThemeChange,
-                            modifier = Modifier.fillMaxSize(),
-                        )
+                        // A mid-session reconnect must not throw the user back to
+                        // the Hosts list; keep the control surface context and show
+                        // progress until the Session is back.
+                        Centered {
+                            CircularProgressIndicator()
+                            Text(
+                                text = stringResource(R.string.session_reconnecting),
+                                style = MaterialTheme.typography.bodyMedium,
+                            )
+                        }
                     }
-                }
 
-                is SessionState.Connecting -> if (showHosts || !hasPaired) {
-                    hostsView(false, true, null, false, null)
-                } else {
-                    // A mid-session reconnect must not throw the user back to
-                    // the Hosts list; keep the control surface context and show
-                    // progress until the Session is back.
-                    Centered {
-                        CircularProgressIndicator()
-                        Text(
-                            text = stringResource(R.string.session_reconnecting),
-                            style = MaterialTheme.typography.bodyMedium,
-                        )
+                    is SessionState.Busy -> if (showHosts) {
+                        hostsView(false, false, null, false, { showHosts = false })
+                    } else {
+                        Centered {
+                            Text(
+                                text = stringResource(R.string.session_busy_title, state.hostName),
+                                style = MaterialTheme.typography.titleMedium,
+                                textAlign = TextAlign.Center,
+                            )
+                            Text(
+                                text = stringResource(R.string.session_busy_reason, state.reason),
+                                style = MaterialTheme.typography.bodyMedium,
+                                textAlign = TextAlign.Center,
+                            )
+                            if (state.phase == TakeoverPhase.DENIED) {
+                                Text(
+                                    text = stringResource(R.string.session_busy_denied),
+                                    color = MaterialTheme.colorScheme.error,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    textAlign = TextAlign.Center,
+                                )
+                            }
+                            if (state.phase == TakeoverPhase.REQUESTING) {
+                                CircularProgressIndicator()
+                                Text(
+                                    text = stringResource(R.string.session_busy_requesting),
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                            } else {
+                                // IN_USE and DENIED both allow another attempt.
+                                Button(onClick = { binder?.requestTakeover() }) {
+                                    Text(stringResource(R.string.session_busy_request))
+                                }
+                            }
+                            TextButton(onClick = { showHosts = true }) {
+                                Text(stringResource(R.string.session_hosts_button))
+                            }
+                        }
                     }
-                }
 
-                is SessionState.Busy -> if (showHosts) {
-                    hostsView(false, false, null, false, { showHosts = false })
-                } else {
-                    Centered {
+                    is SessionState.Disconnected -> hostsView(
+                        false,
+                        false,
+                        state.message,
+                        hasPaired && state.end != SessionEnd.REJECTED,
+                        null,
+                    )
+
+                    is SessionState.ConfirmIdentity -> Centered {
                         Text(
-                            text = stringResource(R.string.session_busy_title, state.hostName),
+                            text = stringResource(R.string.pair_identity_title, state.hostName),
                             style = MaterialTheme.typography.titleMedium,
                             textAlign = TextAlign.Center,
                         )
                         Text(
-                            text = stringResource(R.string.session_busy_reason, state.reason),
+                            text = state.fingerprint.display,
                             style = MaterialTheme.typography.bodyMedium,
+                            fontFamily = FontFamily.Monospace,
                             textAlign = TextAlign.Center,
                         )
-                        if (state.phase == TakeoverPhase.DENIED) {
-                            Text(
-                                text = stringResource(R.string.session_busy_denied),
-                                color = MaterialTheme.colorScheme.error,
-                                style = MaterialTheme.typography.bodySmall,
-                                textAlign = TextAlign.Center,
-                            )
+                        Text(
+                            text = stringResource(R.string.pair_identity_warning),
+                            style = MaterialTheme.typography.bodySmall,
+                            textAlign = TextAlign.Center,
+                        )
+                        Button(
+                            onClick = { binder?.confirmPairing() },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(stringResource(R.string.pair_identity_confirm))
                         }
-                        if (state.phase == TakeoverPhase.REQUESTING) {
-                            CircularProgressIndicator()
-                            Text(
-                                text = stringResource(R.string.session_busy_requesting),
-                                style = MaterialTheme.typography.bodySmall,
-                            )
-                        } else {
-                            // IN_USE and DENIED both allow another attempt.
-                            Button(onClick = { binder?.requestTakeover() }) {
-                                Text(stringResource(R.string.session_busy_request))
-                            }
-                        }
-                        TextButton(onClick = { showHosts = true }) {
-                            Text(stringResource(R.string.session_hosts_button))
+                        TextButton(onClick = { binder?.cancelPairing() }) {
+                            Text(stringResource(R.string.pair_identity_cancel))
                         }
                     }
                 }
-
-                is SessionState.Disconnected -> hostsView(
-                    false,
-                    false,
-                    state.message,
-                    hasPaired && state.end != SessionEnd.REJECTED,
-                    null,
-                )
-
-                is SessionState.ConfirmIdentity -> Centered {
-                    Text(
-                        text = stringResource(R.string.pair_identity_title, state.hostName),
-                        style = MaterialTheme.typography.titleMedium,
-                        textAlign = TextAlign.Center,
-                    )
-                    Text(
-                        text = state.fingerprint.display,
-                        style = MaterialTheme.typography.bodyMedium,
-                        fontFamily = FontFamily.Monospace,
-                        textAlign = TextAlign.Center,
-                    )
-                    Text(
-                        text = stringResource(R.string.pair_identity_warning),
-                        style = MaterialTheme.typography.bodySmall,
-                        textAlign = TextAlign.Center,
-                    )
-                    Button(
-                        onClick = { binder?.confirmPairing() },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text(stringResource(R.string.pair_identity_confirm))
-                    }
-                    TextButton(onClick = { binder?.cancelPairing() }) {
-                        Text(stringResource(R.string.pair_identity_cancel))
-                    }
-                }
+                PressPreviewHost(pressPreview)
             }
         }
         if (sessionActive) {

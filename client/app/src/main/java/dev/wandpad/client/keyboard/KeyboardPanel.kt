@@ -27,12 +27,12 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.pluralStringResource
@@ -45,12 +45,12 @@ import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.wandpad.client.R
+import dev.wandpad.client.ui.LocalPressPreview
 import dev.wandpad.client.ui.PanelCard
-import dev.wandpad.client.ui.PressTooltip
+import dev.wandpad.client.ui.keyPlate
 import dev.wandpad.client.ui.pressAnchor
 import dev.wandpad.client.ui.pressTint
 import dev.wandpad.client.ui.rememberPressAnchor
-import dev.wandpad.client.ui.rememberPressScale
 
 /**
  * The in-app keyboard panel.
@@ -267,6 +267,7 @@ private fun TextComposer(
             value = textField.draft,
             onValueChange = onTextChange,
             modifier = Modifier.weight(1f),
+            shape = RoundedCornerShape(10.dp),
             label = { Text(stringResource(R.string.keyboard_text_label)) },
             minLines = 1,
             maxLines = if (compact) 1 else 2,
@@ -376,7 +377,7 @@ fun LockedModifierBar(
         for (keyModifier in KeyModifier.entries.filter { it in locked }) {
             Box(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(8.dp))
+                    .clip(RoundedCornerShape(10.dp))
                     .background(MaterialTheme.colorScheme.primary)
                     .clickable { controller.toggleModifier(keyModifier) }
                     .padding(horizontal = 12.dp, vertical = 8.dp),
@@ -394,8 +395,9 @@ fun LockedModifierBar(
 }
 
 /**
- * A locale chip carries the same quiet press cue as the keys — a small grow,
- * a tint and a haptic tick — but no tooltip: its own label already names it.
+ * A locale chip carries the same quiet press cue as the keys — a tint and a
+ * haptic tick — but no tooltip: its own label already names it. It does not
+ * change size, so it never nudges its neighbours.
  */
 @Composable
 private fun LocaleChip(
@@ -407,7 +409,6 @@ private fun LocaleChip(
     val active = value == selected
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
-    val scale = rememberPressScale(pressed)
     val view = LocalView.current
     LaunchedEffect(pressed) {
         if (pressed) {
@@ -416,11 +417,7 @@ private fun LocaleChip(
     }
     Box(
         modifier = Modifier
-            .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
-            }
-            .clip(RoundedCornerShape(8.dp))
+            .clip(RoundedCornerShape(10.dp))
             .background(
                 if (active) {
                     MaterialTheme.colorScheme.primary
@@ -521,8 +518,10 @@ private fun ModifierKey(
     modifier: Modifier = Modifier,
 ) {
     var pressed by remember { mutableStateOf(false) }
-    val scale = rememberPressScale(pressed)
     val anchor = rememberPressAnchor()
+    val preview = LocalPressPreview.current
+    val previewOwner = remember { Any() }
+    val latestLabel = rememberUpdatedState(label)
     val view = LocalView.current
     val container: Color = when {
         highlight -> MaterialTheme.colorScheme.primary
@@ -537,23 +536,28 @@ private fun ModifierKey(
         modifier = modifier
             .fillMaxWidth()
             .height(height)
-            .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
-            }
-            .clip(RoundedCornerShape(7.dp))
-            .background(container)
-            .pressTint(pressed)
+            .keyPlate(color = container, pressed = pressed, corner = 12.dp)
             .pressAnchor(anchor)
             .pointerInput(keyModifier) {
                 detectTapGestures(
                     onPress = {
                         pressed = true
+                        anchor.value?.let { bounds ->
+                            val shown = latestLabel.value
+                            preview?.show(
+                                owner = previewOwner,
+                                anchor = bounds,
+                                text = shown,
+                                textSize = keyTooltipTextSize(shown),
+                                icon = null,
+                            )
+                        }
                         view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                         try {
                             tryAwaitRelease()
                         } finally {
                             pressed = false
+                            preview?.hide(previewOwner)
                         }
                     },
                     onTap = { controller.toggleModifier(keyModifier) },
@@ -570,9 +574,4 @@ private fun ModifierKey(
             maxLines = 1,
         )
     }
-    PressTooltip(
-        text = label,
-        visible = pressed,
-        anchorBounds = anchor.value,
-    )
 }

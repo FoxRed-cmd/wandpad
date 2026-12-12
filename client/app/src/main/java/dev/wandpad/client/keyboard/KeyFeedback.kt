@@ -1,19 +1,18 @@
 package dev.wandpad.client.keyboard
 
+import androidx.compose.ui.unit.TextUnit
+import androidx.compose.ui.unit.sp
+
 /**
- * The text a press tooltip shows above a cap.
+ * The font size a key preview uses for its label.
  *
- * A text cap names the character it types, which is exactly what the user
- * expects to see. An icon-only cap has no useful glyph, so its tooltip reuses
- * [contentDescription] — the same words TalkBack reads — and falls back to the
- * label when no description was supplied.
+ * The preview is a key-sized bubble, not a paragraph: a single character can be
+ * large like Gboard's key popup, while longer names ("Space", "Shift", "PgUp")
+ * step down so they stay on one line inside the same bubble.
  */
-internal fun keyTooltipLabel(
-    label: String,
-    contentDescription: String?,
-    iconOnly: Boolean,
-): String = if (iconOnly && !contentDescription.isNullOrBlank()) {
-    contentDescription
-} else {
-    label
+internal fun keyTooltipTextSize(label: String): TextUnit = when {
+    label.length <= 1 -> 26.sp
+    label.length <= 2 -> 22.sp
+    label.length <= 3 -> 19.sp
+    else -> 16.sp
 }
