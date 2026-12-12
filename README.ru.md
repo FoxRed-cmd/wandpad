@@ -26,10 +26,11 @@
 <p align="center"><sub>Нативные окна Host: WinUI 3 и GTK4/libadwaita</sub></p>
 
 <p align="center">
-  <img src="docs/assets/android-pad.png" width="24%" alt="Тачпад в Android-клиенте">
-  <img src="docs/assets/android-keyboard.png" width="24%" alt="Клавиатура в Android-клиенте">
+  <img src="docs/assets/android-hosts.png" width="32%" alt="Экран хостов в Android-клиенте">
+  <img src="docs/assets/android-pad.png" width="32%" alt="Тачпад в Android-клиенте">
+  <img src="docs/assets/android-keyboard.png" width="32%" alt="Клавиатура в Android-клиенте">
 </p>
-<p align="center"><sub>Pad и клавиатура в Android-клиенте</sub></p>
+<p align="center"><sub>Хосты, Pad и клавиатура в Android-клиенте</sub></p>
 
 ---
 

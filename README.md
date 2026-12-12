@@ -26,10 +26,11 @@
 <p align="center"><sub>Native WinUI 3 and GTK4/libadwaita Host windows</sub></p>
 
 <p align="center">
-  <img src="docs/assets/android-pad.png" width="24%" alt="Wandpad Client Pad">
-  <img src="docs/assets/android-keyboard.png" width="24%" alt="Wandpad Client keyboard">
+  <img src="docs/assets/android-hosts.png" width="32%" alt="Wandpad Client Hosts screen">
+  <img src="docs/assets/android-pad.png" width="32%" alt="Wandpad Client Pad">
+  <img src="docs/assets/android-keyboard.png" width="32%" alt="Wandpad Client keyboard">
 </p>
-<p align="center"><sub>Pad and keyboard in the Android Client</sub></p>
+<p align="center"><sub>Hosts, Pad and keyboard in the Android Client</sub></p>
 
 ---
 
