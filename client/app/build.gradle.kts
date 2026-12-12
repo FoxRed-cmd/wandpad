@@ -53,7 +53,7 @@ android {
         applicationId = "dev.wandpad.client"
         minSdk = 26
         targetSdk = 36
-        versionCode = 3
+        versionCode = 4
         versionName = appVersion
     }
 

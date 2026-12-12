@@ -16,7 +16,7 @@
 # recorded before the binary is deleted.
 
 pkgname=wandpad
-pkgver=0.1.2
+pkgver=0.1.3
 pkgrel=1
 pkgdesc="Wireless pad, keyboard and media remote Host for Android phones"
 arch=('x86_64' 'aarch64')

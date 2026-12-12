@@ -1,22 +1,27 @@
-## Wandpad 0.1.2 for Android
+## Wandpad 0.1.3 for Android
 
-This release rebuilds the connect screen around Host cards, adds editable saved
-connections and makes the Session exist only while the app is visible.
+This release makes touch feedback immediate, keeps pressed keys perfectly
+still, and fixes two pairing annoyances.
 
-- **Cards and names.** Saved Hosts appear as cards with state, address,
-  last-seen and capability chips. A new Host is named `wandpad <last IP octet>`
-  by default and can be renamed. Editing its host or port keeps the same
-  Pairing, pinned identity and Keystore secret.
-- **No background Session.** There is no foreground service or notification
-  anymore. Backgrounding or closing the app ends the Session; reopening
-  reconnects. Pressing Disconnect at the Host no longer makes the phone
-  reconnect automatically.
-- **Key feedback.** Keys grow, tint and vibrate while held and show a tooltip
-  with their label. Hold-to-repeat still works.
-- **Card layouts.** Pad and Keyboard controls are grouped into cards in both
-  orientations, without scrolling, and the landscape F1–F12 block fits fully.
-- **QR fix.** Scanning a QR code no longer loses the pairing request during the
-  Activity restart.
+- **Instant key preview.** A pressed key shows its preview in the control
+  surface itself instead of opening a popup window on the touch frame, so the
+  bubble appears as soon as the cap darkens. Icon-only caps keep their icon.
+- **No moving keys.** Pressing darkens the cap and nothing else: caps and Pad
+  arrows no longer grow, so neighbouring keys cannot shift under a fast tap.
+- **The right label after a layout switch.** After EN/RU (or RU/EN) the preview
+  shows the label of the key that was pressed, not the one from the previous
+  layout.
+- **Fast tab switching.** The Keyboard is built on its first use and then kept
+  ready; after that, Pad ↔ Keyboard is an instant placement change. The first
+  Keyboard build itself is also cheaper.
+- **Manual pairing stays alive.** The certificate probe is replaced by a fresh
+  pinned connection after fingerprint confirmation, so the Host's short auth
+  deadline no longer expires while a person compares fingerprints.
+- **Stable code field.** The pairing code field keeps raw digits and draws the
+  `123 456` grouping, so the cursor no longer jumps and backspace does not
+  leave stray spaces.
+- **Concentric corners.** Controls inside a card use corner radii that follow
+  the card, and the text field, locale chips and modifier caps match.
 
 Download `app-release.apk` below and install it on Android 8.0 or newer.
 
