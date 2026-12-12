@@ -12,6 +12,14 @@ can arrive before the new binding, the Activity holds a pending request and
 sends it as soon as `onServiceConnected` fires. Reopening the app binds a fresh
 service and reconnects the stored Host.
 
+`MainActivity` handles the configuration changes Compose can redraw
+(`orientation`, `screenSize`, `screenLayout`, `smallestScreenSize`,
+`keyboardHidden`) instead of being recreated. The scanner can force a different
+orientation, so without this a scan would relaunch the Activity after the
+pairing started, `onStop` would cancel the still-waiting request, and the Host
+would store a Pairing the phone never received. Handling the change also keeps
+a live Session alive across a rotation.
+
 A deliberate Host close is final. The Host's Disconnect button, a `bye`, a
 revocation, an eviction, and every normal, going-away, protocol or server close
 end the Session without an automatic retry. Only abnormal socket failures

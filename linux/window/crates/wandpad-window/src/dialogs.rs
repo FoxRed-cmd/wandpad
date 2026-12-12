@@ -40,6 +40,31 @@ pub fn deny_reason(text: &str) -> String {
 /// A one-shot callback stored inside the dialog's signal handler.
 type DecisionCallback = Rc<RefCell<Option<Box<dyn FnOnce(PairingConsentDecision)>>>>;
 
+/// Guards the pairing dialog's two ways out: a button response and a
+/// close-request (Escape or the window close button).
+///
+/// Both signals must not share one `replace(true)` flag. A programmatic close
+/// (the request vanished from core state) emits close-request, which answers
+/// with Deny; the response handler must still run so the dialog actually
+/// closes and its callback lane is released. Sharing the flag made that
+/// response a no-op, leaving a visible but dead dialog on screen.
+#[derive(Debug, Default)]
+struct ConsentGate {
+    decided: Cell<bool>,
+}
+
+impl ConsentGate {
+    /// Claim the one decision this dialog may report.
+    fn begin_response(&self) -> bool {
+        !self.decided.replace(true)
+    }
+
+    /// True once a decision was reported; a close may then proceed normally.
+    fn is_decided(&self) -> bool {
+        self.decided.get()
+    }
+}
+
 /// Show the modal consent dialog for one pending pairing request.
 ///
 /// `on_decision` runs once, in the main loop, after the dialog closes. The
@@ -88,13 +113,13 @@ pub fn present_pairing_consent(
         entry = Some(reason);
     }
 
-    let decided = Rc::new(Cell::new(false));
+    let gate = Rc::new(ConsentGate::default());
     let callback: DecisionCallback = Rc::new(RefCell::new(Some(Box::new(on_decision))));
     {
-        let decided = Rc::clone(&decided);
+        let gate = Rc::clone(&gate);
         let callback = Rc::clone(&callback);
         dialog.connect_response(move |dialog, response| {
-            if decided.replace(true) {
+            if !gate.begin_response() {
                 return;
             }
             let decision = if response == gtk::ResponseType::Yes {
@@ -107,7 +132,8 @@ pub fn present_pairing_consent(
                     .unwrap_or_else(|| DEFAULT_DENY_REASON.to_owned());
                 PairingConsentDecision::Deny { reason }
             };
-            // Closing here emits close-request, which the guard lets through.
+            // This also runs for the response emitted by a close-request; the
+            // gate now lets the nested close through.
             dialog.close();
             if let Some(callback) = callback.borrow_mut().take() {
                 callback(decision);
@@ -115,16 +141,21 @@ pub fn present_pairing_consent(
         });
     }
     {
-        let decided = Rc::clone(&decided);
+        let gate = Rc::clone(&gate);
         dialog.connect_close_request(move |dialog| {
-            if decided.replace(true) {
+            if gate.is_decided() {
                 return gtk::glib::Propagation::Proceed;
             }
             // No dismissal without a decision: Escape and the window close
             // button both deny the request (with the entry's reason or the
-            // default code).
+            // default code). The response is emitted synchronously, so the
+            // callback has already run when this handler returns; let the
+            // close proceed. Returning Stop instead would abort this close,
+            // and the nested `dialog.close()` from the response handler is a
+            // no-op while a close is already in flight, leaving a dead dialog
+            // on screen.
             dialog.response(gtk::ResponseType::No);
-            gtk::glib::Propagation::Stop
+            gtk::glib::Propagation::Proceed
         });
     }
 
@@ -215,6 +246,27 @@ pub fn revoke(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_close_request_still_lets_its_deny_response_close_the_dialog() {
+        let gate = ConsentGate::default();
+        // close-request: no decision yet, so it answers with Deny.
+        assert!(!gate.is_decided());
+        // The response handler claims the decision once...
+        assert!(gate.begin_response());
+        // ...so the close that follows (and every later click) proceeds
+        // without a second decision.
+        assert!(gate.is_decided());
+        assert!(!gate.begin_response());
+    }
+
+    #[test]
+    fn a_stale_programmatic_close_never_claims_a_second_decision() {
+        let gate = ConsentGate::default();
+        assert!(gate.begin_response());
+        assert!(!gate.begin_response());
+        assert!(gate.is_decided());
+    }
 
     #[test]
     fn a_blank_or_missing_reason_defaults_to_the_core_code() {

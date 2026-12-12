@@ -20,8 +20,12 @@
         android:label="@string/app_name"
         android:supportsRtl="true"
         android:theme="@style/Theme.Wandpad">
+        <!-- The Session and an in-flight Pairing live in the bound service,
+             so a rotation must not recreate the Activity and cancel them.
+             Compose re-lays the UI out from LocalConfiguration instead. -->
         <activity
             android:name=".MainActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

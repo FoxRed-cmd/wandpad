@@ -178,4 +178,104 @@ class PairingConnectionTest {
             server.close()
         }
     }
+
+    @Test
+    fun cancellingAPendingPairingClosesTheHostSocket() {
+        val held = HeldCertificate.Builder()
+            .commonName("localhost")
+            .addSubjectAlternativeName("localhost")
+            .addSubjectAlternativeName("127.0.0.1")
+            .build()
+        val fingerprint = Fingerprint.ofSubjectPublicKeyInfo(held.certificate.publicKey.encoded)
+        val pairSeen = CountDownLatch(1)
+        val closed = CountDownLatch(1)
+        val server = MockWebServer().apply {
+            protocols = listOf(okhttp3.Protocol.HTTP_1_1)
+            useHttps(
+                HandshakeCertificates.Builder().heldCertificate(held).build().sslSocketFactory(),
+            )
+            enqueue(
+                MockResponse.Builder()
+                    .webSocketUpgrade(
+                        object : WebSocketListener() {
+                            override fun onMessage(webSocket: WebSocket, text: String) {
+                                when (Protocol.decode(text)) {
+                                    is Hello -> {
+                                        webSocket.send(
+                                            Protocol.encode(
+                                                HelloOk(
+                                                    hostName = "desk",
+                                                    version = "0.1.0",
+                                                    textFull = false,
+                                                    capabilities = listOf(Capability.MOUSE),
+                                                ),
+                                            ),
+                                        )
+                                        webSocket.send(
+                                            Protocol.encode(
+                                                Challenge(
+                                                    hostName = "desk",
+                                                    version = "0.1.0",
+                                                    nonce = "nonce",
+                                                    textFull = false,
+                                                ),
+                                            ),
+                                        )
+                                    }
+
+                                    is Pair -> pairSeen.countDown()
+                                    else -> Unit
+                                }
+                            }
+
+                            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                                closed.countDown()
+                                webSocket.close(code, null)
+                            }
+
+                            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                                closed.countDown()
+                            }
+
+                            override fun onFailure(
+                                webSocket: WebSocket,
+                                t: Throwable,
+                                response: okhttp3.Response?,
+                            ) {
+                                closed.countDown()
+                            }
+                        },
+                    )
+                    .build(),
+            )
+            start()
+        }
+        val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+        val connection = PairingConnection(
+            scope = scope,
+            clientName = "Pixel",
+            clientVersion = "0.1.0",
+            request = PairingRequest(
+                address = HostAddress("127.0.0.1", server.port),
+                token = "123456",
+                fingerprint = fingerprint,
+                hostName = "desk",
+            ),
+            onOutcome = {},
+        )
+        try {
+            connection.connect()
+            assertTrue("pair reaches the Host", pairSeen.await(5, TimeUnit.SECONDS))
+
+            connection.cancel()
+
+            assertTrue(
+                "cancelling a pending pairing must close the host-side socket instead of leaving a ghost prompt",
+                closed.await(2, TimeUnit.SECONDS),
+            )
+        } finally {
+            scope.cancel()
+            server.close()
+        }
+    }
 }

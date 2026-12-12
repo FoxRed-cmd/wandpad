@@ -96,10 +96,7 @@ class PairingConnection(
             return
         }
         timeoutJob?.cancel()
-        val (webSocket, client) = synchronized(lock) {
-            socket = null
-            socket to http
-        }
+        val (webSocket, client) = takeSocket()
         webSocket?.close(CODE_NORMAL, "pairing finished")
         client.dispatcher.executorService.shutdown()
         client.connectionPool.evictAll()
@@ -170,13 +167,23 @@ class PairingConnection(
             return
         }
         timeoutJob?.cancel()
-        val (webSocket, client) = synchronized(lock) {
-            socket = null
-            socket to http
-        }
+        val (webSocket, client) = takeSocket()
         webSocket?.close(CODE_NORMAL, "pairing cancelled")
         client.dispatcher.executorService.shutdown()
         client.connectionPool.evictAll()
+    }
+
+    /**
+     * Detach the current socket and its client together.
+     *
+     * Read the socket before clearing the field: a version that assigned
+     * `socket = null` first handed `close` a null socket, so the Host never saw
+     * the Client leave and kept the Allow/Deny prompt until the offer expired.
+     */
+    private fun takeSocket(): kotlin.Pair<WebSocket?, OkHttpClient> = synchronized(lock) {
+        val current = socket
+        socket = null
+        current to http
     }
 
     /**
