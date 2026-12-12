@@ -26,4 +26,12 @@ class PairingCodeTest {
         assertEquals("123 456", PairingCode.format("123456"))
         assertEquals("short", PairingCode.format("short"))
     }
+
+    @Test
+    fun formattingOnlyGroupsRawDigits() {
+        // A value that already contains a separator is not grouped again;
+        // that used to add a second space while the user was deleting.
+        assertEquals("123 456", PairingCode.format("123 456"))
+        assertEquals("12345", PairingCode.format("12345"))
+    }
 }

@@ -862,14 +862,18 @@ private fun PairingForm(
     OutlinedTextField(
         value = code,
         onValueChange = {
-            // Group exactly six digits for reading; partial input is untouched.
-            code = PairingCode.format(it)
+            // Keep the raw digits; the visual transformation draws the
+            // `123 456` grouping. Re-formatting the value here moved the
+            // cursor and left stray spaces behind on backspace.
+            code = it.filter { character -> character.isDigit() }
+                .take(PairingCode.LENGTH)
             invalidCode = false
         },
         modifier = Modifier.fillMaxWidth(),
         label = { Text(stringResource(R.string.pair_code)) },
         singleLine = true,
         isError = invalidCode,
+        visualTransformation = PairingCodeVisualTransformation,
         supportingText = {
             Text(
                 stringResource(

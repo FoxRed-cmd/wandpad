@@ -14,9 +14,9 @@ object PairingCode {
         return digits
     }
 
-    /** Format a normalised code as `123 456` for display. */
+    /** Format six raw digits as `123 456` for display. */
     fun format(code: String): String {
-        if (code.length != LENGTH) {
+        if (code.length != LENGTH || code.any { it !in '0'..'9' }) {
             return code
         }
         return "${code.substring(0, 3)} ${code.substring(3)}"

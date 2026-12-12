@@ -45,6 +45,12 @@ sealed interface PairingOutcome {
  * the user to confirm against the Host window, and only then sends `pair`.
  * The pin and secret are stored only after the Host approves the Pairing.
  * There is still no plaintext fallback.
+ *
+ * On the manual path the first socket is only a certificate probe: the Host
+ * drops a silent upgrade after its short auth deadline, which is far shorter
+ * than a person reading a fingerprint. Once the user confirms, the probe socket
+ * is closed and a fresh connection is opened with the captured fingerprint
+ * pinned, so `hello` arrives well inside the Host's deadline.
  */
 class PairingConnection(
     private val scope: CoroutineScope,
@@ -62,16 +68,23 @@ class PairingConnection(
     private val capturedFingerprint = AtomicReference<Fingerprint?>(null)
     private val confirmed = AtomicBoolean(request.fingerprint != null)
     private val helloStarted = AtomicBoolean(false)
-    private val http: OkHttpClient = request.fingerprint?.let {
+    private val pinnedStarted = AtomicBoolean(false)
+    private val lock = Any()
+    @Volatile private var socket: WebSocket? = null
+    @Volatile private var http: OkHttpClient = request.fingerprint?.let {
         pinnedClient(it)
     } ?: tofuClient(::captureCertificate)
-    private var socket: WebSocket? = null
     private var timeoutJob: Job? = null
 
     fun connect() {
-        val url = request.address.url
-        val socket = http.newWebSocket(Request.Builder().url(url).build(), Listener())
-        this.socket = socket
+        val client = http
+        val webSocket = client.newWebSocket(
+            Request.Builder().url(request.address.url).build(),
+            Listener(captureOnly = request.fingerprint == null),
+        )
+        synchronized(lock) {
+            socket = webSocket
+        }
         timeoutJob = scope.launch {
             delay(PAIRING_TIMEOUT_MS)
             finish(PairingOutcome.Failed("Pairing timed out. Create a new 6-digit code on the Host."))
@@ -83,10 +96,13 @@ class PairingConnection(
             return
         }
         timeoutJob?.cancel()
-        socket?.close(CODE_NORMAL, "pairing finished")
-        socket = null
-        http.dispatcher.executorService.shutdown()
-        http.connectionPool.evictAll()
+        val (webSocket, client) = synchronized(lock) {
+            socket = null
+            socket to http
+        }
+        webSocket?.close(CODE_NORMAL, "pairing finished")
+        client.dispatcher.executorService.shutdown()
+        client.connectionPool.evictAll()
         onOutcome(outcome)
     }
 
@@ -102,11 +118,46 @@ class PairingConnection(
         if (finished.get() || !confirmed.compareAndSet(false, true)) {
             return
         }
-        startHello()
+        startPinned()
     }
 
-    private fun startHello() {
-        val webSocket = socket ?: return
+    /**
+     * Replace the certificate probe with a connection pinned to the captured
+     * identity, then start the protocol on it.
+     */
+    private fun startPinned() {
+        if (!pinnedStarted.compareAndSet(false, true)) {
+            return
+        }
+        val fingerprint = capturedFingerprint.get()
+        if (fingerprint == null) {
+            fail("Could not read the Host identity; use the QR path instead.")
+            return
+        }
+        val (probe, probeClient) = synchronized(lock) {
+            val previous = socket to http
+            socket = null
+            http = pinnedClient(fingerprint)
+            previous
+        }
+        probe?.cancel()
+        probeClient.dispatcher.executorService.shutdown()
+        probeClient.connectionPool.evictAll()
+        val client = http
+        val webSocket = client.newWebSocket(
+            Request.Builder().url(request.address.url).build(),
+            Listener(captureOnly = false),
+        )
+        synchronized(lock) {
+            if (finished.get()) {
+                webSocket.cancel()
+                return
+            }
+            socket = webSocket
+        }
+    }
+
+    private fun startHello(webSocket: WebSocket) {
         if (!helloStarted.compareAndSet(false, true)) {
             return
         }
@@ -119,10 +170,13 @@ class PairingConnection(
             return
         }
         timeoutJob?.cancel()
-        socket?.close(CODE_NORMAL, "pairing cancelled")
-        socket = null
-        http.dispatcher.executorService.shutdown()
-        http.connectionPool.evictAll()
+        val (webSocket, client) = synchronized(lock) {
+            socket = null
+            socket to http
+        }
+        webSocket?.close(CODE_NORMAL, "pairing cancelled")
+        client.dispatcher.executorService.shutdown()
+        client.connectionPool.evictAll()
     }
 
     /**
@@ -147,25 +201,33 @@ class PairingConnection(
         )
     }
 
-    private inner class Listener : WebSocketListener() {
+    private inner class Listener(
+        private val captureOnly: Boolean,
+    ) : WebSocketListener() {
         override fun onOpen(webSocket: WebSocket, response: Response) {
-            capture(response.handshake)
-            val fingerprint = capturedFingerprint.get()
-            if (request.fingerprint == null) {
+            if (captureOnly) {
+                capture(response.handshake)
+                val fingerprint = capturedFingerprint.get()
                 if (fingerprint == null) {
                     fail("Could not read the Host identity; use the QR path instead.")
                     return
                 }
                 onIdentity(fingerprint)
+                // A very fast tap can confirm before this callback returns.
                 if (confirmed.get()) {
-                    startHello()
+                    startPinned()
                 }
                 return
             }
-            startHello()
+            startHello(webSocket)
         }
 
         override fun onMessage(webSocket: WebSocket, text: String) {
+            if (captureOnly) {
+                // The probe socket is silent by design; the Host may expire it
+                // before the person has read the fingerprint.
+                return
+            }
             val message = try {
                 Protocol.decode(text)
             } catch (error: ProtocolError) {
@@ -190,6 +252,20 @@ class PairingConnection(
         }
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+            if (captureOnly) {
+                // Before the certificate is captured this is a real failure;
+                // afterwards the probe may simply be closed or expired.
+                if (capturedFingerprint.get() == null) {
+                    fail(
+                        if (t.isHostIdentityChanged()) {
+                            HOST_IDENTITY_CHANGED_MESSAGE
+                        } else {
+                            t.message ?: "Could not reach the Host."
+                        },
+                    )
+                }
+                return
+            }
             fail(
                 if (t.isHostIdentityChanged()) {
                     HOST_IDENTITY_CHANGED_MESSAGE
@@ -200,6 +276,9 @@ class PairingConnection(
         }
 
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+            if (captureOnly) {
+                return
+            }
             if (!finished.get()) {
                 fail(reason.ifBlank { "The Host closed the pairing request." })
             }

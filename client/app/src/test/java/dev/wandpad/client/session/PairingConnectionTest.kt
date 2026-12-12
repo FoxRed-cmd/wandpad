@@ -43,78 +43,80 @@ class PairingConnectionTest {
         val serverMessages = CopyOnWriteArrayList<String>()
         val serverEvents = CopyOnWriteArrayList<String>()
         val pairSeen = CountDownLatch(1)
+        fun upgrade() = MockResponse.Builder()
+            .webSocketUpgrade(
+                object : WebSocketListener() {
+                    override fun onOpen(webSocket: WebSocket, response: okhttp3.Response) {
+                        serverEvents.add("open")
+                    }
+
+                    override fun onFailure(
+                        webSocket: WebSocket,
+                        t: Throwable,
+                        response: okhttp3.Response?,
+                    ) {
+                        serverEvents.add("failure: $t")
+                    }
+
+                    override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                        webSocket.close(code, null)
+                    }
+
+                    override fun onMessage(webSocket: WebSocket, text: String) {
+                        serverMessages.add(text)
+                        when (val message = Protocol.decode(text)) {
+                            is Hello -> {
+                                webSocket.send(
+                                    Protocol.encode(
+                                        HelloOk(
+                                            hostName = "desk",
+                                            version = "0.1.0",
+                                            textFull = false,
+                                            capabilities = listOf(Capability.MOUSE),
+                                        ),
+                                    ),
+                                )
+                                webSocket.send(
+                                    Protocol.encode(
+                                        Challenge(
+                                            hostName = "desk",
+                                            version = "0.1.0",
+                                            nonce = "nonce",
+                                            textFull = false,
+                                        ),
+                                    ),
+                                )
+                            }
+
+                            is Pair -> {
+                                pairSeen.countDown()
+                                webSocket.send(
+                                    Protocol.encode(
+                                        PairResult(
+                                            ok = true,
+                                            pairingId = "pair-1",
+                                            secret = "ab".repeat(32),
+                                            capabilities = listOf(Capability.MOUSE),
+                                        ),
+                                    ),
+                                )
+                            }
+
+                            else -> Unit
+                        }
+                    }
+                },
+            )
+            .build()
         val server = MockWebServer().apply {
             protocols = listOf(okhttp3.Protocol.HTTP_1_1)
             useHttps(
                 HandshakeCertificates.Builder().heldCertificate(held).build().sslSocketFactory(),
             )
-            enqueue(
-                MockResponse.Builder()
-                    .webSocketUpgrade(
-                        object : WebSocketListener() {
-                            override fun onOpen(webSocket: WebSocket, response: okhttp3.Response) {
-                                serverEvents.add("open")
-                            }
-
-                            override fun onFailure(
-                                webSocket: WebSocket,
-                                t: Throwable,
-                                response: okhttp3.Response?,
-                            ) {
-                                serverEvents.add("failure: $t")
-                            }
-
-                            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                                webSocket.close(code, null)
-                            }
-
-                            override fun onMessage(webSocket: WebSocket, text: String) {
-                                serverMessages.add(text)
-                                when (val message = Protocol.decode(text)) {
-                                    is Hello -> {
-                                        webSocket.send(
-                                            Protocol.encode(
-                                                HelloOk(
-                                                    hostName = "desk",
-                                                    version = "0.1.0",
-                                                    textFull = false,
-                                                    capabilities = listOf(Capability.MOUSE),
-                                                ),
-                                            ),
-                                        )
-                                        webSocket.send(
-                                            Protocol.encode(
-                                                Challenge(
-                                                    hostName = "desk",
-                                                    version = "0.1.0",
-                                                    nonce = "nonce",
-                                                    textFull = false,
-                                                ),
-                                            ),
-                                        )
-                                    }
-
-                                    is Pair -> {
-                                        pairSeen.countDown()
-                                        webSocket.send(
-                                            Protocol.encode(
-                                                PairResult(
-                                                    ok = true,
-                                                    pairingId = "pair-1",
-                                                    secret = "ab".repeat(32),
-                                                    capabilities = listOf(Capability.MOUSE),
-                                                ),
-                                            ),
-                                        )
-                                    }
-
-                                    else -> Unit
-                                }
-                            }
-                        },
-                    )
-                    .build(),
-            )
+            // The first upgrade is only the certificate probe; the Client opens
+            // a second, pinned connection once the user confirms.
+            enqueue(upgrade())
+            enqueue(upgrade())
             start()
         }
         val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
@@ -161,6 +163,10 @@ class PairingConnectionTest {
             assertEquals(
                 listOf("hello", "pair"),
                 serverMessages.map { Protocol.decode(it).type },
+            )
+            assertTrue(
+                "the probe socket is replaced by a pinned connection; events=$serverEvents",
+                serverEvents.count { it == "open" } >= 2,
             )
             assertTrue("the outcome arrives", paired.await(5, TimeUnit.SECONDS))
             val outcome = outcomes.single() as PairingOutcome.Paired
